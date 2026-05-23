@@ -3,7 +3,7 @@ package io.codeberg.hectormiguel.spark.fixate
 import java.io.File
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.functions.col
+import org.apache.spark.sql.functions.{col, sum, count, lit}
 import io.codeberg.hectormiguel.spark.fixate.jni._
 import BenchmarkPhaseRunner.PhaseResult
 
@@ -58,6 +58,15 @@ object PerformanceBenchmark {
       .master("local[*]")
       .config("spark.task.cpus", "2")
       .config("spark.hadoop.fs.automatic.close", "false")
+      // Strip background machinery so wall-clock reflects scan+parse, not Spark overhead.
+      .config("spark.ui.enabled", "false")                 // no Jetty web UI / SQLAppStatusListener
+      .config("spark.ui.showConsoleProgress", "false")     // no stderr progress bars
+      .config("spark.eventLog.enabled", "false")           // no event-log writes
+      .config("spark.sql.adaptive.enabled", "false")       // no AQE planning hooks (no shuffles here)
+      .config("spark.dynamicAllocation.enabled", "false")  // irrelevant in local mode
+      .config("spark.driver.host", "localhost")            // skip hostname/DNS resolution
+      .config("spark.driver.bindAddress", "127.0.0.1")
+      .config("spark.sql.shuffle.partitions", "1")         // count/foreach do no shuffle
       .getOrCreate()
   }
 
@@ -120,14 +129,25 @@ object PerformanceBenchmark {
     val fixateLimitDf = readDf.limit(100000)
     val fixateFilteredDf = readDf.filter("str_1 = 'str_val'")
 
+    // count(*) references no columns -> the scan prunes to an empty required schema,
+    // isolating pure row-iteration cost from field parsing.
+    val countAgg = Seq(count(lit(1)))
+    // sum over a mix of int/long/decimal columns -> column-pruned numeric parse + hash aggregate.
+    val sumCols = Seq("int_1", "int_2", "int_3", "long_1", "long_2", "dec_1", "dec_2")
+    val sumExprs = sumCols.map(c => sum(col(c)))
+    val fixateCountDf = readDf.agg(countAgg.head, countAgg.tail: _*)
+    val fixateSumDf = readDf.agg(sumExprs.head, sumExprs.tail: _*)
+
     val resFull = BenchmarkPhaseRunner.runPhase("PHASE 1: FULL SCHEMA BENCHMARK", readDf, baselineDfOpt, 3, ctx.spark, ctx.listener)
     val resPruned = BenchmarkPhaseRunner.runPhase("PHASE 2: COLUMN PRUNING BENCHMARK", fixatePrunedDf, baselineDfOpt.map(_.select(prunedColumns.map(col): _*)), 3, ctx.spark, ctx.listener)
     val resLimit = BenchmarkPhaseRunner.runPhase("PHASE 3: LIMIT QUERY BENCHMARK", fixateLimitDf, baselineDfOpt.map(_.limit(100000)), 3, ctx.spark, ctx.listener)
     val resFiltered = BenchmarkPhaseRunner.runPhase("PHASE 4: PREDICATE PUSHDOWN BENCHMARK", fixateFilteredDf, baselineDfOpt.map(_.filter("str_1 = 'str_val'")), 3, ctx.spark, ctx.listener)
+    val resCount = BenchmarkPhaseRunner.runPhase("PHASE 5: COUNT(*) AGGREGATE", fixateCountDf, baselineDfOpt.map(_.agg(countAgg.head, countAgg.tail: _*)), 3, ctx.spark, ctx.listener)
+    val resSum = BenchmarkPhaseRunner.runPhase("PHASE 6: SUM AGGREGATE (7 NUMERIC COLUMNS)", fixateSumDf, baselineDfOpt.map(_.agg(sumExprs.head, sumExprs.tail: _*)), 3, ctx.spark, ctx.listener)
 
     val benchmarkDir = new File("../benchmark_data")
     val exactBytes = (1 to ctx.numFiles).map(i => new File(benchmarkDir, s"benchmark_wide_$i.gz").length()).sum
-    printComprehensiveResults(exactBytes, ctx.runBaseline, resFull, resPruned, resLimit, resFiltered)
+    printComprehensiveResults(exactBytes, ctx.runBaseline, resFull, resPruned, resLimit, resFiltered, resCount, resSum)
   }
 
   private def printComprehensiveResults(
@@ -136,7 +156,9 @@ object PerformanceBenchmark {
       resFull: PhaseResult,
       resPruned: PhaseResult,
       resLimit: PhaseResult,
-      resFiltered: PhaseResult
+      resFiltered: PhaseResult,
+      resCount: PhaseResult,
+      resSum: PhaseResult
   ): Unit = {
     val sizeGB = exactBytes.toDouble / (1024 * 1024 * 1024)
     println(f"\n=================================================================")
@@ -148,6 +170,8 @@ object PerformanceBenchmark {
     printPhaseReport("PHASE 2: COLUMN PRUNING (11 COLUMNS SELECT)", runBaseline, resPruned)
     printPhaseReport("PHASE 3: LIMIT QUERY (100,000 ROWS)", runBaseline, resLimit)
     printPhaseReport("PHASE 4: PREDICATE PUSHDOWN (str_1 = 'str_val')", runBaseline, resFiltered)
+    printPhaseReport("PHASE 5: COUNT(*) AGGREGATE", runBaseline, resCount)
+    printPhaseReport("PHASE 6: SUM AGGREGATE (7 NUMERIC COLUMNS)", runBaseline, resSum)
     println(f"=================================================================")
   }
 
