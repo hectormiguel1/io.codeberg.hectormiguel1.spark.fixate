@@ -13,6 +13,10 @@ import "core:mem"
 //   dst_field: The destination field index in the row writer (or element index in array).
 //   true_value_ptr: Pointer to custom boolean true value.
 //   true_value_len: Length of custom boolean true value.
+//   null_value_ptr: Pointer to per-column null sentinel string.
+//   null_value_len: Length of per-column null sentinel string.
+//   format_ptr: Pointer to date/timestamp format string.
+//   format_len: Length of date/timestamp format string.
 //   nested_start: Start index of child instructions in the schedule array.
 //   nested_count: Number of child instructions.
 //   array_count: Number of elements (for arrays).
@@ -27,6 +31,10 @@ ParseInstruction :: struct {
     dst_field:         u32,
     true_value_ptr:    [^]u8,
     true_value_len:    u32,
+    null_value_ptr:    [^]u8,
+    null_value_len:    u32,
+    format_ptr:        [^]u8,
+    format_len:        u32,
     nested_start:      u32,
     nested_count:      u32,
     array_count:       u32,
@@ -82,6 +90,10 @@ populate_field_instructions :: proc(
     inst.dst_field = dst_field
     inst.true_value_ptr = def.true_value_ptr
     inst.true_value_len = def.true_value_len
+    inst.null_value_ptr = def.null_value_ptr
+    inst.null_value_len = def.null_value_len
+    inst.format_ptr = def.format_ptr
+    inst.format_len = def.format_len
     
     #partial switch def.type_code {
     case .Struct:

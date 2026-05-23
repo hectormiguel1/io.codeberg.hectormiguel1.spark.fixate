@@ -5,6 +5,7 @@ import "core:strconv"
 import bp "../blueprint"
 import "../engine"
 import "../decimal"
+import dt "../datetime"
 
 // Helper to write all nested fields within a structure using flat schedule.
 write_nested_struct_flat :: proc(
@@ -54,14 +55,55 @@ parse_array_element_flat :: proc(
         array_writer_write_null(array_writer, inst.dst_field)
         return true
     }
-    
+    // Per-column null sentinel check.
+    if inst.null_value_len > 0 && mem.compare(trimmed, inst.null_value_ptr[:inst.null_value_len]) == 0 {
+        array_writer_write_null(array_writer, inst.dst_field)
+        return true
+    }
+
     #partial switch inst.type_code {
     case .String:
         array_writer_write_string(array_writer, inst.dst_field, trimmed, u8(eng.config.encoding))
     case .Boolean:
         is_true := evaluate_boolean_flat(trimmed, inst)
         array_writer_write_boolean(array_writer, inst.dst_field, is_true)
-    case .Byte, .Short, .Int, .Long, .Date, .Timestamp:
+    case .Date:
+        if inst.format_len > 0 {
+            days, parse_ok := dt.parse_date(trimmed, inst.format_ptr[:inst.format_len])
+            if !parse_ok do return false
+            if days == 0 && eng.config.zero_numerics_as_null {
+                array_writer_write_null(array_writer, inst.dst_field)
+            } else {
+                write_array_numeric_value(array_writer, inst.dst_field, i64(days), .Date)
+            }
+        } else {
+            val, parse_ok := parse_long_fast(trimmed)
+            if !parse_ok || !check_numeric_bounds(val, inst.type_code) do return false
+            if val == 0 && eng.config.zero_numerics_as_null {
+                array_writer_write_null(array_writer, inst.dst_field)
+            } else {
+                write_array_numeric_value(array_writer, inst.dst_field, val, inst.type_code)
+            }
+        }
+    case .Timestamp:
+        if inst.format_len > 0 {
+            micros, parse_ok := dt.parse_timestamp(trimmed, inst.format_ptr[:inst.format_len])
+            if !parse_ok do return false
+            if micros == 0 && eng.config.zero_numerics_as_null {
+                array_writer_write_null(array_writer, inst.dst_field)
+            } else {
+                write_array_numeric_value(array_writer, inst.dst_field, micros, .Timestamp)
+            }
+        } else {
+            val, parse_ok := parse_long_fast(trimmed)
+            if !parse_ok || !check_numeric_bounds(val, inst.type_code) do return false
+            if val == 0 && eng.config.zero_numerics_as_null {
+                array_writer_write_null(array_writer, inst.dst_field)
+            } else {
+                write_array_numeric_value(array_writer, inst.dst_field, val, inst.type_code)
+            }
+        }
+    case .Byte, .Short, .Int, .Long:
         val, parse_ok := parse_long_fast(trimmed)
         if !parse_ok || !check_numeric_bounds(val, inst.type_code) do return false
         if val == 0 && eng.config.zero_numerics_as_null {
@@ -214,15 +256,57 @@ parse_field_flat :: proc(
         }
     }
     
+    // Per-column null sentinel check (applied after global null checks).
+    if !is_null && inst.null_value_len > 0 && mem.compare(trimmed, inst.null_value_ptr[:inst.null_value_len]) == 0 {
+        row_writer_write_null(writer, inst.dst_field)
+        is_null = true
+    }
+
     if is_null do return true
-    
+
     #partial switch inst.type_code {
     case .String:
         row_writer_write_string(writer, inst.dst_field, trimmed, u8(eng.config.encoding))
     case .Boolean:
         is_true := evaluate_boolean_flat(trimmed, inst)
         row_writer_write_boolean(writer, inst.dst_field, is_true)
-    case .Byte, .Short, .Int, .Long, .Date, .Timestamp:
+    case .Date:
+        if inst.format_len > 0 {
+            days, parse_ok := dt.parse_date(trimmed, inst.format_ptr[:inst.format_len])
+            if !parse_ok do return false
+            if days == 0 && eng.config.zero_numerics_as_null {
+                row_writer_write_null(writer, inst.dst_field)
+            } else {
+                row_writer_write_int(writer, inst.dst_field, days)
+            }
+        } else {
+            val, parse_ok := parse_long_fast(trimmed)
+            if !parse_ok || !check_numeric_bounds(val, inst.type_code) do return false
+            if val == 0 && eng.config.zero_numerics_as_null {
+                row_writer_write_null(writer, inst.dst_field)
+            } else {
+                write_numeric_value(writer, inst.dst_field, val, inst.type_code)
+            }
+        }
+    case .Timestamp:
+        if inst.format_len > 0 {
+            micros, parse_ok := dt.parse_timestamp(trimmed, inst.format_ptr[:inst.format_len])
+            if !parse_ok do return false
+            if micros == 0 && eng.config.zero_numerics_as_null {
+                row_writer_write_null(writer, inst.dst_field)
+            } else {
+                row_writer_write_long(writer, inst.dst_field, micros)
+            }
+        } else {
+            val, parse_ok := parse_long_fast(trimmed)
+            if !parse_ok || !check_numeric_bounds(val, inst.type_code) do return false
+            if val == 0 && eng.config.zero_numerics_as_null {
+                row_writer_write_null(writer, inst.dst_field)
+            } else {
+                write_numeric_value(writer, inst.dst_field, val, inst.type_code)
+            }
+        }
+    case .Byte, .Short, .Int, .Long:
         val, parse_ok := parse_long_fast(trimmed)
         if !parse_ok || !check_numeric_bounds(val, inst.type_code) do return false
         if val == 0 && eng.config.zero_numerics_as_null {

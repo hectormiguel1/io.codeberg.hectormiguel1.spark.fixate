@@ -29,7 +29,14 @@ FieldDefinition :: struct {
     array_count:    u32,
     true_value_ptr: [^]u8,
     true_value_len: u32,
+    null_value_ptr: [^]u8,
+    null_value_len: u32,
+    format_ptr:     [^]u8,
+    format_len:     u32,
 }
+
+// Compile-time layout assertion: Scala FieldDefinitionLayout must match this.
+#assert(size_of(FieldDefinition) == 96)
 
 get_array_element_size :: proc(def: ^FieldDefinition) -> int {
     if def == nil {
@@ -126,4 +133,9 @@ FilterDefinition :: struct {
     val_long:       i64,
     val_str_ptr:    [^]u8,
     val_str_len:    i32,
+    // Self-describing source location (resolved from the ORIGINAL schema) so filters
+    // work even when the column is pruned from the output/blueprint.
+    src_offset:     u32,
+    src_length:     u32,
 }
+#assert(size_of(FilterDefinition) == 48)

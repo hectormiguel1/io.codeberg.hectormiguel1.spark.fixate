@@ -6,7 +6,32 @@ import java.lang.foreign.{MemoryLayout, StructLayout, ValueLayout}
  * Panama memory layouts matching Odin native structures.
  */
 object Layouts {
-  /** FieldDefinition struct layout matching Odin (64 bytes). */
+  /** FieldDefinition struct layout matching Odin (96 bytes).
+   *
+   * Byte map (offsets are from struct base):
+   *   0   type_code (u8)
+   *   1   precision (u8)
+   *   2   scale (u8)
+   *   3   _padding (u8)
+   *   4   offset (u32)
+   *   8   length (u32)
+   *  12   [4-byte compiler padding]
+   *  16   nested_fields (pointer/8)
+   *  24   field_count (u32)
+   *  28   [4-byte compiler padding]
+   *  32   array_element (pointer/8)
+   *  40   array_count (u32)
+   *  44   [4-byte compiler padding]
+   *  48   true_value_ptr (pointer/8)
+   *  56   true_value_len (u32)
+   *  60   [4-byte compiler padding]
+   *  64   null_value_ptr (pointer/8)
+   *  72   null_value_len (u32)
+   *  76   [4-byte compiler padding]
+   *  80   format_ptr (pointer/8)
+   *  88   format_len (u32)
+   *  92   [4-byte trailing padding]
+   */
   val FieldDefinitionLayout: StructLayout = MemoryLayout.structLayout(
     ValueLayout.JAVA_BYTE.withName("type_code"),
     ValueLayout.JAVA_BYTE.withName("precision"),
@@ -23,6 +48,12 @@ object Layouts {
     MemoryLayout.paddingLayout(4),
     ValueLayout.ADDRESS.withName("true_value_ptr"),
     ValueLayout.JAVA_INT.withName("true_value_len"),
+    MemoryLayout.paddingLayout(4),
+    ValueLayout.ADDRESS.withName("null_value_ptr"),
+    ValueLayout.JAVA_INT.withName("null_value_len"),
+    MemoryLayout.paddingLayout(4),
+    ValueLayout.ADDRESS.withName("format_ptr"),
+    ValueLayout.JAVA_INT.withName("format_len"),
     MemoryLayout.paddingLayout(4)
   )
 
@@ -85,7 +116,7 @@ object Layouts {
     ValueLayout.JAVA_LONG.withName("empty_stalls_time_ns")
   )
 
-  /** FilterDefinition struct layout matching Odin (40 bytes). */
+  /** FilterDefinition struct layout matching Odin (48 bytes). */
   val FilterDefinitionLayout: StructLayout = MemoryLayout.structLayout(
     ValueLayout.JAVA_INT.withName("field_idx"),
     ValueLayout.JAVA_BYTE.withName("type_code"),
@@ -96,6 +127,8 @@ object Layouts {
     ValueLayout.JAVA_LONG.withName("val_long"),
     ValueLayout.ADDRESS.withName("val_str_ptr"),
     ValueLayout.JAVA_INT.withName("val_str_len"),
+    ValueLayout.JAVA_INT.withName("src_offset"),
+    ValueLayout.JAVA_INT.withName("src_length"),
     MemoryLayout.paddingLayout(4)
   )
 }

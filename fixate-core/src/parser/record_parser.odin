@@ -162,12 +162,10 @@ check_long_filter :: proc(trimmed: []u8, filter: ^bp.FilterDefinition, zero_as_n
 }
 
 check_single_filter :: proc(engine: ^engine.EngineInstance, record: []u8, filter: ^bp.FilterDefinition) -> bool {
-    col_idx := int(filter.field_idx)
-    if col_idx < 0 || col_idx >= int(engine.blueprint.field_count) do return true
-    
-    child := &engine.blueprint.nested_fields[col_idx]
-    start := int(child.offset)
-    length := int(child.length)
+    // Read the field by its self-described source location (resolved from the original
+    // schema), NOT via the blueprint — the filter column may be pruned from the output.
+    start := int(filter.src_offset)
+    length := int(filter.src_length)
     if start + length > len(record) do return false
     
     trimmed := writer.trim_space_bytes(record[start : start + length])

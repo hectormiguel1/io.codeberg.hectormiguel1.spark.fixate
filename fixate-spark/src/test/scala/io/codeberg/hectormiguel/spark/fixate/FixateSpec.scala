@@ -102,8 +102,10 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
   }
 
   test("Zero-Copy Panama Layout Assertions: Struct Sizes") {
-    // Off-heap struct layouts must match Odin struct sizes exactly
-    Layouts.FieldDefinitionLayout.byteSize() shouldBe 64
+    // Off-heap struct layouts must match Odin struct sizes exactly.
+    // FieldDefinition grew to 96 bytes with null_value_ptr/len + format_ptr/len
+    // (per-column null sentinels + Date/Timestamp format); Odin asserts size_of == 96.
+    Layouts.FieldDefinitionLayout.byteSize() shouldBe 96
     Layouts.EngineConfigLayout.byteSize() shouldBe 64
     Layouts.OutputRowSlotLayout.byteSize() shouldBe 16
     Layouts.RingBuffer1HeaderLayout.byteSize() shouldBe 152
@@ -783,6 +785,34 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
     aggDf.collect()(0).getLong(0) shouldBe 4L
   }
 
+  test("Filter on a column excluded from the projection still filters correctly") {
+    import org.apache.spark.sql.functions.col
+    // Layout: id(3) cat(4) amt(3). We project id+amt only, but filter on cat.
+    val content =
+      "001AAA  10\n" +
+      "002BBB  20\n" +
+      "003AAA  30\n"
+    val path = writeGzipFile("filter_pruned.gz", content)
+    val schema = new StructType()
+      .add("id", IntegerType, false, new MetadataBuilder().putLong("length", 3).build())
+      .add("cat", StringType, false, new MetadataBuilder().putLong("length", 4).build())
+      .add("amt", IntegerType, false, new MetadataBuilder().putLong("length", 3).build())
+
+    val df = spark.read
+      .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .schema(schema)
+      .load(path)
+      .select("id", "amt")        // cat is NOT in the projection
+      .filter(col("cat") === "AAA")
+
+    // Show what Spark actually requested from the scan (does it prune `cat`?).
+    info(df.queryExecution.explainString(org.apache.spark.sql.execution.ExplainMode.fromString("simple")))
+
+    val rows = df.collect().sortBy(_.getInt(0))
+    rows.map(_.getInt(0)).toSeq shouldBe Seq(1, 3)   // only AAA rows
+    rows.map(_.getInt(1)).toSeq shouldBe Seq(10, 30)
+  }
+
   test("Support FixateMemoryEstimator reporting and recommendations") {
     val schema = new StructType()
       .add("id", IntegerType)
@@ -918,6 +948,840 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
 
     val rows = df.collect()
     rows.length shouldBe 2
+  }
+
+  // ---------------------------------------------------------------------------
+  // Tier 1 — pushdown × schema divergence
+  // ---------------------------------------------------------------------------
+
+  test("T1-1: count(*) over a wide schema (30 columns incl. struct and array) returns correct row count") {
+    import org.apache.spark.sql.functions.{count, lit}
+    // 30 columns * 2 chars each = 60-char record + newline
+    val sb = new StringBuilder()
+    for (i <- 1 to 5) {
+      sb.append(("12" * 30) + "\n")
+    }
+    val path = writeGzipFile("wide_schema_count.gz", sb.toString())
+
+    val innerSchema = new StructType()
+      .add("a", IntegerType, true, new MetadataBuilder().putLong("length", 2).build())
+      .add("b", IntegerType, true, new MetadataBuilder().putLong("length", 2).build())
+    val arrSchema = ArrayType(IntegerType, true)
+    val arrMeta = new MetadataBuilder().putLong("array_count", 2).putLong("element_length", 2).build()
+
+    // Build 28 plain integer columns + 1 struct column + 1 array column = 30 total
+    var schema = new StructType()
+    for (i <- 1 to 26) {
+      schema = schema.add(s"c$i", IntegerType, true, new MetadataBuilder().putLong("length", 2).build())
+    }
+    schema = schema
+      .add("s1", innerSchema, true, new MetadataBuilder().putLong("length", 4).build())
+      .add("arr1", arrSchema, true, arrMeta)
+      .add("c27", IntegerType, true, new MetadataBuilder().putLong("length", 2).build())
+      .add("c28", IntegerType, true, new MetadataBuilder().putLong("length", 2).build())
+
+    val df = spark.read
+      .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .schema(schema)
+      .load(path)
+
+    val result = df.agg(count(lit(1))).collect()(0)
+    result.getLong(0) shouldBe 5L
+  }
+
+  test("T1-2: SUM of the only referenced column (single-column effective schema)") {
+    import org.apache.spark.sql.functions.{sum, col}
+    // id(3) val(5). We only select val for the sum, so the pruned schema is 1 col.
+    val content =
+      "001  100\n" +
+      "002  200\n" +
+      "003  300\n"
+    val path = writeGzipFile("single_col_sum.gz", content)
+
+    val schema = new StructType()
+      .add("id", IntegerType, false, new MetadataBuilder().putLong("length", 3).build())
+      .add("val", LongType, false, new MetadataBuilder().putLong("length", 5).build())
+
+    val df = spark.read
+      .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .schema(schema)
+      .load(path)
+
+    val result = df.select("val").agg(sum(col("val"))).collect()(0)
+    result.getLong(0) shouldBe 600L
+  }
+
+  test("T1-3: Aggregate combined with a pushed filter returns the numerically correct result") {
+    import org.apache.spark.sql.functions.{sum, col}
+    // id(3) val(4). Filter id > 1, then sum val.
+    // Because a filter is pushed, the aggregate is NOT pushed to native engine —
+    // Spark itself computes the sum over the filtered result.
+    val content =
+      "001 010\n" +
+      "002 020\n" +
+      "003 030\n" +
+      "004 040\n"
+    val path = writeGzipFile("agg_with_filter.gz", content)
+
+    val schema = new StructType()
+      .add("id", IntegerType, false, new MetadataBuilder().putLong("length", 3).build())
+      .add("val", IntegerType, false, new MetadataBuilder().putLong("length", 4).build())
+
+    val df = spark.read
+      .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .schema(schema)
+      .load(path)
+      .filter(col("id") > 1)
+
+    val result = df.agg(sum(col("val"))).collect()(0)
+    // Rows with id 2,3,4 => val 20+30+40 = 90
+    result.getLong(0) shouldBe 90L
+  }
+
+  test("T1-4: Aggregate over struct or array column does not crash and returns correct count") {
+    import org.apache.spark.sql.functions.{count, col}
+    // Layout: id(3) info struct(5). count(*) is supported; count(struct) should be
+    // declined by pushdown (struct not numeric) and computed by Spark instead.
+    val content = "001Alice\n002Bob  \n003Chas \n"
+    val path = writeGzipFile("agg_struct_col.gz", content)
+
+    val innerSchema = new StructType()
+      .add("name", StringType, true, new MetadataBuilder().putLong("length", 5).build())
+
+    val schema = new StructType()
+      .add("id", IntegerType, false, new MetadataBuilder().putLong("length", 3).build())
+      .add("info", innerSchema, true, new MetadataBuilder().putLong("length", 5).build())
+
+    val df = spark.read
+      .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .schema(schema)
+      .load(path)
+
+    // count(info) — aggregate over struct column; pushdown should be declined, Spark computes.
+    val result = df.agg(count(col("info"))).collect()(0)
+    result.getLong(0) shouldBe 3L
+  }
+
+  test("T1-5: GROUP BY aggregate, COUNT(DISTINCT col), and AVG(col) are computed correctly by Spark") {
+    import org.apache.spark.sql.functions.{count, avg, countDistinct, col}
+    // id(3) cat(3) val(4). Pushdown declines for GROUP BY / DISTINCT / AVG.
+    val content =
+      "001AAA 010\n" +
+      "002AAA 020\n" +
+      "003BBB 030\n" +
+      "004BBB 040\n"
+    val path = writeGzipFile("groupby_etc.gz", content)
+
+    val schema = new StructType()
+      .add("id", IntegerType, false, new MetadataBuilder().putLong("length", 3).build())
+      .add("cat", StringType, false, new MetadataBuilder().putLong("length", 3).build())
+      .add("val", IntegerType, false, new MetadataBuilder().putLong("length", 4).build())
+
+    val df = spark.read
+      .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .schema(schema)
+      .load(path)
+
+    // GROUP BY
+    val grouped = df.groupBy("cat").count().orderBy("cat").collect()
+    grouped.length shouldBe 2
+    grouped(0).getString(0) shouldBe "AAA"
+    grouped(0).getLong(1) shouldBe 2L
+    grouped(1).getString(0) shouldBe "BBB"
+    grouped(1).getLong(1) shouldBe 2L
+
+    // COUNT(DISTINCT id)
+    val distinctCount = df.agg(countDistinct(col("id"))).collect()(0)
+    distinctCount.getLong(0) shouldBe 4L
+
+    // AVG(val)
+    val avgResult = df.agg(avg(col("val"))).collect()(0)
+    avgResult.getDouble(0) shouldBe 25.0 +- 0.001
+  }
+
+  test("T1-6: Unsupported filter (StringContains) returns correctly filtered results via Spark") {
+    // StringContains is not pushed to native engine; Spark evaluates it post-scan.
+    val content =
+      "001Alice     \n" +
+      "002Bob       \n" +
+      "003Alicia    \n" +
+      "004Charlie   \n"
+    val path = writeGzipFile("unsupported_filter.gz", content)
+
+    val schema = new StructType()
+      .add("id", IntegerType, false, new MetadataBuilder().putLong("length", 3).build())
+      .add("name", StringType, false, new MetadataBuilder().putLong("length", 10).build())
+
+    val df = spark.read
+      .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .schema(schema)
+      .load(path)
+      .filter(org.apache.spark.sql.functions.col("name").contains("lic"))
+
+    val rows = df.collect().sortBy(_.getInt(0))
+    rows.length shouldBe 2
+    rows(0).getInt(0) shouldBe 1
+    rows(1).getInt(0) shouldBe 3
+  }
+
+  test("T1-6b: Unsupported filter on a Double column returns correctly filtered results via Spark") {
+    import org.apache.spark.sql.functions.col
+    // Filter on Double column is not pushed down; Spark evaluates it.
+    val content =
+      "0011.50\n" +
+      "0023.75\n" +
+      "0030.50\n"
+    val path = writeGzipFile("double_col_filter.gz", content)
+
+    val schema = new StructType()
+      .add("id", IntegerType, false, new MetadataBuilder().putLong("length", 3).build())
+      .add("rate", DoubleType, false, new MetadataBuilder().putLong("length", 4).build())
+
+    val df = spark.read
+      .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .schema(schema)
+      .load(path)
+      .filter(col("rate") > 1.0)
+
+    val rows = df.collect().sortBy(_.getInt(0))
+    rows.length shouldBe 2
+    rows(0).getInt(0) shouldBe 1
+    rows(0).getDouble(1) shouldBe 1.5 +- 0.001
+    rows(1).getInt(0) shouldBe 2
+    rows(1).getDouble(1) shouldBe 3.75 +- 0.001
+  }
+
+  test("T1-7: Two ANDed filters (one on String, one on Int) return correct results") {
+    import org.apache.spark.sql.functions.col
+    val content =
+      "001AAA 050\n" +
+      "002AAA 150\n" +
+      "003BBB 050\n" +
+      "004BBB 150\n"
+    val path = writeGzipFile("and_filters.gz", content)
+
+    val schema = new StructType()
+      .add("id", IntegerType, false, new MetadataBuilder().putLong("length", 3).build())
+      .add("cat", StringType, false, new MetadataBuilder().putLong("length", 3).build())
+      .add("val", IntegerType, false, new MetadataBuilder().putLong("length", 4).build())
+
+    val df = spark.read
+      .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .schema(schema)
+      .load(path)
+      .filter(col("cat") === "AAA" && col("val") > 100)
+
+    val rows = df.collect()
+    rows.length shouldBe 1
+    rows(0).getInt(0) shouldBe 2
+    rows(0).getString(1) shouldBe "AAA"
+    rows(0).getInt(2) shouldBe 150
+  }
+
+  test("T1-8a: limit + filter combined returns only the filtered rows up to the limit") {
+    import org.apache.spark.sql.functions.col
+    val sb = new StringBuilder()
+    for (i <- 1 to 20) {
+      val cat = if (i % 2 == 0) "EVN" else "ODD"
+      sb.append(f"$i%03d${cat}%3s${i * 10}%04d\n")
+    }
+    val path = writeGzipFile("limit_filter.gz", sb.toString())
+
+    val schema = new StructType()
+      .add("id", IntegerType, false, new MetadataBuilder().putLong("length", 3).build())
+      .add("cat", StringType, false, new MetadataBuilder().putLong("length", 3).build())
+      .add("val", IntegerType, false, new MetadataBuilder().putLong("length", 4).build())
+
+    val rows = spark.read
+      .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .schema(schema)
+      .load(path)
+      .filter(col("cat") === "EVN")
+      .limit(3)
+      .collect()
+
+    rows.length shouldBe 3
+    rows.foreach(r => r.getString(1) shouldBe "EVN")
+  }
+
+  test("T1-8b: limit + projection combined returns only projected columns up to the limit") {
+    val sb = new StringBuilder()
+    for (i <- 1 to 20) {
+      sb.append(f"$i%03dName${i * 10}%04d\n")
+    }
+    val path = writeGzipFile("limit_proj.gz", sb.toString())
+
+    val schema = new StructType()
+      .add("id", IntegerType, false, new MetadataBuilder().putLong("length", 3).build())
+      .add("name", StringType, false, new MetadataBuilder().putLong("length", 4).build())
+      .add("val", IntegerType, false, new MetadataBuilder().putLong("length", 4).build())
+
+    val rows = spark.read
+      .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .schema(schema)
+      .load(path)
+      .select("id", "val")
+      .limit(5)
+      .collect()
+
+    rows.length shouldBe 5
+    rows(0).schema.fieldNames shouldBe Array("id", "val")
+    rows(0).getInt(0) shouldBe 1
+  }
+
+  // ---------------------------------------------------------------------------
+  // Tier 2 — cross-partition aggregates (multiple files in a directory)
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Writes a gzip file into a named subdirectory of tempDir, creating the
+   * subdirectory if needed.  Returns the subdirectory path (not the file).
+   */
+  private def writeGzipIntoDir(subDir: String, filename: String, content: String): String = {
+    val dir = new File(tempDir, subDir)
+    dir.mkdirs()
+    val file = new File(dir, filename)
+    val gzos = new GZIPOutputStream(new FileOutputStream(file))
+    gzos.write(content.getBytes("UTF-8"))
+    gzos.close()
+    dir.getAbsolutePath
+  }
+
+  test("T2-9: count(*), SUM, MIN, MAX across multiple partitions equal global values") {
+    import org.apache.spark.sql.functions.{count, sum, min, max, lit, col}
+    // Three files, each with 2 rows.  Global: count=6, sum=210, min=10, max=60.
+    writeGzipIntoDir("multi_part", "p1.gz",
+      "001  10\n" +
+      "002  20\n")
+    writeGzipIntoDir("multi_part", "p2.gz",
+      "003  30\n" +
+      "004  40\n")
+    val dirPath = writeGzipIntoDir("multi_part", "p3.gz",
+      "005  50\n" +
+      "006  60\n")
+
+    val schema = new StructType()
+      .add("id", IntegerType, false, new MetadataBuilder().putLong("length", 3).build())
+      .add("val", IntegerType, false, new MetadataBuilder().putLong("length", 4).build())
+
+    val df = spark.read
+      .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .schema(schema)
+      .load(dirPath)
+
+    val r = df.agg(count(lit(1)), sum(col("val")), min(col("val")), max(col("val"))).collect()(0)
+    r.getLong(0) shouldBe 6L
+    r.getLong(1) shouldBe 210L
+    r.getInt(2) shouldBe 10
+    r.getInt(3) shouldBe 60
+  }
+
+  test("T2-10: Aggregates with one empty file and populated files mixed") {
+    import org.apache.spark.sql.functions.{count, sum, min, max, lit, col}
+    // dir2: p1 has data, p2 is empty, p3 has data.
+    writeGzipIntoDir("mixed_empty", "p1.gz",
+      "001  10\n" +
+      "002  20\n")
+    writeGzipIntoDir("mixed_empty", "p2.gz", "")   // empty
+    val dirPath = writeGzipIntoDir("mixed_empty", "p3.gz",
+      "003  30\n")
+
+    val schema = new StructType()
+      .add("id", IntegerType, false, new MetadataBuilder().putLong("length", 3).build())
+      .add("val", IntegerType, false, new MetadataBuilder().putLong("length", 4).build())
+
+    val df = spark.read
+      .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .schema(schema)
+      .load(dirPath)
+
+    val r = df.agg(count(lit(1)), sum(col("val")), min(col("val")), max(col("val"))).collect()(0)
+    r.getLong(0) shouldBe 3L
+    r.getLong(1) shouldBe 60L
+    r.getInt(2) shouldBe 10
+    r.getInt(3) shouldBe 30
+  }
+
+  test("T2-11: Empty input file yields count(*)=0 and SUM/MIN/MAX are null") {
+    import org.apache.spark.sql.functions.{count, sum, min, max, lit, col}
+    val path = writeGzipFile("empty_file.gz", "")
+
+    val schema = new StructType()
+      .add("id", IntegerType, false, new MetadataBuilder().putLong("length", 3).build())
+      .add("val", IntegerType, false, new MetadataBuilder().putLong("length", 4).build())
+
+    val df = spark.read
+      .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .schema(schema)
+      .load(path)
+
+    val r = df.agg(count(lit(1)), sum(col("val")), min(col("val")), max(col("val"))).collect()(0)
+    r.getLong(0) shouldBe 0L
+    r.isNullAt(1) shouldBe true   // SUM over empty set is null
+    r.isNullAt(2) shouldBe true   // MIN over empty set is null
+    r.isNullAt(3) shouldBe true   // MAX over empty set is null
+  }
+
+  // ---------------------------------------------------------------------------
+  // Tier 3 — type & null boundaries
+  // ---------------------------------------------------------------------------
+
+  test("T3-12: Decimal precision 18 vs 19 parse correctly, including a negative large decimal") {
+    // compact (precision=18): "123456789012345.67" (18 chars incl dot)
+    // large  (precision=19): "-1234567890123456.78" (20 chars incl sign+dot)
+    val content = "123456789012345.67-1234567890123456.78\n"
+    val path = writeGzipFile("decimal_prec18_19.gz", content)
+
+    val schema = new StructType()
+      .add("compact", DecimalType(18, 2), false, new MetadataBuilder().putLong("length", 18).build())
+      .add("large",   DecimalType(19, 2), false, new MetadataBuilder().putLong("length", 20).build())
+
+    val df = spark.read
+      .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .schema(schema)
+      .load(path)
+
+    val rows = df.collect()
+    rows.length shouldBe 1
+    rows(0).getDecimal(0) shouldBe new java.math.BigDecimal("123456789012345.67")
+    rows(0).getDecimal(1) shouldBe new java.math.BigDecimal("-1234567890123456.78")
+  }
+
+  test("T3-13a: Decimal rounding HALF_UP at .5 tie rounds up") {
+    // Value "1.235" rounded to scale 2 under HALF_UP -> 1.24
+    val content = "1.235\n"
+    val path = writeGzipFile("round_halfup.gz", content)
+
+    val schema = new StructType()
+      .add("val", DecimalType(10, 2), false, new MetadataBuilder().putLong("length", 5).build())
+
+    val df = spark.read
+      .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .schema(schema)
+      .option("decimal_rounding_mode", "HALF_UP")
+      .load(path)
+
+    val rows = df.collect()
+    rows(0).getDecimal(0) shouldBe new java.math.BigDecimal("1.24")
+  }
+
+  test("T3-13b: Decimal rounding HALF_EVEN at .5 tie rounds to even") {
+    // "1.235" rounded to scale 2 under HALF_EVEN: last kept digit is 3 (odd) -> round up to 1.24
+    // "1.225" rounded to scale 2 under HALF_EVEN: last kept digit is 2 (even) -> keep 1.22
+    val content1 = "1.235\n"
+    val path1 = writeGzipFile("round_halfeven_a.gz", content1)
+    val content2 = "1.225\n"
+    val path2 = writeGzipFile("round_halfeven_b.gz", content2)
+
+    val schema = new StructType()
+      .add("val", DecimalType(10, 2), false, new MetadataBuilder().putLong("length", 5).build())
+
+    def readVal(p: String): java.math.BigDecimal = spark.read
+      .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .schema(schema)
+      .option("decimal_rounding_mode", "HALF_EVEN")
+      .load(p)
+      .collect()(0)
+      .getDecimal(0)
+
+    readVal(path1) shouldBe new java.math.BigDecimal("1.24")  // 3 is odd, round up
+    readVal(path2) shouldBe new java.math.BigDecimal("1.22")  // 2 is even, keep
+  }
+
+  test("T3-13c: Decimal rounding DOWN (TRUNCATE) at .5 tie truncates") {
+    // "1.235" truncated to scale 2 under DOWN -> 1.23
+    val content = "1.235\n"
+    val path = writeGzipFile("round_down.gz", content)
+
+    val schema = new StructType()
+      .add("val", DecimalType(10, 2), false, new MetadataBuilder().putLong("length", 5).build())
+
+    val df = spark.read
+      .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .schema(schema)
+      .option("decimal_rounding_mode", "DOWN")
+      .load(path)
+
+    val rows = df.collect()
+    rows(0).getDecimal(0) shouldBe new java.math.BigDecimal("1.23")
+  }
+
+  test("T3-14a: Integer value exceeding Int32 range fails under FAILFAST") {
+    // 2^31 = 2147483648 — one more than Int.MaxValue
+    val content = "2147483648\n"
+    val path = writeGzipFile("int_overflow.gz", content)
+
+    val schema = new StructType()
+      .add("val", IntegerType, false, new MetadataBuilder().putLong("length", 10).build())
+
+    val df = spark.read
+      .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .schema(schema)
+      .option("mode", "FAILFAST")
+      .load(path)
+
+    assertThrows[SparkException] {
+      df.collect()
+    }
+  }
+
+  test("T3-14b: ShortType and ByteType in-range values parse correctly") {
+    // short(6): values in -32768..32767. byte(4): values in -128..127.
+    val content = "32767  127\n"
+    val path = writeGzipFile("short_byte.gz", content)
+
+    val schema = new StructType()
+      .add("s", ShortType, false, new MetadataBuilder().putLong("length", 6).build())
+      .add("b", ByteType, false, new MetadataBuilder().putLong("length", 4).build())
+
+    val df = spark.read
+      .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .schema(schema)
+      .load(path)
+
+    val rows = df.collect()
+    rows.length shouldBe 1
+    rows(0).getShort(0) shouldBe 32767.toShort
+    rows(0).getByte(1) shouldBe 127.toByte
+  }
+
+  test("T3-14c: ShortType out-of-range value fails under FAILFAST") {
+    // 32768 is one more than Short.MaxValue
+    val content = "032768\n"
+    val path = writeGzipFile("short_overflow.gz", content)
+
+    val schema = new StructType()
+      .add("s", ShortType, false, new MetadataBuilder().putLong("length", 6).build())
+
+    val df = spark.read
+      .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .schema(schema)
+      .option("mode", "FAILFAST")
+      .load(path)
+
+    assertThrows[SparkException] {
+      df.collect()
+    }
+  }
+
+  test("T3-15: Double/Float parse correctly including scientific notation") {
+    // double(12): "1.23456789e2" = 123.456789, float(8): "3.14e0" = 3.14
+    val content = "1.23456789e23.14e0 \n"
+    val path = writeGzipFile("float_sci.gz", content)
+
+    val schema = new StructType()
+      .add("dbl", DoubleType, false, new MetadataBuilder().putLong("length", 12).build())
+      .add("flt", FloatType, false, new MetadataBuilder().putLong("length", 7).build())
+
+    val df = spark.read
+      .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .schema(schema)
+      .load(path)
+
+    val rows = df.collect()
+    rows.length shouldBe 1
+    rows(0).getDouble(0) shouldBe 1.23456789e2 +- 0.0001
+    rows(0).getFloat(1).toDouble shouldBe 3.14 +- 0.001
+  }
+
+  test("T3-16: null_guard global sentinel yields null for matching fields") {
+    // null_guard = "NULLA". Fields that trim to "NULLA" should become null.
+    val content = "001NULLA\n002 9999\n"
+    val path = writeGzipFile("null_guard_sentinel.gz", content)
+
+    val schema = new StructType()
+      .add("id", IntegerType, false, new MetadataBuilder().putLong("length", 3).build())
+      .add("val", IntegerType, true, new MetadataBuilder().putLong("length", 5).build())
+
+    val df = spark.read
+      .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .schema(schema)
+      .option("null_guard", "NULLA")
+      .load(path)
+
+    val rows = df.collect()
+    rows.length shouldBe 2
+    rows(0).getInt(0) shouldBe 1
+    rows(0).isNullAt(1) shouldBe true   // "NULLA" => null
+    rows(1).getInt(0) shouldBe 2
+    rows(1).getInt(1) shouldBe 9999
+  }
+
+  test("T3-17a: blank_as_null=true converts an all-space field to null") {
+    val content = "001     \n002  100\n"
+    val path = writeGzipFile("blank_as_null_true.gz", content)
+
+    val schema = new StructType()
+      .add("id", IntegerType, false, new MetadataBuilder().putLong("length", 3).build())
+      .add("val", IntegerType, true, new MetadataBuilder().putLong("length", 5).build())
+
+    val df = spark.read
+      .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .schema(schema)
+      .option("blank_as_null", "true")
+      .load(path)
+
+    val rows = df.collect()
+    rows(0).isNullAt(1) shouldBe true
+    rows(1).getInt(1) shouldBe 100
+  }
+
+  test("T3-17b: blank_as_null=false treats an all-space string field as empty string (not null)") {
+    val content = "001     \n"
+    val path = writeGzipFile("blank_as_null_false.gz", content)
+
+    val schema = new StructType()
+      .add("id", IntegerType, false, new MetadataBuilder().putLong("length", 3).build())
+      .add("name", StringType, true, new MetadataBuilder().putLong("length", 5).build())
+
+    val df = spark.read
+      .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .schema(schema)
+      .option("blank_as_null", "false")
+      .load(path)
+
+    val rows = df.collect()
+    // With blank_as_null=false the trimmed empty string is still written (not null).
+    rows(0).isNullAt(1) shouldBe false
+    rows(0).getString(1) shouldBe ""
+  }
+
+  test("T3-18: zero_numerics_as_null converts literal 0 and 0.00 to null") {
+    // id(3) int_val(5) dec_val(6). Rows: 0 / 0.00 should be null.
+    val content =
+      "001    0  0.00\n" +
+      "002   42  1.50\n"
+    val path = writeGzipFile("zero_as_null.gz", content)
+
+    val schema = new StructType()
+      .add("id", IntegerType, false, new MetadataBuilder().putLong("length", 3).build())
+      .add("int_val", IntegerType, true, new MetadataBuilder().putLong("length", 5).build())
+      .add("dec_val", DecimalType(6, 2), true, new MetadataBuilder().putLong("length", 6).build())
+
+    val df = spark.read
+      .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .schema(schema)
+      .option("zero_numerics_as_null", "true")
+      .load(path)
+
+    val rows = df.collect()
+    rows.length shouldBe 2
+
+    rows(0).getInt(0) shouldBe 1
+    rows(0).isNullAt(1) shouldBe true   // 0 => null
+    rows(0).isNullAt(2) shouldBe true   // 0.00 => null
+
+    rows(1).getInt(0) shouldBe 2
+    rows(1).getInt(1) shouldBe 42
+    rows(1).getDecimal(2) shouldBe new java.math.BigDecimal("1.50")
+  }
+
+  test("T3-19: Null (blank_as_null) in a filter column is not matched; null in agg column skipped by SUM/MIN/MAX but counted by count(*)") {
+    import org.apache.spark.sql.functions.{count, sum, min, max, lit, col}
+    // id(3) cat(5) val(5).
+    // Row 1: cat="AAA  " => trimmed "AAA", val=10
+    // Row 2: cat="     " => null (blank_as_null), val=20 => val=20
+    // Row 3: cat="BBB  " => trimmed "BBB", val="     " => null
+    // Each record is exactly 13 bytes: id(3) cat(8) val(2).
+    val content =
+      "001AAA     10\n" +   // cat="AAA", val=10
+      "002        20\n" +   // cat=blank -> null, val=20
+      "003BBB       \n"     // cat="BBB", val=blank -> null
+    val path = writeGzipFile("null_in_filter_and_agg.gz", content)
+
+    val schema = new StructType()
+      .add("id", IntegerType, false, new MetadataBuilder().putLong("length", 3).build())
+      .add("cat", StringType, true, new MetadataBuilder().putLong("length", 8).build())
+      .add("val", IntegerType, true, new MetadataBuilder().putLong("length", 2).build())
+
+    val df = spark.read
+      .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .schema(schema)
+      .option("blank_as_null", "true")
+      .load(path)
+
+    // Null in filter column: cat = "AAA" should return only row 1 (row 2 is null, not matched)
+    val filtered = df.filter(col("cat") === "AAA").collect()
+    filtered.length shouldBe 1
+    filtered(0).getInt(0) shouldBe 1
+
+    // count(*) counts all 3 rows regardless of nulls in val
+    val cntResult = df.agg(count(lit(1))).collect()(0)
+    cntResult.getLong(0) shouldBe 3L
+
+    // SUM/MIN/MAX over val: row 3 val is null, so it is skipped — sum = 10+20 = 30
+    val aggResult = df.agg(sum(col("val")), min(col("val")), max(col("val"))).collect()(0)
+    aggResult.getLong(0) shouldBe 30L
+    aggResult.getInt(1) shouldBe 10
+    aggResult.getInt(2) shouldBe 20
+  }
+
+  // ---------------------------------------------------------------------------
+  // Tier 4 — record structure & modes
+  // ---------------------------------------------------------------------------
+
+  test("T4-20: Fixed-length mode (record_length option) parses correctly with no newline delimiter") {
+    // 5 records * 8 chars each, no newlines.
+    val content = "00100010" + "00200020" + "00300030" + "00400040" + "00500050"
+    val path = writeGzipFile("fixed_len_mode.gz", content)
+
+    val schema = new StructType()
+      .add("id", IntegerType, false, new MetadataBuilder().putLong("length", 3).build())
+      .add("val", IntegerType, false, new MetadataBuilder().putLong("length", 5).build())
+
+    val df = spark.read
+      .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .schema(schema)
+      .option("record_length", "8")
+      .load(path)
+
+    val rows = df.collect()
+    rows.length shouldBe 5
+    rows(0).getInt(0) shouldBe 1
+    rows(0).getInt(1) shouldBe 10
+    rows(4).getInt(0) shouldBe 5
+    rows(4).getInt(1) shouldBe 50
+  }
+
+  test("T4-21: CRLF (\\r\\n) line endings parse correctly with trailing \\r trimmed") {
+    val content = "001  50\r\n002  75\r\n003 100\r\n"
+    val path = writeGzipFile("crlf.gz", content)
+
+    val schema = new StructType()
+      .add("id", IntegerType, false, new MetadataBuilder().putLong("length", 3).build())
+      .add("val", IntegerType, false, new MetadataBuilder().putLong("length", 4).build())
+
+    val df = spark.read
+      .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .schema(schema)
+      .option("line_delimiter", "\n")
+      .load(path)
+
+    val rows = df.collect()
+    rows.length shouldBe 3
+    rows(0).getInt(0) shouldBe 1
+    rows(0).getInt(1) shouldBe 50
+    rows(1).getInt(0) shouldBe 2
+    rows(1).getInt(1) shouldBe 75
+    rows(2).getInt(0) shouldBe 3
+    rows(2).getInt(1) shouldBe 100
+  }
+
+  test("T4-22: Last record with NO trailing newline is still parsed") {
+    // No trailing newline after the third record.
+    val content = "001  50\n002  75\n003 100"
+    val path = writeGzipFile("no_trailing_nl.gz", content)
+
+    val schema = new StructType()
+      .add("id", IntegerType, false, new MetadataBuilder().putLong("length", 3).build())
+      .add("val", IntegerType, false, new MetadataBuilder().putLong("length", 4).build())
+
+    val df = spark.read
+      .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .schema(schema)
+      .load(path)
+
+    val rows = df.collect()
+    rows.length shouldBe 3
+    rows(2).getInt(0) shouldBe 3
+    rows(2).getInt(1) shouldBe 100
+  }
+
+  test("T4-23a: Short/malformed record under FAILFAST throws SparkException") {
+    // Record "001" is only 3 chars; schema expects 3+4=7 chars => bounds fail.
+    val content = "001  50\n002\n003 100\n"
+    val path = writeGzipFile("malformed_failfast2.gz", content)
+
+    val schema = new StructType()
+      .add("id", IntegerType, false, new MetadataBuilder().putLong("length", 3).build())
+      .add("val", IntegerType, false, new MetadataBuilder().putLong("length", 4).build())
+
+    val df = spark.read
+      .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .schema(schema)
+      .option("mode", "FAILFAST")
+      .load(path)
+
+    assertThrows[SparkException] {
+      df.collect()
+    }
+  }
+
+  test("T4-23b: Short/malformed record under PERMISSIVE places raw record into _corrupt_record column") {
+    val content = "001  50\n002\n003 100\n"
+    val path = writeGzipFile("malformed_permissive2.gz", content)
+
+    val schema = new StructType()
+      .add("id", IntegerType, true, new MetadataBuilder().putLong("length", 3).build())
+      .add("val", IntegerType, true, new MetadataBuilder().putLong("length", 4).build())
+      .add("_corrupt_record", StringType, true)
+
+    val df = spark.read
+      .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .schema(schema)
+      .option("mode", "PERMISSIVE")
+      .load(path)
+
+    val rows = df.collect()
+    rows.length shouldBe 3
+
+    rows(0).getInt(0) shouldBe 1
+    rows(0).isNullAt(2) shouldBe true
+
+    // Short record "002" should be in _corrupt_record
+    rows(1).isNullAt(0) shouldBe true
+    rows(1).isNullAt(1) shouldBe true
+    rows(1).isNullAt(2) shouldBe false
+    rows(1).getString(2) shouldBe "002"
+
+    rows(2).getInt(0) shouldBe 3
+    rows(2).isNullAt(2) shouldBe true
+  }
+
+  test("T4-23c: Short/malformed record under DROPMALFORMED drops the row") {
+    val content = "001  50\n002\n003 100\n"
+    val path = writeGzipFile("malformed_drop2.gz", content)
+
+    val schema = new StructType()
+      .add("id", IntegerType, false, new MetadataBuilder().putLong("length", 3).build())
+      .add("val", IntegerType, false, new MetadataBuilder().putLong("length", 4).build())
+
+    val df = spark.read
+      .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .schema(schema)
+      .option("mode", "DROPMALFORMED")
+      .load(path)
+
+    val rows = df.collect()
+    rows.length shouldBe 2
+    rows(0).getInt(0) shouldBe 1
+    rows(1).getInt(0) shouldBe 3
+  }
+
+  test("T4-24: Latin-1 encoding: a high-byte value transcodes to correct UTF-8 string") {
+    // Field layout: id(3) + name(6 Latin-1 bytes).
+    // "caf\xE9  " in Latin-1 is "café" with trailing spaces -> trimmed "café"
+    val rawBytes: Array[Byte] = Array(
+      '0'.toByte, '0'.toByte, '1'.toByte,
+      'c'.toByte, 'a'.toByte, 'f'.toByte, 0xE9.toByte, ' '.toByte, ' '.toByte,
+      '\n'.toByte
+    )
+    val path = writeGzipBytes("latin1_cafe.gz", rawBytes)
+
+    val schema = new StructType()
+      .add("id", IntegerType, false, new MetadataBuilder().putLong("length", 3).build())
+      .add("name", StringType, false, new MetadataBuilder().putLong("length", 6).build())
+
+    val df = spark.read
+      .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .schema(schema)
+      .option("encoding", "ISO-8859-1")
+      .load(path)
+
+    val rows = df.collect()
+    rows.length shouldBe 1
+    rows(0).getInt(0) shouldBe 1
+    rows(0).getString(1) shouldBe "café"
   }
 }
 

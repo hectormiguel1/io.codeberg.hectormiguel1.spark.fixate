@@ -170,6 +170,10 @@ class FixatePartitionReader(
         seg.set(ValueLayout.ADDRESS, offset + 24, MemorySegment.NULL)
         seg.set(ValueLayout.JAVA_INT, offset + 32, 0)
       }
+      // Self-describing source location (original-schema offsets) so the native filter
+      // works even when the column is pruned from the output blueprint.
+      seg.set(ValueLayout.JAVA_INT, offset + 36, f.srcOffset)
+      seg.set(ValueLayout.JAVA_INT, offset + 40, f.srcLength)
     }
     seg
   }
@@ -244,7 +248,9 @@ class FixatePartitionReader(
    * Initializes the native parser engine downcall setup.
    */
   private def initializeNativeEngine(): Unit = {
-    val pushedFiltersList = FixateFilterCompiler.compileFilters(pushedFilters, schema)
+    // Compile filters against the ORIGINAL schema (not the pruned one) so a filter on a
+    // column excluded from the projection still resolves its byte offset/length.
+    val pushedFiltersList = FixateFilterCompiler.compileFilters(pushedFilters, originalSchema, options)
     val filtersSegment = allocateFiltersSegment(pushedFiltersList, arena)
     val reqMem = getRequiredMemory(pushedFiltersList.length, filtersSegment)
     

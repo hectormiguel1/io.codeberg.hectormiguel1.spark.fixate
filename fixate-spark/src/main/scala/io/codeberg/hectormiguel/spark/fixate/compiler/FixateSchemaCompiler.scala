@@ -67,11 +67,17 @@ object FixateSchemaCompiler {
   ): MemorySegment = {
     val fieldSeg = arena.allocate(Layouts.FieldDefinitionLayout)
     dataType match {
-      case BooleanType => compileBoolean(fieldSeg, offset, length, metadata, arena)
-      case StringType  => compileString(fieldSeg, offset, length)
-      case IntegerType => compileInt(fieldSeg, offset, length)
-      case LongType    => compileLong(fieldSeg, offset, length)
-      case dt: DecimalType => compileDecimal(fieldSeg, offset, length, dt)
+      case BooleanType     => compileBoolean(fieldSeg, offset, length, metadata, arena)
+      case StringType      => compileString(fieldSeg, offset, length, metadata, arena)
+      case IntegerType     => compileInt(fieldSeg, offset, length, metadata, arena)
+      case LongType        => compileLong(fieldSeg, offset, length, metadata, arena)
+      case DateType        => compileDate(fieldSeg, offset, length, metadata, arena)
+      case TimestampType   => compileTimestamp(fieldSeg, offset, length, metadata, arena)
+      case ShortType       => compileScalar(fieldSeg, offset, length, metadata, arena, FixateFieldType.Short)
+      case ByteType        => compileScalar(fieldSeg, offset, length, metadata, arena, FixateFieldType.ByteType)
+      case DoubleType      => compileScalar(fieldSeg, offset, length, metadata, arena, FixateFieldType.Double)
+      case FloatType       => compileScalar(fieldSeg, offset, length, metadata, arena, FixateFieldType.Float)
+      case dt: DecimalType => compileDecimal(fieldSeg, offset, length, dt, metadata, arena)
       case st: StructType  => compileStruct(fieldSeg, offset, length, st, parentSchema, options, arena)
       case at: ArrayType   => compileArray(fieldSeg, offset, length, at, metadata, options, arena)
       case other => throw new UnsupportedOperationException(s"Unsupported type $other for fixed-width parsing")
@@ -79,53 +85,133 @@ object FixateSchemaCompiler {
     fieldSeg
   }
 
+  /**
+   * Writes an optional off-heap string pointer+length pair into a FieldDefinition segment.
+   * If str is non-empty, allocates bytes in the arena and writes the address+length.
+   * If str is empty, writes NULL + 0.
+   *
+   * @param fieldSeg     The FieldDefinition memory segment.
+   * @param ptrOffset    Byte offset of the ADDRESS field within the segment.
+   * @param lenOffset    Byte offset of the INT length field within the segment.
+   * @param str          The string to encode (empty = absent).
+   * @param arena        Panama Arena for off-heap allocation.
+   */
+  private def writeOptionalString(
+      fieldSeg: MemorySegment,
+      ptrOffset: Long,
+      lenOffset: Long,
+      str: String,
+      arena: Arena
+  ): Unit = {
+    if (str.nonEmpty) {
+      val bytes = str.getBytes("UTF-8")
+      val strSeg = arena.allocate(ValueLayout.JAVA_BYTE.byteSize() * bytes.length, 1)
+      MemorySegment.copy(MemorySegment.ofArray(bytes), 0L, strSeg, 0L, bytes.length)
+      fieldSeg.set(ValueLayout.ADDRESS, ptrOffset, strSeg)
+      fieldSeg.set(ValueLayout.JAVA_INT, lenOffset, bytes.length)
+    } else {
+      fieldSeg.set(ValueLayout.ADDRESS, ptrOffset, MemorySegment.NULL)
+      fieldSeg.set(ValueLayout.JAVA_INT, lenOffset, 0)
+    }
+  }
+
+  /**
+   * Writes the common null_value (offset 64/72) and format (offset 80/88) fields
+   * from metadata keys "null_value" and "format".  Called by every scalar compiler.
+   */
+  private def writeNullValueAndFormat(fieldSeg: MemorySegment, metadata: Metadata, arena: Arena): Unit = {
+    val nullValueStr = if (metadata != null && metadata.contains("null_value")) {
+      metadata.getString("null_value")
+    } else ""
+    writeOptionalString(fieldSeg, 64L, 72L, nullValueStr, arena)
+
+    val formatStr = if (metadata != null && metadata.contains("format")) {
+      metadata.getString("format")
+    } else ""
+    writeOptionalString(fieldSeg, 80L, 88L, formatStr, arena)
+  }
+
   private def compileBoolean(fieldSeg: MemorySegment, offset: Int, length: Int, metadata: Metadata, arena: Arena): Unit = {
     fieldSeg.set(ValueLayout.JAVA_BYTE, 0, FixateFieldType.Boolean)
     fieldSeg.set(ValueLayout.JAVA_INT, 4, offset)
     fieldSeg.set(ValueLayout.JAVA_INT, 8, length)
-    
+
     val trueValueStr = if (metadata != null && metadata.contains("true_value")) {
       metadata.getString("true_value")
-    } else {
-      ""
-    }
-    
-    if (trueValueStr.nonEmpty) {
-      val bytes = trueValueStr.getBytes("UTF-8")
-      val strSeg = arena.allocate(ValueLayout.JAVA_BYTE.byteSize() * bytes.length, 1)
-      MemorySegment.copy(MemorySegment.ofArray(bytes), 0L, strSeg, 0L, bytes.length)
-      fieldSeg.set(ValueLayout.ADDRESS, 48, strSeg)
-      fieldSeg.set(ValueLayout.JAVA_INT, 56, bytes.length)
-    } else {
-      fieldSeg.set(ValueLayout.ADDRESS, 48, MemorySegment.NULL)
-      fieldSeg.set(ValueLayout.JAVA_INT, 56, 0)
-    }
+    } else ""
+    writeOptionalString(fieldSeg, 48L, 56L, trueValueStr, arena)
+    writeNullValueAndFormat(fieldSeg, metadata, arena)
   }
 
-  private def compileString(fieldSeg: MemorySegment, offset: Int, length: Int): Unit = {
+  private def compileString(fieldSeg: MemorySegment, offset: Int, length: Int, metadata: Metadata, arena: Arena): Unit = {
     fieldSeg.set(ValueLayout.JAVA_BYTE, 0, FixateFieldType.String)
     fieldSeg.set(ValueLayout.JAVA_INT, 4, offset)
     fieldSeg.set(ValueLayout.JAVA_INT, 8, length)
+    // true_value_ptr/len not applicable for String; zero them.
+    fieldSeg.set(ValueLayout.ADDRESS, 48L, MemorySegment.NULL)
+    fieldSeg.set(ValueLayout.JAVA_INT, 56, 0)
+    writeNullValueAndFormat(fieldSeg, metadata, arena)
   }
 
-  private def compileInt(fieldSeg: MemorySegment, offset: Int, length: Int): Unit = {
+  private def compileInt(fieldSeg: MemorySegment, offset: Int, length: Int, metadata: Metadata, arena: Arena): Unit = {
     fieldSeg.set(ValueLayout.JAVA_BYTE, 0, FixateFieldType.Int)
     fieldSeg.set(ValueLayout.JAVA_INT, 4, offset)
     fieldSeg.set(ValueLayout.JAVA_INT, 8, length)
+    fieldSeg.set(ValueLayout.ADDRESS, 48L, MemorySegment.NULL)
+    fieldSeg.set(ValueLayout.JAVA_INT, 56, 0)
+    writeNullValueAndFormat(fieldSeg, metadata, arena)
   }
 
-  private def compileLong(fieldSeg: MemorySegment, offset: Int, length: Int): Unit = {
+  private def compileLong(fieldSeg: MemorySegment, offset: Int, length: Int, metadata: Metadata, arena: Arena): Unit = {
     fieldSeg.set(ValueLayout.JAVA_BYTE, 0, FixateFieldType.Long)
     fieldSeg.set(ValueLayout.JAVA_INT, 4, offset)
     fieldSeg.set(ValueLayout.JAVA_INT, 8, length)
+    fieldSeg.set(ValueLayout.ADDRESS, 48L, MemorySegment.NULL)
+    fieldSeg.set(ValueLayout.JAVA_INT, 56, 0)
+    writeNullValueAndFormat(fieldSeg, metadata, arena)
   }
 
-  private def compileDecimal(fieldSeg: MemorySegment, offset: Int, length: Int, dt: DecimalType): Unit = {
+  private def compileDate(fieldSeg: MemorySegment, offset: Int, length: Int, metadata: Metadata, arena: Arena): Unit = {
+    fieldSeg.set(ValueLayout.JAVA_BYTE, 0, FixateFieldType.Date)
+    fieldSeg.set(ValueLayout.JAVA_INT, 4, offset)
+    fieldSeg.set(ValueLayout.JAVA_INT, 8, length)
+    fieldSeg.set(ValueLayout.ADDRESS, 48L, MemorySegment.NULL)
+    fieldSeg.set(ValueLayout.JAVA_INT, 56, 0)
+    writeNullValueAndFormat(fieldSeg, metadata, arena)
+  }
+
+  private def compileTimestamp(fieldSeg: MemorySegment, offset: Int, length: Int, metadata: Metadata, arena: Arena): Unit = {
+    fieldSeg.set(ValueLayout.JAVA_BYTE, 0, FixateFieldType.Timestamp)
+    fieldSeg.set(ValueLayout.JAVA_INT, 4, offset)
+    fieldSeg.set(ValueLayout.JAVA_INT, 8, length)
+    fieldSeg.set(ValueLayout.ADDRESS, 48L, MemorySegment.NULL)
+    fieldSeg.set(ValueLayout.JAVA_INT, 56, 0)
+    writeNullValueAndFormat(fieldSeg, metadata, arena)
+  }
+
+  /**
+   * Compiles a fixed-type scalar column (Short/Byte/Double/Float) — same off-heap
+   * layout as Int/Long (type code + offset + length, no boolean true_value), plus the
+   * per-column null_value/format metadata. The native engine already parses these types.
+   */
+  private def compileScalar(fieldSeg: MemorySegment, offset: Int, length: Int, metadata: Metadata, arena: Arena, typeCode: Byte): Unit = {
+    fieldSeg.set(ValueLayout.JAVA_BYTE, 0, typeCode)
+    fieldSeg.set(ValueLayout.JAVA_INT, 4, offset)
+    fieldSeg.set(ValueLayout.JAVA_INT, 8, length)
+    fieldSeg.set(ValueLayout.ADDRESS, 48L, MemorySegment.NULL)
+    fieldSeg.set(ValueLayout.JAVA_INT, 56, 0)
+    writeNullValueAndFormat(fieldSeg, metadata, arena)
+  }
+
+  private def compileDecimal(fieldSeg: MemorySegment, offset: Int, length: Int, dt: DecimalType, metadata: Metadata, arena: Arena): Unit = {
     fieldSeg.set(ValueLayout.JAVA_BYTE, 0, FixateFieldType.Decimal)
     fieldSeg.set(ValueLayout.JAVA_BYTE, 1, dt.precision.toByte)
     fieldSeg.set(ValueLayout.JAVA_BYTE, 2, dt.scale.toByte)
     fieldSeg.set(ValueLayout.JAVA_INT, 4, offset)
     fieldSeg.set(ValueLayout.JAVA_INT, 8, length)
+    fieldSeg.set(ValueLayout.ADDRESS, 48L, MemorySegment.NULL)
+    fieldSeg.set(ValueLayout.JAVA_INT, 56, 0)
+    writeNullValueAndFormat(fieldSeg, metadata, arena)
   }
 
   private def buildOriginalFieldsMap(
