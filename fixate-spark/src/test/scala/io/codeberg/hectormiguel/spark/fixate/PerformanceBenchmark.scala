@@ -21,7 +21,8 @@ object PerformanceBenchmark {
       runBaseline: Boolean,
       numFiles: Int,
       typeDir: File,
-      flat: Boolean
+      flat: Boolean,
+      dataSchema: org.apache.spark.sql.types.StructType
   )
 
   def main(args: Array[String]): Unit = {
@@ -141,7 +142,7 @@ object PerformanceBenchmark {
     executeBenchmark(
       readDf,
       baselineDfOpt,
-      BenchmarkContext(spark, listener, runBaseline, numFiles, typeDir, flat)
+      BenchmarkContext(spark, listener, runBaseline, numFiles, typeDir, flat, schema)
     )
   }
 
@@ -191,8 +192,17 @@ object PerformanceBenchmark {
     val sumExprs = sumCols.map(c => sum(col(c)))
     val colCount = readDf.schema.fields.length
 
+    // Fair naive baseline for column-reduced queries: parse ONLY the referenced
+    // columns (a hand-written parser wouldn't materialize all 110 fields to keep a few).
+    def proj(cols: String*): Option[DataFrame] =
+      if (ctx.runBaseline)
+        Some(BenchmarkBaseline.projectedBaseline(ctx.spark, ctx.dataSchema, cols, ctx.typeDir))
+      else None
+
     // (id, label, mkFixateDf, mkBaselineDf). DataFrames are thunks rebuilt per run
     // (see runPhase: defeats shuffle-output reuse for the aggregate phases).
+    // Phases 1/3/4/9 keep the full-parse baseline (they reference all columns);
+    // 2/5/6/7/8/10 use a column-aware baseline that only parses what they touch.
     val phases: Seq[(Int, String, () => DataFrame, () => Option[DataFrame])] =
       Seq(
         (
@@ -205,7 +215,7 @@ object PerformanceBenchmark {
           2,
           "PHASE 2: COLUMN PRUNING (11 COLUMNS SELECT)",
           () => readDf.select(prunedColumns.map(col): _*),
-          () => baselineDfOpt.map(_.select(prunedColumns.map(col): _*))
+          () => proj(prunedColumns: _*)
         ),
         (
           3,
@@ -223,26 +233,29 @@ object PerformanceBenchmark {
           5,
           "PHASE 5: COUNT(*) AGGREGATE",
           () => readDf.agg(countAgg.head, countAgg.tail: _*),
-          () => baselineDfOpt.map(_.agg(countAgg.head, countAgg.tail: _*))
+          () =>
+            if (ctx.runBaseline)
+              Some(BenchmarkBaseline.lineCountBaseline(ctx.spark, ctx.typeDir).agg(countAgg.head, countAgg.tail: _*))
+            else None
         ),
         (
           6,
           "PHASE 6: SUM AGGREGATE (7 NUMERIC COLUMNS)",
           () => readDf.agg(sumExprs.head, sumExprs.tail: _*),
-          () => baselineDfOpt.map(_.agg(sumExprs.head, sumExprs.tail: _*))
+          () => proj(sumCols: _*).map(_.agg(sumExprs.head, sumExprs.tail: _*))
         ),
         // int_1 = rowIdx+1 (ascending, unique per row) -> int_1 < 500000 is selective.
         (
           7,
           "PHASE 7: PROJECTION + PREDICATE (4 cols, int_1 < 500000)",
           () => readDf.select("str_1", "str_2", "int_1", "int_2").filter(col("int_1") < 500000),
-          () => baselineDfOpt.map(_.select("str_1", "str_2", "int_1", "int_2").filter(col("int_1") < 500000))
+          () => proj("str_1", "str_2", "int_1", "int_2").map(_.filter(col("int_1") < 500000))
         ),
         (
           8,
           "PHASE 8: FILTER + SUM AGGREGATE (sum(int_2) where int_1 < 500000)",
           () => readDf.filter(col("int_1") < 500000).agg(sum(col("int_2"))),
-          () => baselineDfOpt.map(_.filter(col("int_1") < 500000).agg(sum(col("int_2"))))
+          () => proj("int_1", "int_2").map(_.filter(col("int_1") < 500000).agg(sum(col("int_2"))))
         ),
         (
           9,
@@ -254,7 +267,7 @@ object PerformanceBenchmark {
           10,
           "PHASE 10: FILTER ON PRUNED COLUMN (select str_1,str_2 where int_1 < 500000)",
           () => readDf.select("str_1", "str_2").filter(col("int_1") < 500000),
-          () => baselineDfOpt.map(_.select("str_1", "str_2").filter(col("int_1") < 500000))
+          () => proj("str_1", "str_2", "int_1").map(_.filter(col("int_1") < 500000).select("str_1", "str_2"))
         )
       )
 
