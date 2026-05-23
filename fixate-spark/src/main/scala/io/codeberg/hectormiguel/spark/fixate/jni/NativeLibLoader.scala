@@ -192,4 +192,14 @@ object NativeLibLoader {
       ValueLayout.ADDRESS
     )
   )
+
+  /** MethodHandle for native `fixate_set_aggregates` (engine, agg_count, agg_defs ptr). */
+  val fixate_set_aggregates: MethodHandle = linker.downcallHandle(
+    findAddress("fixate_set_aggregates"),
+    FunctionDescriptor.ofVoid(
+      ValueLayout.ADDRESS,
+      ValueLayout.JAVA_INT,
+      ValueLayout.ADDRESS
+    )
+  )
 }

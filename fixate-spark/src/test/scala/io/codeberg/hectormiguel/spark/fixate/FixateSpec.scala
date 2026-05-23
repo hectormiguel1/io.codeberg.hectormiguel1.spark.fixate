@@ -727,6 +727,62 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
     rows(1).getDecimal(2) shouldBe new java.math.BigDecimal("12345678901234.5678")
   }
 
+  test("Push down COUNT/SUM/MIN/MAX aggregates to the native engine") {
+    import org.apache.spark.sql.functions.{count, sum, min, max, lit, col}
+    // id(3) val(4) amt(8); spaces are trimmed by the parser.
+    val content =
+      "001  10  100.50\n" +
+      "002  20  200.25\n" +
+      "003  30   50.00\n"
+    val path = writeGzipFile("agg_test.gz", content)
+
+    val schema = new StructType()
+      .add("id", IntegerType, false, new MetadataBuilder().putLong("length", 3).build())
+      .add("amt_val", IntegerType, false, new MetadataBuilder().putLong("length", 4).build())
+      .add("amt", DecimalType(10, 2), false, new MetadataBuilder().putLong("length", 8).build())
+
+    val df = spark.read
+      .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .schema(schema)
+      .load(path)
+
+    val r = df.agg(
+      count(lit(1)),
+      sum(col("amt_val")),
+      sum(col("amt")),
+      min(col("amt_val")),
+      max(col("amt_val")),
+      min(col("amt")),
+      max(col("amt"))
+    ).collect()(0)
+
+    r.getLong(0) shouldBe 3L                                          // count(*)
+    r.getLong(1) shouldBe 60L                                         // sum(int) -> long
+    r.getDecimal(2) shouldBe new java.math.BigDecimal("350.75")       // sum(decimal)
+    r.getInt(3) shouldBe 10                                           // min(int)
+    r.getInt(4) shouldBe 30                                           // max(int)
+    r.getDecimal(5) shouldBe new java.math.BigDecimal("50.00")        // min(decimal)
+    r.getDecimal(6) shouldBe new java.math.BigDecimal("200.25")       // max(decimal)
+  }
+
+  test("Aggregate pushdown is reflected in the physical plan") {
+    import org.apache.spark.sql.functions.{count, lit}
+    val content = "001\n002\n003\n004\n"
+    val path = writeGzipFile("agg_plan_test.gz", content)
+    val schema = new StructType()
+      .add("id", IntegerType, false, new MetadataBuilder().putLong("length", 3).build())
+    val df = spark.read
+      .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .schema(schema)
+      .load(path)
+
+    val aggDf = df.agg(count(lit(1)))
+    val plan = aggDf.queryExecution.explainString(org.apache.spark.sql.execution.ExplainMode.fromString("simple"))
+    // The v2 scan should advertise a pushed aggregation rather than scanning all rows.
+    plan should include ("PushedAggregation")
+    aggDf.collect()(0).getLong(0) shouldBe 4L
+  }
+
   test("Support FixateMemoryEstimator reporting and recommendations") {
     val schema = new StructType()
       .add("id", IntegerType)

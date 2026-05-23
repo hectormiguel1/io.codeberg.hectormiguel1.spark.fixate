@@ -1,0 +1,207 @@
+package aggregate
+
+import "core:strconv"
+
+import bp "../blueprint"
+import eng "../engine"
+import wr "../writer"
+import dec "../decimal"
+
+// AggOp enumerates the supported aggregate operations.
+// Values must match the u8 op codes in FixateAggDef.
+AggOp :: enum u8 {
+    CountStar = 0,
+    Sum       = 1,
+    Min       = 2,
+    Max       = 3,
+    CountCol  = 4,
+}
+
+// agg_is_integral returns true when the type is an integer-backed numeric.
+agg_is_integral :: proc(tc: bp.FieldType) -> bool {
+    #partial switch tc {
+    case .Byte, .Short, .Int, .Long, .Date, .Timestamp:
+        return true
+    }
+    return false
+}
+
+// agg_is_float returns true for Float or Double.
+agg_is_float :: proc(tc: bp.FieldType) -> bool {
+    return tc == .Float || tc == .Double
+}
+
+// agg_update_record processes one DATA record, updating all agg accumulators.
+// Called from parse_normal_record when agg_mode is active.
+agg_update_record :: proc(engine: ^eng.EngineInstance, record: []u8) {
+    rounding := int(engine.config.decimal_rounding_mode)
+    for i in 0..<int(engine.agg_count) {
+        def := &engine.agg_defs[i]
+        state := &engine.agg_states[i]
+        op := AggOp(def.op)
+
+        if op == .CountStar {
+            state.acc_i64 += 1
+            continue
+        }
+
+        // Bounds-guard the field window in the raw record.
+        off := int(def.src_offset)
+        length := int(def.src_length)
+        if off + length > len(record) do continue
+
+        raw := record[off : off + length]
+        trimmed := wr.trim_space_bytes(raw)
+
+        if wr.is_field_null(engine, trimmed) do continue
+
+        if op == .CountCol {
+            state.acc_i64 += 1
+            continue
+        }
+
+        tc := bp.FieldType(def.type_code)
+
+        if agg_is_integral(tc) {
+            val, ok := wr.parse_long_fast(trimmed)
+            if !ok do continue
+            switch op {
+            case .Sum:
+                state.seen = true
+                state.acc_i64 += val
+            case .Min:
+                if !state.seen || val < state.acc_i64 {
+                    state.seen = true
+                    state.acc_i64 = val
+                }
+            case .Max:
+                if !state.seen || val > state.acc_i64 {
+                    state.seen = true
+                    state.acc_i64 = val
+                }
+            case .CountStar, .CountCol:
+                // handled above
+            }
+        } else if tc == .Decimal {
+            val, ok := dec.parse_decimal_fast(trimmed, int(def.precision), int(def.scale), rounding)
+            if !ok do continue
+            switch op {
+            case .Sum:
+                state.seen = true
+                state.acc_i128 += val
+            case .Min:
+                if !state.seen || val < state.acc_i128 {
+                    state.seen = true
+                    state.acc_i128 = val
+                }
+            case .Max:
+                if !state.seen || val > state.acc_i128 {
+                    state.seen = true
+                    state.acc_i128 = val
+                }
+            case .CountStar, .CountCol:
+                // handled above
+            }
+        } else if agg_is_float(tc) {
+            val, ok := strconv.parse_f64(string(trimmed))
+            if !ok do continue
+            switch op {
+            case .Sum:
+                state.seen = true
+                state.acc_f64 += val
+            case .Min:
+                if !state.seen || val < state.acc_f64 {
+                    state.seen = true
+                    state.acc_f64 = val
+                }
+            case .Max:
+                if !state.seen || val > state.acc_f64 {
+                    state.seen = true
+                    state.acc_f64 = val
+                }
+            case .CountStar, .CountCol:
+                // handled above
+            }
+        }
+        // String / Boolean / Struct / Array: not aggregatable; silently skip.
+    }
+}
+
+// agg_emit_partial builds the single partial UnsafeRow and writes it into
+// eng.row_buffer, then sets eng.row_ready = true and eng.agg_emitted = true.
+// This must be called exactly once at EOF when agg_mode is active.
+agg_emit_partial :: proc(engine: ^eng.EngineInstance) {
+    // Use get_row_buffer so the partial row lands in the buffer the caller reads:
+    // batch_row_buffer (at batch_write_offset) under fixate_next_rows, else row_buffer.
+    row_buf := wr.get_row_buffer(engine)
+    row_wr: wr.UnsafeRowWriter
+    // Pass nil engine so row_writer_init uses the generic formula
+    // (the output schema is agg_count fields, not blueprint.field_count).
+    wr.row_writer_init(&row_wr, row_buf, u32(engine.agg_count), nil)
+
+    for i in 0..<int(engine.agg_count) {
+        def := &engine.agg_defs[i]
+        state := &engine.agg_states[i]
+        op := AggOp(def.op)
+        tc := bp.FieldType(def.type_code)
+        fi := u32(i)
+
+        switch op {
+        case .CountStar, .CountCol:
+            // COUNT always emits 0 (never null) even when there were no rows.
+            wr.row_writer_write_long(&row_wr, fi, state.acc_i64)
+
+        case .Sum:
+            if !state.seen {
+                wr.row_writer_write_null(&row_wr, fi)
+            } else if agg_is_integral(tc) {
+                wr.row_writer_write_long(&row_wr, fi, state.acc_i64)
+            } else if tc == .Decimal {
+                // Output precision = min(38, source_precision + 10), scale = source_scale.
+                out_prec := int(def.precision) + 10
+                if out_prec > 38 do out_prec = 38
+                if out_prec <= 18 {
+                    wr.row_writer_write_long(&row_wr, fi, i64(state.acc_i128))
+                } else {
+                    wr.row_writer_write_decimal_large(&row_wr, fi, state.acc_i128)
+                }
+            } else if agg_is_float(tc) {
+                wr.row_writer_write_double(&row_wr, fi, state.acc_f64)
+            } else {
+                wr.row_writer_write_null(&row_wr, fi)
+            }
+
+        case .Min, .Max:
+            if !state.seen {
+                wr.row_writer_write_null(&row_wr, fi)
+            } else {
+                #partial switch tc {
+                case .Int, .Date:
+                    wr.row_writer_write_int(&row_wr, fi, i32(state.acc_i64))
+                case .Long, .Timestamp:
+                    wr.row_writer_write_long(&row_wr, fi, state.acc_i64)
+                case .Short:
+                    wr.row_writer_write_short(&row_wr, fi, i16(state.acc_i64))
+                case .Byte:
+                    wr.row_writer_write_byte(&row_wr, fi, u8(state.acc_i64))
+                case .Float:
+                    wr.row_writer_write_float(&row_wr, fi, f32(state.acc_f64))
+                case .Double:
+                    wr.row_writer_write_double(&row_wr, fi, state.acc_f64)
+                case .Decimal:
+                    if int(def.precision) <= 18 {
+                        wr.row_writer_write_long(&row_wr, fi, i64(state.acc_i128))
+                    } else {
+                        wr.row_writer_write_decimal_large(&row_wr, fi, state.acc_i128)
+                    }
+                case:
+                    wr.row_writer_write_null(&row_wr, fi)
+                }
+            }
+        }
+    }
+
+    engine.last_row_size = i32(wr.row_writer_get_size(&row_wr))
+    engine.row_ready = true
+    engine.agg_emitted = true
+}

@@ -137,39 +137,48 @@ object PerformanceBenchmark {
       "int_1", "int_2", "int_3", "int_4", "int_5",
       if (ctx.flat) "long_1" else "struct_1"
     )
-    val fixatePrunedDf = readDf.select(prunedColumns.map(col): _*)
-    val fixateLimitDf = readDf.limit(100000)
-    val fixateFilteredDf = readDf.filter("str_1 = 'str_val'")
-
     // count(*) references no columns -> the scan prunes to an empty required schema,
     // isolating pure row-iteration cost from field parsing.
     val countAgg = Seq(count(lit(1)))
     // sum over a mix of int/long/decimal columns -> column-pruned numeric parse + hash aggregate.
     val sumCols = Seq("int_1", "int_2", "int_3", "long_1", "long_2", "dec_1", "dec_2")
     val sumExprs = sumCols.map(c => sum(col(c)))
-    val fixateCountDf = readDf.agg(countAgg.head, countAgg.tail: _*)
-    val fixateSumDf = readDf.agg(sumExprs.head, sumExprs.tail: _*)
+    val colCount = readDf.schema.fields.length
 
-    val resFull = BenchmarkPhaseRunner.runPhase("PHASE 1: FULL SCHEMA BENCHMARK", readDf, baselineDfOpt, 3, ctx.spark, ctx.listener)
-    val resPruned = BenchmarkPhaseRunner.runPhase("PHASE 2: COLUMN PRUNING BENCHMARK", fixatePrunedDf, baselineDfOpt.map(_.select(prunedColumns.map(col): _*)), 3, ctx.spark, ctx.listener)
-    val resLimit = BenchmarkPhaseRunner.runPhase("PHASE 3: LIMIT QUERY BENCHMARK", fixateLimitDf, baselineDfOpt.map(_.limit(100000)), 3, ctx.spark, ctx.listener)
-    val resFiltered = BenchmarkPhaseRunner.runPhase("PHASE 4: PREDICATE PUSHDOWN BENCHMARK", fixateFilteredDf, baselineDfOpt.map(_.filter("str_1 = 'str_val'")), 3, ctx.spark, ctx.listener)
-    val resCount = BenchmarkPhaseRunner.runPhase("PHASE 5: COUNT(*) AGGREGATE", fixateCountDf, baselineDfOpt.map(_.agg(countAgg.head, countAgg.tail: _*)), 3, ctx.spark, ctx.listener)
-    val resSum = BenchmarkPhaseRunner.runPhase("PHASE 6: SUM AGGREGATE (7 NUMERIC COLUMNS)", fixateSumDf, baselineDfOpt.map(_.agg(sumExprs.head, sumExprs.tail: _*)), 3, ctx.spark, ctx.listener)
+    // (id, label, mkFixateDf, mkBaselineDf). DataFrames are thunks rebuilt per run
+    // (see runPhase: defeats shuffle-output reuse for the aggregate phases).
+    val phases: Seq[(Int, String, () => DataFrame, () => Option[DataFrame])] = Seq(
+      (1, s"PHASE 1: FULL SCHEMA ($colCount COLUMNS)",
+        () => readDf, () => baselineDfOpt),
+      (2, "PHASE 2: COLUMN PRUNING (11 COLUMNS SELECT)",
+        () => readDf.select(prunedColumns.map(col): _*), () => baselineDfOpt.map(_.select(prunedColumns.map(col): _*))),
+      (3, "PHASE 3: LIMIT QUERY (100,000 ROWS)",
+        () => readDf.limit(100000), () => baselineDfOpt.map(_.limit(100000))),
+      (4, "PHASE 4: PREDICATE PUSHDOWN (str_1 = 'str_val')",
+        () => readDf.filter("str_1 = 'str_val'"), () => baselineDfOpt.map(_.filter("str_1 = 'str_val'"))),
+      (5, "PHASE 5: COUNT(*) AGGREGATE",
+        () => readDf.agg(countAgg.head, countAgg.tail: _*), () => baselineDfOpt.map(_.agg(countAgg.head, countAgg.tail: _*))),
+      (6, "PHASE 6: SUM AGGREGATE (7 NUMERIC COLUMNS)",
+        () => readDf.agg(sumExprs.head, sumExprs.tail: _*), () => baselineDfOpt.map(_.agg(sumExprs.head, sumExprs.tail: _*)))
+    )
+
+    // -Dbenchmark.phases=5,6 runs a subset (e.g. to perf-profile the aggregate
+    // phases in isolation). Default: all phases.
+    val selected = System.getProperty("benchmark.phases", "1,2,3,4,5,6")
+      .split(",").map(_.trim).filter(_.nonEmpty).map(_.toInt).toSet
+
+    val results = phases.filter(p => selected.contains(p._1)).map { case (_, label, mkFixate, mkBaseline) =>
+      (label, BenchmarkPhaseRunner.runPhase(label, mkFixate, mkBaseline, 3, ctx.spark, ctx.listener))
+    }
 
     val exactBytes = (1 to ctx.numFiles).map(i => new File(ctx.typeDir, s"benchmark_$i.gz").length()).sum
-    printComprehensiveResults(exactBytes, ctx.runBaseline, resFull, resPruned, resLimit, resFiltered, resCount, resSum)
+    printComprehensiveResults(exactBytes, ctx.runBaseline, results)
   }
 
   private def printComprehensiveResults(
       exactBytes: Long,
       runBaseline: Boolean,
-      resFull: PhaseResult,
-      resPruned: PhaseResult,
-      resLimit: PhaseResult,
-      resFiltered: PhaseResult,
-      resCount: PhaseResult,
-      resSum: PhaseResult
+      results: Seq[(String, PhaseResult)]
   ): Unit = {
     val sizeGB = exactBytes.toDouble / (1024 * 1024 * 1024)
     println(f"\n=================================================================")
@@ -177,12 +186,7 @@ object PerformanceBenchmark {
     println(f"=================================================================")
     println(f"Compressed File Footprint on Disk: $sizeGB%.3f GB")
     println(f"-----------------------------------------------------------------")
-    printPhaseReport("PHASE 1: FULL SCHEMA COUNT (140 COLUMNS)", runBaseline, resFull)
-    printPhaseReport("PHASE 2: COLUMN PRUNING (11 COLUMNS SELECT)", runBaseline, resPruned)
-    printPhaseReport("PHASE 3: LIMIT QUERY (100,000 ROWS)", runBaseline, resLimit)
-    printPhaseReport("PHASE 4: PREDICATE PUSHDOWN (str_1 = 'str_val')", runBaseline, resFiltered)
-    printPhaseReport("PHASE 5: COUNT(*) AGGREGATE", runBaseline, resCount)
-    printPhaseReport("PHASE 6: SUM AGGREGATE (7 NUMERIC COLUMNS)", runBaseline, resSum)
+    results.foreach { case (label, res) => printPhaseReport(label, runBaseline, res) }
     println(f"=================================================================")
   }
 

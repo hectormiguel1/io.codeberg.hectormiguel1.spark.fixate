@@ -6,6 +6,7 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.connector.read._
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.sources
+import io.codeberg.hectormiguel.spark.fixate.compiler.FixateAggSpec
 
 /**
  * Factory class for producing FixatePartitionReaders.
@@ -16,16 +17,18 @@ import org.apache.spark.sql.sources
  * @param serializableConf Serializable Hadoop Configuration wrapper.
  * @param limitValue The limit of rows to read.
  * @param pushedFilters The filters pushed down by Spark.
+ * @param aggSpec Pushed aggregate spec, if any.
  */
 class FixatePartitionReaderFactory(
     val originalSchema: StructType,
-    val prunedSchema: StructType, 
+    val prunedSchema: StructType,
     val options: util.Map[String, String],
     val serializableConf: SerializableConfiguration,
     val limitValue: Int,
-    val pushedFilters: Array[sources.Filter]
+    val pushedFilters: Array[sources.Filter],
+    val aggSpec: Option[FixateAggSpec] = None
 ) extends PartitionReaderFactory {
-  
+
   /**
    * Creates a PartitionReader for the given InputPartition.
    *
@@ -35,7 +38,7 @@ class FixatePartitionReaderFactory(
   override def createReader(partition: InputPartition): PartitionReader[InternalRow] = {
     val p = partition.asInstanceOf[FixateInputPartition]
     val ctx = FixateReaderContext(
-      p.path, p.fileIndex, p.fileSize, originalSchema, prunedSchema, options, serializableConf, limitValue, pushedFilters
+      p.path, p.fileIndex, p.fileSize, originalSchema, prunedSchema, options, serializableConf, limitValue, pushedFilters, aggSpec
     )
     new FixatePartitionReader(ctx)
   }

@@ -49,6 +49,44 @@ EngineConfig :: struct {
     data_indicator:        u8,
 }
 
+// FixateAggDef is the 16-byte FFI struct passed by the Scala caller to describe
+// one aggregate operation.  Fields are ordered to match the JVM memory layout
+// documented in the Scala caller:
+//   [0]  op:         u8   — 0=COUNT_STAR,1=SUM,2=MIN,3=MAX,4=COUNT(col)
+//   [1]  type_code:  u8   — source column FieldType (blueprint.FieldType values)
+//   [2]  precision:  u8   — decimal precision of the source column
+//   [3]  scale:      u8   — decimal scale of the source column
+//   [4]  src_offset: u32  — byte offset of the field within the raw record
+//   [8]  src_length: u32  — byte length of the field within the raw record
+//   [12] _padding:   u32  — reserved, must be zero
+FixateAggDef :: struct #packed {
+    op:         u8,
+    type_code:  u8,
+    precision:  u8,
+    scale:      u8,
+    src_offset: u32,
+    src_length: u32,
+    _padding:   u32,
+}
+#assert(size_of(FixateAggDef) == 16)
+
+// MAX_AGGS bounds the number of pushed aggregates so their state can live inline
+// in EngineInstance (part of the single arena allocation) — no post-init allocation.
+MAX_AGGS :: 64
+
+// AggState holds the running accumulator for a single aggregate definition.
+AggState :: struct {
+    // Integer accumulator for integral types (Byte/Short/Int/Long/Date/Timestamp)
+    // and for COUNT_STAR / COUNT(col).
+    acc_i64:  i64,
+    // Decimal accumulator (i128 unscaled value).
+    acc_i128: i128,
+    // Float/double accumulator.
+    acc_f64:  f64,
+    // True once a non-null value has been seen (governs null output for SUM/MIN/MAX).
+    seen:     bool,
+}
+
 EngineInstance :: struct {
     allocator:          mem.Allocator,
     arena:              mem.Arena,
@@ -111,6 +149,15 @@ EngineInstance :: struct {
     filters:            []bp.FilterDefinition,
     char_search_fn:     sh.CharSearchProc,
     schedule:           bp.ParseSchedule,
+
+    // Aggregate mode fields.  Populated by fixate_set_aggregates after initialize.
+    agg_mode:           bool,
+    agg_emitted:        bool,
+    _agg_padding:       [6]u8,
+    agg_count:          i32,
+    // Inline, fixed-capacity: part of the one-shot arena allocation, no make() at runtime.
+    agg_defs:           [MAX_AGGS]FixateAggDef,
+    agg_states:         [MAX_AGGS]AggState,
 }
 
 MetricsStruct :: struct {

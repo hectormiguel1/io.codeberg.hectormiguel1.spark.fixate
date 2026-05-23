@@ -6,6 +6,7 @@ import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.sql.sources
 import io.codeberg.hectormiguel.spark.fixate.metric._
+import io.codeberg.hectormiguel.spark.fixate.compiler.FixateAggSpec
 
 /**
  * Defines the logical scan for the pruned schema.
@@ -15,29 +16,30 @@ import io.codeberg.hectormiguel.spark.fixate.metric._
  * @param options Scan options.
  * @param limitValue Limit value pushed down.
  * @param pushedFilters Filters pushed down.
+ * @param aggSpec Pushed aggregate spec; when present its partial schema is the read schema.
  */
 class FixateScan(
     val originalSchema: StructType,
-    val prunedSchema: StructType, 
+    val prunedSchema: StructType,
     val options: CaseInsensitiveStringMap,
     val limitValue: Int,
-    val pushedFilters: Array[sources.Filter]
+    val pushedFilters: Array[sources.Filter],
+    val aggSpec: Option[FixateAggSpec] = None
 ) extends Scan {
-  
+
   /**
-   * Returns the schema to be read.
-   *
-   * @return Pruned StructType.
+   * Returns the schema to be read: the partial-aggregate schema when an aggregate
+   * was pushed, otherwise the pruned column schema.
    */
-  override def readSchema(): StructType = prunedSchema
-  
+  override def readSchema(): StructType = aggSpec.map(_.partialSchema).getOrElse(prunedSchema)
+
   /**
    * Creates the batch representation.
    *
    * @return A Batch instance.
    */
   override def toBatch(): Batch = {
-    new FixateBatch(originalSchema, prunedSchema, options, limitValue, pushedFilters)
+    new FixateBatch(originalSchema, prunedSchema, options, limitValue, pushedFilters, aggSpec)
   }
 
   /**
@@ -48,7 +50,11 @@ class FixateScan(
   override def description(): String = {
     val filtersStr = if (pushedFilters.nonEmpty) pushedFilters.mkString("[", ", ", "]") else "[]"
     val limitStr = if (limitValue > 0) limitValue.toString else "none"
-    s"FixateScan(filters=$filtersStr, limit=$limitStr)"
+    val aggStr = aggSpec match {
+      case Some(spec) => s", PushedAggregation=[${spec.partialSchema.fieldNames.mkString(", ")}]"
+      case None       => ""
+    }
+    s"FixateScan(filters=$filtersStr, limit=$limitStr$aggStr)"
   }
 
   /**

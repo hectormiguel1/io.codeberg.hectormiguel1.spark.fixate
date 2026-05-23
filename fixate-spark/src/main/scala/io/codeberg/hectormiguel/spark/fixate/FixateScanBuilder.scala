@@ -1,27 +1,33 @@
 package io.codeberg.hectormiguel.spark.fixate
 
 import org.apache.spark.sql.connector.read._
+import org.apache.spark.sql.connector.expressions.aggregate.Aggregation
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.sql.sources
 
+import io.codeberg.hectormiguel.spark.fixate.compiler.{FixateAggregateCompiler, FixateAggSpec}
+
 /**
- * Scan builder that supports required column push-down, limit push-down, and filter push-down.
+ * Scan builder that supports required column push-down, limit push-down, filter
+ * push-down, and aggregate push-down (global COUNT/SUM/MIN/MAX, no GROUP BY).
  *
  * @param schema The full table schema.
  * @param options CaseInsensitiveStringMap containing scan options.
  */
 class FixateScanBuilder(
-    val schema: StructType, 
+    val schema: StructType,
     val options: CaseInsensitiveStringMap
-) extends ScanBuilder 
-  with SupportsPushDownRequiredColumns 
+) extends ScanBuilder
+  with SupportsPushDownRequiredColumns
   with SupportsPushDownLimit
-  with SupportsPushDownFilters {
-  
+  with SupportsPushDownFilters
+  with SupportsPushDownAggregates {
+
   private var prunedSchema: StructType = schema
   private var limitValue: Int = -1
   private var pushedFiltersArray: Array[sources.Filter] = Array.empty
+  private var pushedAgg: Option[FixateAggSpec] = None
 
   /**
    * Captures the pruned schema requested by Spark's optimizer.
@@ -81,11 +87,39 @@ class FixateScanBuilder(
   }
 
   /**
+   * Attempts to push a global aggregate (COUNT/SUM/MIN/MAX, no GROUP BY) to the
+   * native engine. Returns false (leaving aggregation to Spark) when any part is
+   * unsupported.
+   *
+   * @param aggregation The requested aggregation.
+   * @return True if the entire aggregation was accepted.
+   */
+  override def pushAggregation(aggregation: Aggregation): Boolean = {
+    // The native aggregate path accumulates over ALL data records and does not apply
+    // pushed filters, so refuse aggregate push-down when any filter was pushed (Spark
+    // then performs the aggregation itself over the filtered scan).
+    if (pushedFiltersArray.nonEmpty) {
+      pushedAgg = None
+      return false
+    }
+    FixateAggregateCompiler.compile(aggregation, schema, options) match {
+      case Some(spec) => pushedAgg = Some(spec); true
+      case None       => pushedAgg = None; false
+    }
+  }
+
+  /**
+   * Each file is its own partition, so the engine emits PARTIAL aggregates that
+   * Spark must merge across partitions; complete push-down is not claimed.
+   */
+  override def supportCompletePushDown(aggregation: Aggregation): Boolean = false
+
+  /**
    * Builds the logical Scan.
    *
    * @return A Scan instance.
    */
   override def build(): Scan = {
-    new FixateScan(schema, prunedSchema, options, limitValue, pushedFiltersArray)
+    new FixateScan(schema, prunedSchema, options, limitValue, pushedFiltersArray, pushedAgg)
   }
 }

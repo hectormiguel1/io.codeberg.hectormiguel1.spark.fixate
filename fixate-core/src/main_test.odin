@@ -11,6 +11,7 @@ import sh "./search"
 import dec "./decimal"
 import eng "./engine"
 import wr "./writer"
+import ag "./aggregate"
 
 @test
 test_unsafe_row_encoding :: proc(t: ^testing.T) {
@@ -214,4 +215,376 @@ test_decimal_parsing :: proc(t: ^testing.T) {
     len_neg128 := dec.i128_to_biginteger_bytes(-128, buf[:])
     testing.expect(t, len_neg128 == 1, fmt.tprintf("Expected length 1, got %d", len_neg128))
     testing.expect(t, buf[0] == 0x80, "Expected byte 0x80")
+}
+
+// ---------------------------------------------------------------------------
+// Helper: build a minimal EngineInstance in a local arena for aggregate tests.
+// ---------------------------------------------------------------------------
+make_agg_engine :: proc(defs: []eng.FixateAggDef) -> (engine_inst: ^eng.EngineInstance, arena_buf: []u8) {
+    arena_buf = make([]u8, 1024*1024)
+    temp_arena: mem.Arena
+    mem.arena_init(&temp_arena, arena_buf)
+    allocator := mem.arena_allocator(&temp_arena)
+
+    engine_inst, _ = new(eng.EngineInstance, allocator)
+    engine_inst.arena = temp_arena
+    engine_inst.allocator = allocator
+
+    // Minimal config: blank_as_null=true, no null guard.
+    engine_inst.config.blank_as_null = true
+    engine_inst.config.null_guard_len = 0
+    engine_inst.config.null_guard = nil
+    engine_inst.config.decimal_rounding_mode = .HalfUp
+
+    // Copy agg defs into the inline fixed-capacity arrays (no allocation).
+    n := len(defs)
+    if n > eng.MAX_AGGS do n = eng.MAX_AGGS
+    mem.copy(&engine_inst.agg_defs[0], raw_data(defs), n * size_of(eng.FixateAggDef))
+    for i in 0..<n {
+        engine_inst.agg_states[i] = {}
+    }
+    engine_inst.agg_count = i32(n)
+    engine_inst.agg_mode = true
+    engine_inst.agg_emitted = false
+
+    // Allocate a row_buffer large enough for the partial row.
+    engine_inst.row_buffer = make([]u8, 4096, allocator)
+
+    return engine_inst, arena_buf
+}
+
+// ---------------------------------------------------------------------------
+// Test: FixateAggDef layout is exactly 16 bytes.
+// ---------------------------------------------------------------------------
+@test
+test_agg_def_size :: proc(t: ^testing.T) {
+    testing.expect(t, size_of(eng.FixateAggDef) == 16,
+        fmt.tprintf("Expected FixateAggDef size 16, got %d", size_of(eng.FixateAggDef)))
+    // Verify field offsets using offset_of.
+    testing.expect(t, offset_of(eng.FixateAggDef, op)         == 0,  "op offset != 0")
+    testing.expect(t, offset_of(eng.FixateAggDef, type_code)  == 1,  "type_code offset != 1")
+    testing.expect(t, offset_of(eng.FixateAggDef, precision)  == 2,  "precision offset != 2")
+    testing.expect(t, offset_of(eng.FixateAggDef, scale)      == 3,  "scale offset != 3")
+    testing.expect(t, offset_of(eng.FixateAggDef, src_offset) == 4,  "src_offset offset != 4")
+    testing.expect(t, offset_of(eng.FixateAggDef, src_length) == 8,  "src_length offset != 8")
+    testing.expect(t, offset_of(eng.FixateAggDef, _padding)   == 12, "_padding offset != 12")
+}
+
+// ---------------------------------------------------------------------------
+// Test: COUNT(*) increments unconditionally, including blanks.
+// ---------------------------------------------------------------------------
+@test
+test_agg_count_star :: proc(t: ^testing.T) {
+    defs := []eng.FixateAggDef{
+        { op = 0, type_code = u8(bp.FieldType.Long), src_offset = 0, src_length = 5 },
+    }
+    engine_inst, arena_buf := make_agg_engine(defs)
+    defer delete(arena_buf)
+
+    // Feed three records (blanks count too).
+    ag.agg_update_record(engine_inst, transmute([]u8)string("     "))
+    ag.agg_update_record(engine_inst, transmute([]u8)string("00042"))
+    ag.agg_update_record(engine_inst, transmute([]u8)string("00099"))
+
+    testing.expect(t, engine_inst.agg_states[0].acc_i64 == 3,
+        fmt.tprintf("COUNT(*): expected 3, got %d", engine_inst.agg_states[0].acc_i64))
+
+    // Emit and verify partial row.
+    ag.agg_emit_partial(engine_inst)
+    testing.expect(t, engine_inst.row_ready, "row_ready should be true after agg_emit_partial")
+
+    row := engine_inst.row_buffer
+    null_bitset_size := (1 + 63) / 64 * 8  // 8 bytes for 1 field
+    slot_ptr := transmute(^i64)&row[null_bitset_size]
+    testing.expect(t, slot_ptr^ == 3, fmt.tprintf("Emitted COUNT(*) = %d, want 3", slot_ptr^))
+}
+
+// ---------------------------------------------------------------------------
+// Test: SUM(int) -> LongType.
+// ---------------------------------------------------------------------------
+@test
+test_agg_sum_int :: proc(t: ^testing.T) {
+    defs := []eng.FixateAggDef{
+        { op = 1, type_code = u8(bp.FieldType.Int), src_offset = 0, src_length = 5 },
+    }
+    engine_inst, arena_buf := make_agg_engine(defs)
+    defer delete(arena_buf)
+
+    ag.agg_update_record(engine_inst, transmute([]u8)string("   10"))
+    ag.agg_update_record(engine_inst, transmute([]u8)string("   20"))
+    ag.agg_update_record(engine_inst, transmute([]u8)string("   30"))
+
+    testing.expect(t, engine_inst.agg_states[0].acc_i64 == 60,
+        fmt.tprintf("SUM int accumulator: expected 60, got %d", engine_inst.agg_states[0].acc_i64))
+    testing.expect(t, engine_inst.agg_states[0].seen, "seen should be true after non-null rows")
+
+    ag.agg_emit_partial(engine_inst)
+    row := engine_inst.row_buffer
+    null_bitset_size := (1 + 63) / 64 * 8
+    // Verify null bit is clear (not null).
+    word_ptr := transmute(^u64)&row[0]
+    testing.expect(t, (word_ptr^ & 1) == 0, "SUM result should not be null")
+    slot_ptr := transmute(^i64)&row[null_bitset_size]
+    testing.expect(t, slot_ptr^ == 60, fmt.tprintf("Emitted SUM(int) = %d, want 60", slot_ptr^))
+}
+
+// ---------------------------------------------------------------------------
+// Test: SUM(decimal, precision<=18) -> long in partial row.
+// ---------------------------------------------------------------------------
+@test
+test_agg_sum_decimal_small :: proc(t: ^testing.T) {
+    // precision=5, scale=2 → values like "12.34" → unscaled 1234
+    // Output precision = 5+10 = 15 <= 18 → write_long
+    defs := []eng.FixateAggDef{
+        { op = 1, type_code = u8(bp.FieldType.Decimal), precision = 5, scale = 2, src_offset = 0, src_length = 6 },
+    }
+    engine_inst, arena_buf := make_agg_engine(defs)
+    defer delete(arena_buf)
+
+    ag.agg_update_record(engine_inst, transmute([]u8)string(" 12.34"))  // unscaled 1234
+    ag.agg_update_record(engine_inst, transmute([]u8)string("  1.00"))  // unscaled  100
+    ag.agg_update_record(engine_inst, transmute([]u8)string("  0.50"))  // unscaled   50
+
+    // acc_i128 should be 1234 + 100 + 50 = 1384
+    testing.expect(t, engine_inst.agg_states[0].acc_i128 == 1384,
+        fmt.tprintf("SUM decimal acc_i128: expected 1384, got %d", engine_inst.agg_states[0].acc_i128))
+
+    ag.agg_emit_partial(engine_inst)
+    row := engine_inst.row_buffer
+    null_bitset_size := (1 + 63) / 64 * 8
+    slot_ptr := transmute(^i64)&row[null_bitset_size]
+    testing.expect(t, slot_ptr^ == 1384, fmt.tprintf("Emitted SUM(decimal) = %d, want 1384", slot_ptr^))
+}
+
+// ---------------------------------------------------------------------------
+// Test: MIN(int) and MAX(int).
+// ---------------------------------------------------------------------------
+@test
+test_agg_min_max_int :: proc(t: ^testing.T) {
+    defs := []eng.FixateAggDef{
+        { op = 2, type_code = u8(bp.FieldType.Int), src_offset = 0, src_length = 5 },  // MIN
+        { op = 3, type_code = u8(bp.FieldType.Int), src_offset = 0, src_length = 5 },  // MAX
+    }
+    engine_inst, arena_buf := make_agg_engine(defs)
+    defer delete(arena_buf)
+
+    ag.agg_update_record(engine_inst, transmute([]u8)string("  100"))
+    ag.agg_update_record(engine_inst, transmute([]u8)string("  -50"))
+    ag.agg_update_record(engine_inst, transmute([]u8)string("  200"))
+
+    testing.expect(t, engine_inst.agg_states[0].acc_i64 == -50,
+        fmt.tprintf("MIN acc: expected -50, got %d", engine_inst.agg_states[0].acc_i64))
+    testing.expect(t, engine_inst.agg_states[1].acc_i64 == 200,
+        fmt.tprintf("MAX acc: expected 200, got %d", engine_inst.agg_states[1].acc_i64))
+
+    ag.agg_emit_partial(engine_inst)
+    row := engine_inst.row_buffer
+    // 2 fields: null_bitset_size = 8 bytes; slots at [8] and [16]
+    null_bitset_size := (2 + 63) / 64 * 8  // 8
+    min_slot := transmute(^i64)&row[null_bitset_size]
+    max_slot := transmute(^i64)&row[null_bitset_size + 8]
+    testing.expect(t, min_slot^ == -50, fmt.tprintf("Emitted MIN(int) = %d, want -50", min_slot^))
+    testing.expect(t, max_slot^ == 200, fmt.tprintf("Emitted MAX(int) = %d, want 200", max_slot^))
+}
+
+// ---------------------------------------------------------------------------
+// Test: MIN(decimal) and MAX(decimal).
+// ---------------------------------------------------------------------------
+@test
+test_agg_min_max_decimal :: proc(t: ^testing.T) {
+    // precision=5, scale=2; records are 6 bytes wide
+    defs := []eng.FixateAggDef{
+        { op = 2, type_code = u8(bp.FieldType.Decimal), precision = 5, scale = 2, src_offset = 0, src_length = 6 },
+        { op = 3, type_code = u8(bp.FieldType.Decimal), precision = 5, scale = 2, src_offset = 0, src_length = 6 },
+    }
+    engine_inst, arena_buf := make_agg_engine(defs)
+    defer delete(arena_buf)
+
+    ag.agg_update_record(engine_inst, transmute([]u8)string(" 10.00"))  // 1000
+    ag.agg_update_record(engine_inst, transmute([]u8)string("-05.50"))  // -550
+    ag.agg_update_record(engine_inst, transmute([]u8)string(" 99.99"))  // 9999
+
+    testing.expect(t, engine_inst.agg_states[0].acc_i128 == -550,
+        fmt.tprintf("MIN decimal acc: expected -550, got %d", engine_inst.agg_states[0].acc_i128))
+    testing.expect(t, engine_inst.agg_states[1].acc_i128 == 9999,
+        fmt.tprintf("MAX decimal acc: expected 9999, got %d", engine_inst.agg_states[1].acc_i128))
+
+    ag.agg_emit_partial(engine_inst)
+    row := engine_inst.row_buffer
+    null_bitset_size := (2 + 63) / 64 * 8  // 8
+    min_slot := transmute(^i64)&row[null_bitset_size]
+    max_slot := transmute(^i64)&row[null_bitset_size + 8]
+    // precision=5 <= 18 → write_long path
+    testing.expect(t, min_slot^ == -550, fmt.tprintf("Emitted MIN(decimal) = %d, want -550", min_slot^))
+    testing.expect(t, max_slot^ == 9999, fmt.tprintf("Emitted MAX(decimal) = %d, want 9999", max_slot^))
+}
+
+// ---------------------------------------------------------------------------
+// Test: All-null records → SUM / MIN / MAX emit NULL; COUNT(*) emits 0.
+// ---------------------------------------------------------------------------
+@test
+test_agg_all_null :: proc(t: ^testing.T) {
+    defs := []eng.FixateAggDef{
+        { op = 0, type_code = u8(bp.FieldType.Long), src_offset = 0, src_length = 5 }, // COUNT(*)
+        { op = 1, type_code = u8(bp.FieldType.Int),  src_offset = 0, src_length = 5 }, // SUM(int)
+        { op = 2, type_code = u8(bp.FieldType.Int),  src_offset = 0, src_length = 5 }, // MIN(int)
+        { op = 3, type_code = u8(bp.FieldType.Int),  src_offset = 0, src_length = 5 }, // MAX(int)
+    }
+    engine_inst, arena_buf := make_agg_engine(defs)
+    defer delete(arena_buf)
+
+    // Blank records: is_field_null=true since blank_as_null=true.
+    ag.agg_update_record(engine_inst, transmute([]u8)string("     "))
+    ag.agg_update_record(engine_inst, transmute([]u8)string("     "))
+
+    // COUNT(*) should be 2 (ignores null).
+    testing.expect(t, engine_inst.agg_states[0].acc_i64 == 2, "COUNT(*) should be 2")
+    // SUM/MIN/MAX seen should be false.
+    testing.expect(t, !engine_inst.agg_states[1].seen, "SUM seen should be false for all-null")
+    testing.expect(t, !engine_inst.agg_states[2].seen, "MIN seen should be false for all-null")
+    testing.expect(t, !engine_inst.agg_states[3].seen, "MAX seen should be false for all-null")
+
+    ag.agg_emit_partial(engine_inst)
+    row := engine_inst.row_buffer
+    // 4 fields: null_bitset = 8 bytes
+    null_bitset_size := (4 + 63) / 64 * 8  // 8
+
+    // Read the null bitset word.
+    null_word := (transmute(^u64)&row[0])^
+
+    // Field 0 (COUNT*): bit 0 should be clear (not null).
+    testing.expect(t, (null_word >> 0) & 1 == 0, "COUNT(*) should not be null")
+    count_val := (transmute(^i64)&row[null_bitset_size])^
+    testing.expect(t, count_val == 2, fmt.tprintf("COUNT(*) emitted %d, want 2", count_val))
+
+    // Fields 1,2,3 (SUM/MIN/MAX) should have null bit set.
+    testing.expect(t, (null_word >> 1) & 1 == 1, "SUM(int) should be null when all values are null")
+    testing.expect(t, (null_word >> 2) & 1 == 1, "MIN(int) should be null when all values are null")
+    testing.expect(t, (null_word >> 3) & 1 == 1, "MAX(int) should be null when all values are null")
+}
+
+// ---------------------------------------------------------------------------
+// Test: COUNT(col) counts only non-null values.
+// ---------------------------------------------------------------------------
+@test
+test_agg_count_col :: proc(t: ^testing.T) {
+    defs := []eng.FixateAggDef{
+        { op = 4, type_code = u8(bp.FieldType.Int), src_offset = 0, src_length = 5 },
+    }
+    engine_inst, arena_buf := make_agg_engine(defs)
+    defer delete(arena_buf)
+
+    ag.agg_update_record(engine_inst, transmute([]u8)string("   42"))  // non-null
+    ag.agg_update_record(engine_inst, transmute([]u8)string("     "))  // null (blank_as_null)
+    ag.agg_update_record(engine_inst, transmute([]u8)string("   99"))  // non-null
+
+    testing.expect(t, engine_inst.agg_states[0].acc_i64 == 2,
+        fmt.tprintf("COUNT(col): expected 2, got %d", engine_inst.agg_states[0].acc_i64))
+
+    ag.agg_emit_partial(engine_inst)
+    row := engine_inst.row_buffer
+    null_bitset_size := (1 + 63) / 64 * 8
+    slot_ptr := transmute(^i64)&row[null_bitset_size]
+    testing.expect(t, slot_ptr^ == 2, fmt.tprintf("Emitted COUNT(col) = %d, want 2", slot_ptr^))
+}
+
+// ---------------------------------------------------------------------------
+// Test: fixate_set_aggregates FFI path (end-to-end through the exported proc).
+// ---------------------------------------------------------------------------
+@test
+test_agg_set_aggregates_ffi :: proc(t: ^testing.T) {
+    saved_context := context
+
+    // Minimal 5-byte fixed-width schema: one Int field.
+    children := [1]bp.FieldDefinition{
+        { type_code = .Int, offset = 0, length = 5 },
+    }
+    blueprint := bp.FieldDefinition{
+        type_code    = .Struct,
+        offset       = 0,
+        length       = 5,
+        nested_fields = transmute([^]bp.FieldDefinition)&children[0],
+        field_count  = 1,
+    }
+    config := eng.EngineConfig{
+        mode                  = .FailFast,
+        blank_as_null         = true,
+        zero_numerics_as_null = false,
+        null_guard            = nil,
+        null_guard_len        = 0,
+        corrupt_field_idx     = -1,
+        record_length         = 0,
+        header_field_idx      = -1,
+        trailer_field_idx     = -1,
+        record_type_col_idx   = -1,
+    }
+
+    // Two records " 0010\n 0020\n" gzip-compressed (window bits 47 = gzip, as used by the engine).
+    // Generated with: printf " 0010\n 0020\n" | gzip -c | xxd
+    gzip_data := [32]u8{
+        0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03,
+        0x53, 0x30, 0x30, 0x30, 0x34, 0xe0, 0x52, 0x30, 0x30, 0x30,
+        0x32, 0xe0, 0x02, 0x00, 0x13, 0xa7, 0x50, 0x75, 0x0c, 0x00,
+        0x00, 0x00,
+    }
+
+    size := fixate_get_required_memory_size(&blueprint, nil, nil, &config, 4, 4096, 4, 0, 0, nil)
+    // Add extra space for the agg_defs and agg_states arrays allocated by fixate_set_aggregates.
+    // AggState is 48 bytes (i128 alignment); add generous padding.
+    arena_buf := make([]u8, size + 4096)
+    defer delete(arena_buf)
+
+    engine_ptr := fixate_initialize(
+        &blueprint, nil, nil, &config,
+        4, 4096, 4, '\n',
+        raw_data(arena_buf), len(arena_buf),
+        0, 0, nil,
+    )
+    context = saved_context
+    testing.expect(t, engine_ptr != nil, "Expected non-nil engine handle")
+    if engine_ptr == nil do return
+
+    // Configure aggregate: COUNT(*) and SUM(Int field at offset 0 length 5).
+    agg_defs := [2]eng.FixateAggDef{
+        { op = 0, type_code = u8(bp.FieldType.Int), src_offset = 0, src_length = 5 },  // COUNT(*)
+        { op = 1, type_code = u8(bp.FieldType.Int), src_offset = 0, src_length = 5 },  // SUM(int)
+    }
+    fixate_set_aggregates(engine_ptr, 2, &agg_defs[0])
+
+    // Push compressed data into the ring buffer.
+    rb1_addr := fixate_get_raw_buffer_address(engine_ptr)
+    rb1_hdr := transmute(^rb.RingBuffer1Header)rb1_addr
+    rb1_data_ptr := rawptr(uintptr(rb1_addr) + uintptr(size_of(rb.RingBuffer1Header)))
+    mem.copy(rb1_data_ptr, &gzip_data[0], len(gzip_data))
+    rb1_hdr.write_ptr = i64(len(gzip_data))
+
+    fixate_notify_pushed(engine_ptr)
+    fixate_signal_eof(engine_ptr)
+
+    // Fetch the single partial row.
+    out_size: i32
+    row_addr := fixate_next_row(engine_ptr, &out_size)
+    context = saved_context
+
+    testing.expect(t, row_addr != nil, "Expected partial row address to be non-nil")
+    testing.expect(t, out_size > 0, fmt.tprintf("Expected partial row size > 0, got %d", out_size))
+
+    if row_addr != nil && out_size > 0 {
+        row_mem := (transmute([^]u8)row_addr)[:out_size]
+        // 2 fields: null_bitset = 8 bytes; field slots at [8] (COUNT) and [16] (SUM).
+        null_bitset_size := (2 + 63) / 64 * 8
+        count_val := (transmute(^i64)&row_mem[null_bitset_size])^
+        sum_val   := (transmute(^i64)&row_mem[null_bitset_size + 8])^
+        testing.expect(t, count_val == 2,  fmt.tprintf("COUNT(*) = %d, want 2", count_val))
+        testing.expect(t, sum_val   == 30, fmt.tprintf("SUM(int) = %d, want 30 (10+20)", sum_val))
+    }
+
+    // A second call should return nil / 0 (agg already emitted).
+    row_addr2 := fixate_next_row(engine_ptr, &out_size)
+    context = saved_context
+    testing.expect(t, row_addr2 == nil || out_size == 0,
+        "Expected EOF (nil or size 0) on second call after partial row was emitted")
+
+    fixate_destroy(engine_ptr)
+    context = saved_context
 }

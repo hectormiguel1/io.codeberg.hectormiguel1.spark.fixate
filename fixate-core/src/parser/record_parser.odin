@@ -6,6 +6,7 @@ import "core:mem"
 import bp "../blueprint"
 import "../engine"
 import "../writer"
+import ag "../aggregate"
 
 // Compile-time gate for per-column parse-cycle profiling (rdtsc in the hot loop).
 // Enable with `-define:FIXATE_PROFILE=true`. Off by default: the two rdtsc reads
@@ -231,6 +232,14 @@ parse_normal_fields :: proc(engine: ^engine.EngineInstance, record: []u8, wr: ^w
 }
 
 parse_normal_record :: proc(engine: ^engine.EngineInstance, record: []u8) {
+    // In aggregate mode, accumulate into the agg accumulators instead of
+    // building an output row.  Filters, limit, and corrupt-field handling are
+    // intentionally bypassed: the aggregate absorbs ALL data records.
+    if engine.agg_mode {
+        ag.agg_update_record(engine, record)
+        return
+    }
+
     if engine.limit > 0 && engine.emitted_count >= engine.limit {
         engine.destroy_requested = true
         return
@@ -240,16 +249,16 @@ parse_normal_record :: proc(engine: ^engine.EngineInstance, record: []u8) {
         return
     }
     if !evaluate_early_filters(engine, record) do return
-    
+
     row_buf := writer.get_row_buffer(engine)
     wr: writer.UnsafeRowWriter
     writer.row_writer_init(&wr, row_buf, engine.blueprint.field_count, engine)
-    
+
     record_corrupt := parse_normal_fields(engine, record, &wr)
     if engine.error_flagged do return
-    
+
     if !writer.handle_corrupt_record_fields(engine, record, record_corrupt, &wr) do return
-    
+
     writer.commit_output_slot(engine, row_buf, &wr)
     engine.emitted_count += 1
     if engine.limit > 0 && engine.emitted_count >= engine.limit {

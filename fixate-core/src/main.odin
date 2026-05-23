@@ -13,6 +13,7 @@ import dec "./decimal"
 import eng "./engine"
 import wr "./writer"
 import ps "./parser"
+import ag "./aggregate"
 
 @(export)
 fixate_get_required_memory_size :: proc "c" (
@@ -159,14 +160,19 @@ fixate_initialize :: proc "c" (
     
     engine_inst, err := new(eng.EngineInstance, allocator)
     if err != nil || engine_inst == nil do return nil
-    
+
+    // Move the arena into the engine and re-derive the allocator from the engine-owned
+    // copy, so a SINGLE live arena backs every allocation for the engine's lifetime.
+    // (Previously engine_inst.allocator pointed at the stack-local temp_arena, which is
+    // dead after this proc returns — using it later reads reclaimed stack and writes to
+    // a wild pointer.) temp_arena is not referenced after this point.
     engine_inst.arena = temp_arena
-    engine_inst.allocator = allocator
-    context.allocator = allocator
-    
+    engine_inst.allocator = mem.arena_allocator(&engine_inst.arena)
+    context.allocator = engine_inst.allocator
+
     eng.engine_blueprint_init(engine_inst, blueprint, header_blueprint, trailer_blueprint)
     eng.engine_config_init(engine_inst, config)
-    
+
     engine_inst.delimiter = delimiter
     engine_inst.eof_signaled = false
     engine_inst.destroy_requested = false
@@ -175,16 +181,17 @@ fixate_initialize :: proc "c" (
     engine_inst.pending_count = 0
     engine_inst.limit = limit
     engine_inst.emitted_count = 0
-    
+
     init_filters(engine_inst, filter_count, filters)
     init_trailer_pool(engine_inst)
     eng.engine_queues_init(engine_inst, rb1_size)
     eng.engine_row_buffer_init(engine_inst)
     init_buffers_and_dec(engine_inst, blueprint)
-    
+
     if engine_inst.config.pre_touch_arena {
         eng.pre_touch_arena(arena_ptr, arena_size)
     }
+
     return engine_inst
 }
 
@@ -266,6 +273,11 @@ handle_eof_and_skip_lines :: proc(engine_inst: ^eng.EngineInstance) -> bool {
         }
         engine_inst.pending_read_idx += 1
         return !engine_inst.row_ready
+    }
+    // In aggregate mode, emit the one partial result row at EOF.
+    if engine_inst.agg_mode && !engine_inst.agg_emitted {
+        ag.agg_emit_partial(engine_inst)
+        return false  // row_ready is now true; caller will see it
     }
     return false
 }
@@ -415,4 +427,30 @@ fixate_wait_for_data :: proc "c" (engine_ptr: rawptr) {
     if engine_inst != nil {
         sync.sema_wait(&engine_inst.rb1_sem)
     }
+}
+
+// fixate_set_aggregates configures aggregate mode on an already-initialized engine.
+// Must be called AFTER fixate_initialize and BEFORE the first fixate_next_rows call.
+// agg_defs points to an array of agg_count FixateAggDef (each exactly 16 bytes).
+// When agg_count == 0 the call is a no-op and agg_mode remains false.
+@(export)
+fixate_set_aggregates :: proc "c" (engine_ptr: rawptr, agg_count: i32, agg_defs: rawptr) {
+    context = runtime.default_context()
+    engine_inst := transmute(^eng.EngineInstance)engine_ptr
+    if engine_inst == nil || agg_count <= 0 || agg_defs == nil do return
+
+    // No allocation: agg_defs/agg_states live inline in EngineInstance (part of the
+    // one-shot arena allocation). Copy the caller-owned defs into the inline array
+    // and zero the accumulators. Clamp to MAX_AGGS for safety.
+    n := int(agg_count)
+    if n > eng.MAX_AGGS do n = eng.MAX_AGGS
+
+    mem.copy(&engine_inst.agg_defs[0], agg_defs, n * size_of(eng.FixateAggDef))
+    for i in 0..<n {
+        engine_inst.agg_states[i] = {}
+    }
+
+    engine_inst.agg_count = i32(n)
+    engine_inst.agg_mode = true
+    engine_inst.agg_emitted = false
 }

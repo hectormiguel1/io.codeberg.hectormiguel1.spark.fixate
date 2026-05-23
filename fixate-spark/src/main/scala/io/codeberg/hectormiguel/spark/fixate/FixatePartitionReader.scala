@@ -32,7 +32,8 @@ case class FixateReaderContext(
     options: util.Map[String, String],
     serializableConf: SerializableConfiguration,
     limit: Int,
-    pushedFilters: Array[sources.Filter]
+    pushedFilters: Array[sources.Filter],
+    aggSpec: Option[io.codeberg.hectormiguel.spark.fixate.compiler.FixateAggSpec] = None
 )
 
 /**
@@ -67,10 +68,16 @@ class FixatePartitionReader(
   private var trailerBlueprintSegment: MemorySegment = MemorySegment.NULL
   private var configSegment: MemorySegment = _
 
-  private val fieldCount: Int = schema.fields.length
+  // In aggregate-pushdown mode the engine parses the full data layout but emits one
+  // partial-aggregate row per partition; output follows the partial schema while
+  // parsing/record-typing follows the data schema.
+  private val isAgg: Boolean = aggSpec.isDefined
+  private val dataSchema: StructType = if (isAgg) originalSchema else schema
+  private val outputSchema: StructType = aggSpec.map(_.partialSchema).getOrElse(schema)
+  private val fieldCount: Int = outputSchema.fields.length
   private val reusableRow: UnsafeRow = new UnsafeRow(fieldCount)
   private var isClosed = false
-  private val config = FixateReaderConfig.parse(options, schema)
+  private val config = FixateReaderConfig.parse(options, dataSchema)
   private var recordsEmitted = 0L
 
   private var backgroundReader: FixateBackgroundReader = _
@@ -79,6 +86,7 @@ class FixatePartitionReader(
 
   setupBlueprintsAndConfig()
   initializeNativeEngine()
+  setupAggregates()
   startBackgroundReader()
   InputFileBlockHolderAccessor.set(filePath, 0L, -1L)
   initializeFileSystemStatistics()
@@ -92,7 +100,10 @@ class FixatePartitionReader(
    * Sets up blueprint schema segments and allocates the engine configuration structure.
    */
   private def setupBlueprintsAndConfig(): Unit = {
-    val compiled = FixateSchemaCompiler.compileSchema(schema, originalSchema, options, arena)
+    // Normal reads compile the pruned layout against the original schema's offsets.
+    // Aggregate mode parses the full data layout (its offsets feed the agg src offsets).
+    val (layoutSchema, refSchema) = if (isAgg) (dataSchema, dataSchema) else (schema, originalSchema)
+    val compiled = FixateSchemaCompiler.compileSchema(layoutSchema, refSchema, options, arena)
     blueprintSegment = compiled._1
     headerBlueprintSegment = compiled._2
     trailerBlueprintSegment = compiled._3
@@ -250,11 +261,39 @@ class FixatePartitionReader(
     rowPtrsSegment = arena.allocate(ValueLayout.JAVA_LONG.byteSize() * maxBatch, 8)
     rowSizesSegment = arena.allocate(ValueLayout.JAVA_INT.byteSize() * maxBatch, 4)
     metricsSegment = arena.allocate(48, 8)
-    colCyclesSegment = arena.allocate(fieldCount * 8, 8)
+    // fixate_get_column_cycles writes one u64 per BLUEPRINT (data-schema) column, which
+    // in aggregate mode differs from the output (partial) schema. Size to the data schema
+    // to avoid an off-heap buffer overflow, and report column cycles against it.
+    val cycleColCount = dataSchema.fields.length
+    colCyclesSegment = arena.allocate(cycleColCount.toLong * 8, 8)
 
     telemetryLogger = new FixateTelemetryLogger(
-      filePath, engineHandle, metricsSegment, colCyclesSegment, schema, fieldCount, rb1Addr
+      filePath, engineHandle, metricsSegment, colCyclesSegment, dataSchema, cycleColCount, rb1Addr
     )
+  }
+
+  /**
+   * In aggregate-pushdown mode, encodes the aggregate definitions into an off-heap
+   * 16-byte-per-entry array (matching the native FixateAggDef #packed layout) and
+   * registers them with the engine, switching it into native aggregate mode.
+   */
+  private def setupAggregates(): Unit = {
+    aggSpec.foreach { spec =>
+      val n = spec.defs.length
+      val seg = arena.allocate(16L * n, 8)
+      for (i <- 0 until n) {
+        val d = spec.defs(i)
+        val base = i * 16L
+        seg.set(ValueLayout.JAVA_BYTE, base + 0, d.op)
+        seg.set(ValueLayout.JAVA_BYTE, base + 1, d.typeCode)
+        seg.set(ValueLayout.JAVA_BYTE, base + 2, d.precision)
+        seg.set(ValueLayout.JAVA_BYTE, base + 3, d.scale)
+        seg.set(ValueLayout.JAVA_INT, base + 4, d.srcOffset)
+        seg.set(ValueLayout.JAVA_INT, base + 8, d.srcLength)
+        seg.set(ValueLayout.JAVA_INT, base + 12, 0)
+      }
+      NativeLibLoader.fixate_set_aggregates.invoke(engineHandle, JInteger.valueOf(n), seg)
+    }
   }
 
   /**

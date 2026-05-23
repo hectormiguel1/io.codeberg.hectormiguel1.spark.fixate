@@ -31,36 +31,41 @@ object BenchmarkPhaseRunner {
     * @return
     *   A PhaseResult containing the calculated averages.
     */
+  // DataFrames are supplied as thunks rebuilt per run. Aggregations introduce a
+  // shuffle exchange whose map output Spark reuses across actions when the same
+  // DataFrame object is reused, which would make measured runs skip the scan and
+  // report bogus (near-zero) times. Rebuilding the plan each run defeats that reuse
+  // so every iteration performs a real scan + aggregate.
   def runPhase(
       phaseName: String,
-      fixateDf: DataFrame,
-      baselineDf: Option[DataFrame],
+      mkFixateDf: () => DataFrame,
+      mkBaselineDf: () => Option[DataFrame],
       numRuns: Int,
       spark: SparkSession,
       listener: BenchmarkMetricListener
   ): PhaseResult = {
     println(s"\n=== $phaseName ===")
-    runFixateWarmup(fixateDf, spark, listener)
-    val avgFixate = runFixateMeasurement(fixateDf, numRuns, spark, listener)
+    runFixateWarmup(mkFixateDf, spark, listener)
+    val avgFixate = runFixateMeasurement(mkFixateDf, numRuns, spark, listener)
     val avgBaseline =
-      baselineDf.map(runBaselineMeasurement(_, numRuns)).getOrElse(0.0)
+      if (mkBaselineDf().isDefined) runBaselineMeasurement(mkBaselineDf, numRuns) else 0.0
     PhaseResult(avgFixate, avgBaseline)
   }
 
   private def runFixateWarmup(
-      df: DataFrame,
+      mkDf: () => DataFrame,
       spark: SparkSession,
       listener: BenchmarkMetricListener
   ): Unit = {
     println("Warmup Fixate Panama...")
     listener.clear()
-    df.foreach(_ => ())
+    mkDf().foreach(_ => ())
     waitListenerBus(spark)
     listener.printFileProcessingStats()
   }
 
   private def runFixateMeasurement(
-      df: DataFrame,
+      mkDf: () => DataFrame,
       numRuns: Int,
       spark: SparkSession,
       listener: BenchmarkMetricListener
@@ -68,6 +73,7 @@ object BenchmarkPhaseRunner {
     var totalFixate = 0.0
     // Comment: var used to accumulate total run times across runs.
     for (run <- 1 to numRuns) {
+      val df = mkDf()
       listener.clear()
       val startTime = System.nanoTime()
       df.foreach(_ => ())
@@ -81,13 +87,14 @@ object BenchmarkPhaseRunner {
     totalFixate / numRuns
   }
 
-  private def runBaselineMeasurement(df: DataFrame, numRuns: Int): Double = {
+  private def runBaselineMeasurement(mkDf: () => Option[DataFrame], numRuns: Int): Double = {
     println("Warmup Naive Baseline...")
-    df.foreach(_ => ())
+    mkDf().foreach(_.foreach(_ => ()))
 
     var totalBase = 0.0
     // Comment: var used to accumulate total baseline run times.
     for (run <- 1 to numRuns) {
+      val df = mkDf().get
       val startTime = System.nanoTime()
       df.foreach(_ => ())
       val endTime = System.nanoTime()
