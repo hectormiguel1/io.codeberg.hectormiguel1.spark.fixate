@@ -1,0 +1,6 @@
+#NOTE: This is a Maven Resolver internal implementation file, its format can be changed without prior notice.
+#Sat May 23 12:18:57 CDT 2026
+@default-central-https\://repo.maven.apache.org/maven2/.lastUpdated=1779556737610
+file\:///home/hectorr/.m2/repository/.error=
+file\:///home/hectorr/.m2/repository/.lastUpdated=1779556737536
+https\://repo.maven.apache.org/maven2/.error=Could not transfer artifact net.alchim31.maven\:scala-maven-plugin\:pom\:4.8.1 from/to central (https\://repo.maven.apache.org/maven2)\: repo.maven.apache.org\: Temporary failure in name resolution

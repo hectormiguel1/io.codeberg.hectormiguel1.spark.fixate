@@ -1,0 +1,348 @@
+package writer
+
+import "core:mem"
+
+import "../engine"
+import "../decimal"
+
+// Represents a writer for generating Spark unsafe off-heap rows.
+//
+// Fields:
+//   buffer: The underlying byte buffer where the row is built.
+//   field_count: Total fields in the schema.
+//   null_bitset_size: Size in bytes of the null bitset section.
+//   current_var_offset: Offset in buffer where variable-width field data starts.
+//   engine: Optional engine instance pointer for resizing/allocation.
+UnsafeRowWriter :: struct {
+    buffer:             []u8,
+    field_count:        u32,
+    null_bitset_size:   int,
+    current_var_offset: int,
+    engine:             ^engine.EngineInstance,
+}
+
+// Initializes an UnsafeRowWriter with target buffer and field count.
+//
+// Parameters:
+//   writer: The UnsafeRowWriter to initialize.
+//   buffer: The target byte buffer.
+//   field_count: Number of fields in the row schema.
+//   eng: Optional pointer to the EngineInstance.
+//
+// Allocator behavior:
+//   This procedure does not allocate dynamic memory.
+row_writer_init :: proc(writer: ^UnsafeRowWriter, buffer: []u8, field_count: u32, eng: ^engine.EngineInstance = nil) {
+    writer.buffer = buffer
+    writer.field_count = field_count
+    writer.engine = eng
+    
+    if eng != nil && eng.blueprint.field_count == field_count {
+        writer.null_bitset_size = eng.null_bitset_size
+        writer.current_var_offset = eng.initial_var_offset
+    } else {
+        writer.null_bitset_size = int((field_count + 63) / 64) * 8
+        writer.current_var_offset = writer.null_bitset_size + int(field_count) * 8
+    }
+    
+    if len(buffer) > 0 && writer.null_bitset_size > 0 {
+        mem.zero(raw_data(buffer), min(len(buffer), writer.null_bitset_size))
+    }
+}
+
+// Sets the null bit for the given field index and zeros its slot.
+//
+// Parameters:
+//   writer: UnsafeRowWriter pointer.
+//   field_idx: The field index to set to null.
+//
+// Allocator behavior:
+//   This procedure does not allocate dynamic memory.
+row_writer_write_null :: proc(writer: ^UnsafeRowWriter, field_idx: u32) {
+    word_idx := field_idx / 64
+    bit_idx := field_idx % 64
+    word_ptr := transmute(^u64)&writer.buffer[word_idx * 8]
+    word_ptr^ |= (u64(1) << uint(bit_idx))
+    
+    slot_offset := writer.null_bitset_size + int(field_idx) * 8
+    slot_ptr := transmute(^u64)&writer.buffer[slot_offset]
+    slot_ptr^ = 0
+}
+
+// Clears the null bit for the given field index.
+//
+// Parameters:
+//   writer: UnsafeRowWriter pointer.
+//   field_idx: The field index to clear the null bit for.
+//
+// Allocator behavior:
+//   This procedure does not allocate dynamic memory.
+row_writer_clear_null :: proc(writer: ^UnsafeRowWriter, field_idx: u32) {
+    word_idx := field_idx / 64
+    bit_idx := field_idx % 64
+    word_ptr := transmute(^u64)&writer.buffer[word_idx * 8]
+    word_ptr^ &= ~(u64(1) << uint(bit_idx))
+}
+
+// Writes a boolean value at the given field index in the row.
+//
+// Parameters:
+//   writer: UnsafeRowWriter pointer.
+//   field_idx: The field index to write to.
+//   value: The boolean value to write.
+//
+// Allocator behavior:
+//   This procedure does not allocate dynamic memory.
+row_writer_write_boolean :: proc(writer: ^UnsafeRowWriter, field_idx: u32, value: bool) {
+    row_writer_clear_null(writer, field_idx)
+    slot_offset := writer.null_bitset_size + int(field_idx) * 8
+    slot_ptr := transmute(^i64)&writer.buffer[slot_offset]
+    slot_ptr^ = value ? 1 : 0
+}
+
+// Writes a 32-bit signed integer value at the given field index in the row.
+//
+// Parameters:
+//   writer: UnsafeRowWriter pointer.
+//   field_idx: The field index to write to.
+//   value: The integer value to write.
+//
+// Allocator behavior:
+//   This procedure does not allocate dynamic memory.
+row_writer_write_int :: proc(writer: ^UnsafeRowWriter, field_idx: u32, value: i32) {
+    row_writer_clear_null(writer, field_idx)
+    slot_offset := writer.null_bitset_size + int(field_idx) * 8
+    slot_ptr := transmute(^i64)&writer.buffer[slot_offset]
+    slot_ptr^ = i64(value)
+}
+
+// Writes a 64-bit signed integer value at the given field index in the row.
+//
+// Parameters:
+//   writer: UnsafeRowWriter pointer.
+//   field_idx: The field index to write to.
+//   value: The long value to write.
+//
+// Allocator behavior:
+//   This procedure does not allocate dynamic memory.
+row_writer_write_long :: proc(writer: ^UnsafeRowWriter, field_idx: u32, value: i64) {
+    row_writer_clear_null(writer, field_idx)
+    slot_offset := writer.null_bitset_size + int(field_idx) * 8
+    slot_ptr := transmute(^i64)&writer.buffer[slot_offset]
+    slot_ptr^ = value
+}
+
+// Writes a 16-bit signed integer value at the given field index in the row.
+//
+// Parameters:
+//   writer: UnsafeRowWriter pointer.
+//   field_idx: The field index to write to.
+//   value: The short value to write.
+//
+// Allocator behavior:
+//   This procedure does not allocate dynamic memory.
+row_writer_write_short :: proc(writer: ^UnsafeRowWriter, field_idx: u32, value: i16) {
+    row_writer_clear_null(writer, field_idx)
+    slot_offset := writer.null_bitset_size + int(field_idx) * 8
+    slot_ptr := transmute(^i64)&writer.buffer[slot_offset]
+    slot_ptr^ = i64(value)
+}
+
+// Writes an 8-bit unsigned integer value at the given field index in the row.
+//
+// Parameters:
+//   writer: UnsafeRowWriter pointer.
+//   field_idx: The field index to write to.
+//   value: The byte value to write.
+//
+// Allocator behavior:
+//   This procedure does not allocate dynamic memory.
+row_writer_write_byte :: proc(writer: ^UnsafeRowWriter, field_idx: u32, value: u8) {
+    row_writer_clear_null(writer, field_idx)
+    slot_offset := writer.null_bitset_size + int(field_idx) * 8
+    slot_ptr := transmute(^i64)&writer.buffer[slot_offset]
+    slot_ptr^ = i64(value)
+}
+
+// Writes a 32-bit floating point value at the given field index in the row.
+//
+// Parameters:
+//   writer: UnsafeRowWriter pointer.
+//   field_idx: The field index to write to.
+//   value: The float value to write.
+//
+// Allocator behavior:
+//   This procedure does not allocate dynamic memory.
+row_writer_write_float :: proc(writer: ^UnsafeRowWriter, field_idx: u32, value: f32) {
+    row_writer_clear_null(writer, field_idx)
+    slot_offset := writer.null_bitset_size + int(field_idx) * 8
+    slot_ptr := transmute(^i64)&writer.buffer[slot_offset]
+    bits := transmute(u32)value
+    slot_ptr^ = i64(bits)
+}
+
+// Writes a 64-bit floating point value at the given field index in the row.
+//
+// Parameters:
+//   writer: UnsafeRowWriter pointer.
+//   field_idx: The field index to write to.
+//   value: The double value to write.
+//
+// Allocator behavior:
+//   This procedure does not allocate dynamic memory.
+row_writer_write_double :: proc(writer: ^UnsafeRowWriter, field_idx: u32, value: f64) {
+    row_writer_clear_null(writer, field_idx)
+    slot_offset := writer.null_bitset_size + int(field_idx) * 8
+    slot_ptr := transmute(^f64)&writer.buffer[slot_offset]
+    slot_ptr^ = value
+}
+
+// Computes the size in UTF-8 bytes required to hold a Latin1 encoded string.
+//
+// Parameters:
+//   s: The Latin1 input byte slice.
+//
+// Returns:
+//   size: The size in bytes for the equivalent UTF-8 representation.
+//
+// Allocator behavior:
+//   This procedure does not allocate dynamic memory.
+latin1_to_utf8_size :: proc(s: []u8) -> int {
+    size := 0
+    for c in s {
+        size += (c < 128) ? 1 : 2
+    }
+    return size
+}
+
+// Transcodes a Latin1 encoded source slice into a UTF-8 destination slice.
+//
+// Parameters:
+//   dst: The pre-allocated destination buffer.
+//   src: The source Latin1 byte slice.
+//
+// Allocator behavior:
+//   This procedure does not allocate dynamic memory.
+latin1_to_utf8_copy :: proc(dst: []u8, src: []u8) {
+    dst_idx := 0
+    for c in src {
+        if c < 128 {
+            dst[dst_idx] = c
+            dst_idx += 1
+        } else {
+            dst[dst_idx] = 0xC0 | (c >> 6)
+            dst[dst_idx + 1] = 0x80 | (c & 0x3F)
+            dst_idx += 2
+        }
+    }
+}
+
+// Ensures that the writer's buffer has the required capacity, resizing if necessary.
+//
+// Parameters:
+//   writer: UnsafeRowWriter pointer.
+//   needed: Additional bytes needed.
+//
+// Returns:
+//   ok: True if capacity is available or buffer was successfully resized.
+//
+// Allocator behavior:
+//   Allocates a larger byte buffer using the engine's allocator and copies contents
+//   if capacity is exceeded. The old buffer is left for its original owner to manage.
+row_writer_ensure_capacity :: proc(writer: ^UnsafeRowWriter, needed: int) -> bool {
+    needed_len := writer.current_var_offset + needed
+    if needed_len <= len(writer.buffer) do return true
+    
+    eng := writer.engine
+    if eng != nil && raw_data(writer.buffer) == raw_data(eng.row_buffer) {
+        current_cap := len(eng.row_buffer)
+        new_cap := max(2 * current_cap, needed_len)
+        new_buf, err := mem.alloc_bytes(new_cap, 8, eng.allocator)
+        if err != nil {
+            eng.error_flagged = true
+            return false
+        }
+        mem.copy(raw_data(new_buf), raw_data(eng.row_buffer), writer.current_var_offset)
+        eng.row_buffer = new_buf
+        writer.buffer = new_buf
+        return true
+    }
+    if eng != nil do eng.error_flagged = true
+    return false
+}
+
+// Writes a string value at the given field index in the row.
+//
+// Parameters:
+//   writer: UnsafeRowWriter pointer.
+//   field_idx: The field index to write to.
+//   value: The raw string bytes.
+//   encoding: Encoding type identifier.
+//
+// Allocator behavior:
+//   May allocate dynamic memory via row_writer_ensure_capacity.
+row_writer_write_string :: proc(writer: ^UnsafeRowWriter, field_idx: u32, value: []u8, encoding: u8) {
+    length := len(value)
+    if encoding == 2 do length = latin1_to_utf8_size(value)
+    
+    if !row_writer_ensure_capacity(writer, length) {
+        row_writer_write_null(writer, field_idx)
+        return
+    }
+    
+    row_writer_clear_null(writer, field_idx)
+    offset := writer.current_var_offset
+    slot_offset := writer.null_bitset_size + int(field_idx) * 8
+    (transmute(^u64)&writer.buffer[slot_offset])^ = (u64(offset) << 32) | u64(u32(length))
+    
+    if length > 0 {
+        if encoding == 2 {
+            latin1_to_utf8_copy(writer.buffer[offset : offset + length], value)
+        } else {
+            mem.copy(&writer.buffer[offset], raw_data(value), length)
+        }
+    }
+    writer.current_var_offset += (length + 7) & ~int(7)
+}
+
+// Writes a large 128-bit decimal value at the given field index.
+//
+// Parameters:
+//   writer: UnsafeRowWriter pointer.
+//   field_idx: The field index to write to.
+//   value: The 128-bit decimal value.
+//
+// Allocator behavior:
+//   May allocate dynamic memory via row_writer_ensure_capacity.
+row_writer_write_decimal_large :: proc(writer: ^UnsafeRowWriter, field_idx: u32, value: i128) {
+    temp_buf: [16]u8
+    length := decimal.i128_to_biginteger_bytes(value, temp_buf[:])
+    
+    if !row_writer_ensure_capacity(writer, length) {
+        row_writer_write_null(writer, field_idx)
+        return
+    }
+    
+    row_writer_clear_null(writer, field_idx)
+    offset := writer.current_var_offset
+    slot_offset := writer.null_bitset_size + int(field_idx) * 8
+    (transmute(^u64)&writer.buffer[slot_offset])^ = (u64(offset) << 32) | u64(u32(length))
+    
+    if length > 0 {
+        mem.copy(&writer.buffer[offset], &temp_buf[0], length)
+    }
+    writer.current_var_offset += (length + 7) & ~int(7)
+}
+
+// Returns the total formatted row size in bytes.
+//
+// Parameters:
+//   writer: UnsafeRowWriter pointer.
+//
+// Returns:
+//   size: Total bytes written.
+//
+// Allocator behavior:
+//   This procedure does not allocate dynamic memory.
+row_writer_get_size :: proc(writer: ^UnsafeRowWriter) -> int {
+    return writer.current_var_offset
+}

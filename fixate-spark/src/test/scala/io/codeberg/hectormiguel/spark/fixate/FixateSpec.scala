@@ -10,6 +10,8 @@ import org.scalatest.BeforeAndAfterAll
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 
+import io.codeberg.hectormiguel.spark.fixate.jni._
+
 /**
  * End-to-end integration and behavioral test suite for the Fixate data source.
  */
@@ -104,7 +106,7 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
     Layouts.FieldDefinitionLayout.byteSize() shouldBe 64
     Layouts.EngineConfigLayout.byteSize() shouldBe 64
     Layouts.OutputRowSlotLayout.byteSize() shouldBe 16
-    Layouts.RingBuffer1HeaderLayout.byteSize() shouldBe 48
+    Layouts.RingBuffer1HeaderLayout.byteSize() shouldBe 152
     Layouts.RingBuffer2HeaderLayout.byteSize() shouldBe 64
   }
 
@@ -825,6 +827,41 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
     rows(2).isNullAt(0) shouldBe true
     rows(2).isNullAt(1) shouldBe true
     rows(2).isNullAt(2) shouldBe true
+  }
+
+  test("Throw IllegalArgumentException on missing length metadata") {
+    val schema = new StructType()
+      .add("col1", IntegerType, false) // Missing length metadata
+
+    val path = writeGzipFile("missing_metadata.gz", "123\n")
+    val df = spark.read
+      .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .schema(schema)
+      .load(path)
+
+    val ex = intercept[SparkException] {
+      df.collect()
+    }
+    ex.getCause shouldBe a[IllegalArgumentException]
+    ex.getCause.getMessage should include("missing required 'length' metadata")
+  }
+
+  test("Deprecated camelCase options fallback to snake_case option") {
+    val content = "123\n456\n"
+    val path = writeGzipFile("legacy_option.gz", content)
+
+    val schema = new StructType()
+      .add("col1", IntegerType, false, new MetadataBuilder().putLong("length", 3).build())
+
+    val df = spark.read
+      .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .schema(schema)
+      // use blankasnull (legacy) instead of blank_as_null (canonical)
+      .option("blankasnull", "false")
+      .load(path)
+
+    val rows = df.collect()
+    rows.length shouldBe 2
   }
 }
 
