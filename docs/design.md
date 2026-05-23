@@ -1,216 +1,416 @@
-# Fixate: Architectural Design Document
+# Fixate: Architectural Design
 
-**Fixate** is a hyper-optimized data-parsing ecosystem that processes fixed-width or newline-delimited records at near-bare-metal throughput. It bypasses Spark's JVM serialization overhead by using a dual-layer architecture:
-
-1. **`fixate-spark`** — A Scala **DataSource V2** connector that integrates with Spark's Catalyst optimizer and manages off-heap shared memory buffers via Java Project Panama (Foreign Function & Memory API, Java 21).
-2. **`fixate-core`** — A native parsing library written in **Odin**, compiled to a shared library (`libfixate_core.so` / `.dylib` / `.dll`), statically linking **zlib-ng** for gzip decompression.
+Fixate is a high-performance Apache Spark DataSource V2 connector for reading fixed-width (and newline-delimited) files. It eliminates JVM heap overhead and GC latency by executing all decompression and field parsing inside a native **Odin** shared library. Parsed records are serialized directly into Spark's binary **UnsafeRow** format in off-heap memory and transferred to the Spark task thread via Java **Project Panama** (Foreign Function & Memory API, Java 21) with zero copy.
 
 ---
 
 ## 1. System Topology
 
-```
-Hadoop FS / Local File (compressed)
-        |
-        | (Hadoop FSDataInputStream.read)
-        v
-[Thread 1: FixateBackgroundReader — Scala daemon thread]
-  Reads raw bytes using io_buffer_size-byte JVM array
-  Writes into Ring Buffer 1 (off-heap, circular)
-  Calls fixate_notify_pushed() on each write
-        |
-        | Ring Buffer 1 (raw compressed bytes)
-        v
-[Native Odin Engine — runs on Spark task thread via fixate_next_rows]
-  Reads compressed bytes from Ring Buffer 1
-  Decompresses via zlib-ng into a 1 MB local buffer
-  Scans record boundaries (SIMD AVX2/SSE2 dispatch)
-  Parses fields and serializes UnsafeRows into a 4 MB batch buffer
-  Returns batch of (address, size) pairs to Spark task thread
-        |
-        | fixate_next_rows returns row pointers (trivial Panama downcall)
-        v
-[Spark Task Thread — FixatePartitionReader.next()]
-  Receives batch of up to 2048 row pointers
-  Reuses a single UnsafeRow object (pointTo) — zero copy
-        |
-        v
-Catalyst Execution Engine (WSCG)
+```mermaid
+%%{init: {'theme':'dark'}}%%
+flowchart LR
+    subgraph JVM["JVM / Spark Executor"]
+        direction TB
+        BGThread["FixateBackgroundReader\ndaemon thread\nHadoop FSDataInputStream"]:::green
+        SparkThread["Spark Task Thread\nFixatePartitionReader.next()"]:::green
+        Panama["Java Panama\nForeign Function &amp; Memory API\ndowncall handles"]:::green
+    end
+
+    subgraph OffHeap["Off-Heap Panama Arena"]
+        direction TB
+        RB1["Ring Buffer 1\ncompressed bytes\n(atomic write_ptr / read_ptr)"]:::blue
+        BatchBuf["4 MB Batch Row Buffer\nUnsafeRow bytes"]:::blue
+    end
+
+    subgraph Native["Native Odin Engine (libfixate_core)"]
+        direction TB
+        ZLIB["zlib-ng decompressor\n(statically linked)"]:::orange
+        SIMD["SIMD delimiter scanner\nAVX2 / SSE2 / scalar"]:::orange
+        FieldParsers["Field Parsers\nint/long zero-trim\ndecimal i64/i128\nBoolean / String"]:::orange
+        AggAccum["Aggregate Accumulators\nCOUNT / SUM / MIN / MAX"]:::orange
+    end
+
+    FS["Hadoop FileSystem\n(local / HDFS / S3 / GCS)"]:::blue
+
+    FS -->|"read(ioBufferSize)"| BGThread
+    BGThread -->|"MemorySegment.copy\nwrite_ptr += n\nfixate_notify_pushed()"| RB1
+    SparkThread -->|"fixate_next_rows()\nisTrivial downcall"| Panama
+    Panama --> Native
+    RB1 -->|"read compressed bytes"| ZLIB
+    ZLIB -->|"decompress to local_buf"| SIMD
+    SIMD -->|"record boundaries"| FieldParsers
+    FieldParsers -->|"UnsafeRow bytes"| BatchBuf
+    BatchBuf -->|"(addr, size) pointers\nzero copy"| SparkThread
+    FieldParsers --> AggAccum
+
+    classDef green fill:#243a21,stroke:#4e9a43,color:#e6e6e6
+    classDef blue  fill:#212e3e,stroke:#4a76a8,color:#e6e6e6
+    classDef orange fill:#3e2d21,stroke:#d27b19,color:#e6e6e6
 ```
 
 ---
 
 ## 2. DataSource V2 Execution Lifecycle
 
-1. **Schema requirement**: `FixateDataSource.inferSchema` throws `IllegalArgumentException`. A schema must be supplied via `.schema(userSchema)`.
-2. **Column pruning**: `FixateScanBuilder` implements `SupportsPushDownRequiredColumns`. Spark's optimizer calls `pruneColumns(requiredSchema)` before task launch, so only referenced columns are compiled into the native blueprint.
-3. **Limit pushdown**: `FixateScanBuilder` implements `SupportsPushDownLimit`. The limit value is passed to the native engine; the engine stops emitting records after that count. `pushLimit` returns `false` so Spark enforces the limit again as a safety net.
-4. **Filter pushdown**: `FixateScanBuilder` implements `SupportsPushDownFilters`. Comparison predicates (`EqualTo`, `LessThan`, `LessThanOrEqual`, `GreaterThan`, `GreaterThanOrEqual`) on top-level `StringType`, `IntegerType`, or `LongType` columns are compiled into native `FilterDefinition` structs and evaluated in the native engine before a row is emitted.
-5. **Schema compilation**: `FixateSchemaCompiler.compileSchema` recursively translates the pruned Spark schema into a tree of off-heap `FieldDefinition` structs in the Panama Arena.
-6. **Memory allocation**: `fixate_get_required_memory_size` computes the total off-heap footprint for the engine. A single Panama `Arena.allocate(size, 64)` satisfies the entire request. The engine never calls `malloc`/`free` during parsing.
-7. **Engine initialization**: `fixate_initialize` sets up Ring Buffer 1, the batch row buffer, the decompressor, and the parse schedule inside the pre-allocated arena.
-8. **Partition execution**: `FixateBatch.planInputPartitions` maps each matched file to one `FixateInputPartition` (one partition per file). The background reader and native engine run within the Spark executor task thread.
+```mermaid
+%%{init: {'theme':'dark'}}%%
+sequenceDiagram
+    participant Driver as Spark Driver
+    participant Optimizer as Catalyst Optimizer
+    participant SB as FixateScanBuilder
+    participant Executor as Spark Executor
+    participant Reader as FixatePartitionReader
+    participant BG as FixateBackgroundReader
+    participant Odin as Native Odin Engine
 
----
+    Driver->>SB: new FixateScanBuilder(schema, options)
+    Optimizer->>SB: pruneColumns(requiredSchema)
+    Optimizer->>SB: pushLimit(n)
+    Optimizer->>SB: pushFilters(filters)
+    Optimizer->>SB: pushAggregation(agg)
+    Optimizer->>SB: build()
+    SB-->>Driver: FixateScan → FixateBatch
 
-## 3. Pipelined Threading Model
+    Driver->>Driver: planInputPartitions()\none FixateInputPartition per file
 
-Fixate uses a cooperative 2-thread model:
+    Driver->>Executor: serialize FixatePartitionReaderFactory
 
-### Thread 1: Scala Background Reader (daemon)
+    Executor->>Reader: new FixatePartitionReader(ctx)
+    Reader->>Reader: FixateSchemaCompiler.compileSchema()
+    Reader->>Odin: fixate_get_required_memory_size()
+    Reader->>Reader: Arena.allocate(size, 64)
+    Reader->>Odin: fixate_initialize(blueprint, config, arena)
+    Reader->>Odin: fixate_set_aggregates() [if agg pushed]
+    Reader->>BG: backgroundReader.start()
 
-- Spawned by `FixateBackgroundReader.start()` at partition reader construction.
-- Opens the Hadoop `FSDataInputStream` and reads in `io_buffer_size`-byte chunks (default 4 MB).
-- Copies chunk bytes into Ring Buffer 1 using `MemorySegment.copy`. If Ring Buffer 1 is full, parks for 100 microseconds and retries.
-- Updates Ring Buffer 1's `write_ptr` and calls `fixate_notify_pushed` (a semaphore post) to wake the Odin loop if it is waiting.
-- On EOF or error, calls `fixate_signal_eof`.
-- Tracks `full_stalls_count` and `full_stalls_time_ns` directly in the Ring Buffer 1 header (off-heap) for telemetry.
+    loop per batch
+        Executor->>Reader: next()
+        Reader->>Odin: fixate_next_rows(engine, 2048, ptrs, sizes)
+        Odin-->>Reader: row count (or -2 stall / 0 EOF / -1 error)
+        alt stalled
+            Reader->>Odin: fixate_wait_for_data()
+        end
+        Reader->>Reader: reusableRow.pointTo(addr, size)
+        Reader-->>Executor: true
+        Executor->>Reader: get() → InternalRow
+    end
 
-### Spark Task Thread (consumer + parser)
-
-- `FixatePartitionReader.next()` calls `fixate_next_rows(engine, maxBatch=2048, ptrArray, sizeArray)`.
-- Inside the native engine, the call processes the cooperative loop: drains available compressed bytes, decompresses, scans delimiters, parses fields, serializes rows into the 4 MB batch buffer, and returns up to `maxBatch` row pointers.
-- If no data is ready yet (Ring Buffer 1 empty, EOF not signaled), `fixate_next_rows` returns `-2`. The Scala layer then calls `fixate_wait_for_data` (a semaphore wait) to block until more compressed data is pushed.
-- If an error occurred, `fixate_next_rows` returns `-1` and `next()` throws `SparkException`.
-- If `fixate_next_rows` returns `0` and EOF is signaled, `next()` returns `false`.
-- On success, the returned row pointers are stored in an off-heap segment. `next()` calls `reusableRow.pointTo(null, addr, size)` — no byte copying, zero allocation.
-
----
-
-## 4. Memory Layout
-
-A single off-heap `Arena` allocation holds everything for the lifetime of one partition reader:
-
-```
-+------------------+-----------------+---------------------+--------------------+
-| EngineInstance   | FieldDefinitions | RB1 Control Header  | RB1 Data Buffer    |
-| (+ config copy)  | (blueprint tree) | (write/read/eof/...) | (rb1_size bytes)   |
-+------------------+-----------------+---------------------+--------------------+
-| RB1 Temp Buffer  | Row Buffer       | Batch Row Buffer    | Parse Schedule     |
-| (rb1_size bytes) | (max_row_size)   | (4 MB)              | instructions       |
-+------------------+-----------------+---------------------+--------------------+
-| Trailer Pool     | Local Decomp    | Filter definitions  | Col cycles array   |
-| (if configured)  | Buffer (1 MB)   | (if any pushed)     | (u64 * field_count)|
-+------------------+-----------------+---------------------+--------------------+
+    BG->>Odin: fixate_signal_eof()
+    Executor->>Reader: close()
+    Reader->>BG: stop()
+    Reader->>Odin: fixate_destroy(engine)
+    Reader->>Reader: arena.close()
 ```
 
-### Ring Buffer 1 control header layout (off-heap, cache-line padded)
+Key lifecycle decisions:
 
-| Field | Offset | Type | Updated by |
-|---|---|---|---|
-| `capacity` | 0 | `i64` | Initialized once |
-| `write_ptr` | 8 | `i64` | Thread 1 (Scala) |
-| (padding) | 16 | 48 bytes | — |
-| `read_ptr` | 64 | `i64` | Odin engine |
-| (padding) | 72 | 56 bytes | — |
-| `eof` | 128 | `i32` | Thread 1 (set via `fixate_signal_eof`) |
-| (padding) | 132 | 4 bytes | — |
-| `full_stalls_count` | 136 | `i64` | Thread 1 |
-| `full_stalls_time_ns` | 144 | `i64` | Thread 1 |
+1. **Schema requirement.** `FixateDataSource.inferSchema` throws `IllegalArgumentException`. A schema must be supplied via `.schema(userSchema)`.
+2. **Column pruning.** Only columns referenced by the query are compiled into the native blueprint tree. Unreferenced columns are never parsed.
+3. **Limit pushdown.** `pushLimit` returns `false` so Spark re-enforces the limit as a safety net after the engine.
+4. **Filter pushdown.** Comparison predicates on top-level `StringType`, `IntegerType`, and `LongType` columns are compiled into native `FilterDefinition` structs evaluated in the engine before a row is emitted.
+5. **Aggregate pushdown.** Declined when any filters are also pushed (the native accumulator path operates over all records without filtering). Each partition emits one partial-aggregate row at EOF; Spark merges across partitions. `supportCompletePushDown` returns `false`.
+6. **Memory sizing.** `fixate_get_required_memory_size` computes the exact arena footprint. A single `Arena.allocate(size, 64)` satisfies the entire request. The engine never calls `malloc`/`free` during parsing.
+7. **Partition planning.** Each matched file is mapped to exactly one `FixateInputPartition`. No intra-file splitting occurs.
 
 ---
 
-## 5. Schema Compilation
+## 3. Threading Model
 
-`FixateSchemaCompiler` translates each Spark `DataType` into a `FieldDefinition` struct written into the Panama Arena:
+Fixate uses a **cooperative two-thread model** per partition.
 
-| Spark Type | Native type_code | Compile notes |
-|---|---|---|
-| `StringType` | 0 | offset + length from metadata or option |
-| `IntegerType` | 1 | offset + length |
-| `LongType` | 2 | offset + length |
-| `StructType` | 3 | Recursively compiles child fields into a contiguous `nested_fields` array |
-| `ArrayType` | 4 | Requires `array_count` and `element_length` metadata; element type compiled recursively |
-| `DecimalType(p,s)` | 5 | precision and scale packed into `FieldDefinition` |
-| `BooleanType` | 6 | Optional `true_value` metadata compiled into off-heap string |
-| `DoubleType` | 7 | offset + length |
-| `FloatType` | 8 | offset + length |
-| `ShortType` | 9 | offset + length |
-| `ByteType` | 10 | offset + length |
+```mermaid
+%%{init: {'theme':'dark'}}%%
+flowchart TD
+    subgraph T1["Thread 1 — FixateBackgroundReader (daemon)"]
+        Open["fs.open(filePath)"]:::green
+        Read["stream.read(tempBuffer)\nioBufferSize bytes"]:::green
+        WrapCopy["MemorySegment.copy\nwrap-around ring write"]:::green
+        WrPtr["writePtrHandle.setRelease()"]:::green
+        Notify["fixate_notify_pushed()\n[sema_post]"]:::green
+        Full{"RB1 full?"}:::green
+        Park["LockSupport.parkNanos(100_000)\ntrack stall count + time"]:::green
+        EOF["fixate_signal_eof()"]:::green
+    end
 
-`DateType` and `TimestampType` are **not handled** and throw `UnsupportedOperationException`.
+    subgraph T2["Spark Task Thread — FixatePartitionReader"]
+        Next["fixate_next_rows(engine, 2048, ptrs, sizes)"]:::orange
+        StallQ{"return -2?"}:::orange
+        Wait["fixate_wait_for_data()\n[sema_wait]"]:::orange
+        PointTo["reusableRow.pointTo(addr, size)\nzero copy"]:::orange
+        EOFQ{"return 0?"}:::orange
+        Done["next() returns false"]:::orange
+        ErrQ{"return -1?"}:::orange
+        Throw["throw SparkException"]:::orange
+    end
 
-Column offsets are resolved with the following priority:
-1. `offset` metadata on the field itself.
-2. Accumulated sum of preceding field lengths (auto-offset inference).
+    Open --> Read --> Full
+    Full -->|no| WrapCopy --> WrPtr --> Notify --> Read
+    Full -->|yes| Park --> Full
+    Read -->|EOF| EOF
 
-Column lengths are resolved with the following priority:
-1. `length` metadata on the field itself.
-2. `col.<fieldName>.length` reader option.
-3. `0` (causes a validation error for non-struct/array leaf fields).
+    Next --> StallQ
+    StallQ -->|yes| Wait --> Next
+    StallQ -->|no| EOFQ
+    EOFQ -->|yes| Done
+    EOFQ -->|no| ErrQ
+    ErrQ -->|yes| Throw
+    ErrQ -->|no| PointTo --> Next
+
+    classDef green fill:#243a21,stroke:#4e9a43,color:#e6e6e6
+    classDef orange fill:#3e2d21,stroke:#d27b19,color:#e6e6e6
+```
+
+**Thread 1 (FixateBackgroundReader)** opens the Hadoop `FSDataInputStream` and reads data in `io_buffer_size`-byte chunks (default 4 MB). It copies each chunk into Ring Buffer 1 using `MemorySegment.copy` with wrap-around arithmetic. When Ring Buffer 1 is full, it parks for 100 microseconds and retries, recording the stall count and duration in the off-heap RB1 header. After writing, it calls `fixate_notify_pushed` (a semaphore post) to wake the Odin loop. On EOF or exception, it calls `fixate_signal_eof`.
+
+**The Spark task thread** calls `fixate_next_rows` in a tight loop. The native engine runs cooperatively on this thread: it drains available compressed bytes from Ring Buffer 1, decompresses them, scans record boundaries via SIMD, parses fields, serializes UnsafeRows into the 4 MB batch buffer, and returns up to `MAX_BATCH_SIZE` (2048) row pointers per call. If Ring Buffer 1 is empty and EOF has not been signaled, the engine returns `-2`; the Scala layer calls `fixate_wait_for_data` (semaphore wait) before retrying. On success, `reusableRow.pointTo(null, addr, size)` gives Spark a zero-copy view into the off-heap buffer — no allocation per row.
 
 ---
 
-## 6. Native Record Parsing
+## 4. Off-Heap Memory Arena
+
+The entire memory footprint for one partition reader lives in a single Panama `Arena` allocated at construction time. The Odin engine uses an arena-backed allocator; no `malloc`/`free` occurs during parsing.
+
+```mermaid
+%%{init: {'theme':'dark'}}%%
+block-beta
+    columns 4
+    block:ei["EngineInstance struct\n+ config copy"]:1
+    block:bp["FieldDefinition tree\n(blueprint)"] :1
+    block:hbp["Header blueprint\n(if configured)"] :1
+    block:tbp["Trailer blueprint\n(if configured)"] :1
+    block:rb1h["RB1 Control Header\n(cache-line padded)\n152 bytes"]:1
+    block:rb1d["RB1 Data Buffer\nrb1_size bytes\n(compressed input)"] :2
+    block:rb1t["RB1 Temp Buffer\nrb1_size bytes\n(wrap-around read)"]:1
+    block:lb["Local Decomp Buffer\n1 MB\n(zlib-ng output)"] :1
+    block:rb["Row Buffer\nmax_row_size + 64 KB\n(single-row scratch)"]:1
+    block:bb["Batch Row Buffer\n4 MB\n(UnsafeRow output)"]:1
+    block:ps["Parse Schedule\nflat ParseInstruction[]\n(compiled from blueprint)"] :1
+    block:fd["Filter Definitions\n(if filters pushed)"] :1
+    block:tp["Trailer Pool\n(if skip_trailer_lines > 0)"]:1
+    block:cc["Col Cycles Array\nu64 × field_count"]:1
+```
+
+### Ring Buffer 1 header detail
+
+```mermaid
+%%{init: {'theme':'dark'}}%%
+packet-beta
+    0-7:   "capacity (i64) — initialized once"
+    8-15:  "write_ptr (i64) — Thread 1 (Scala)"
+    16-63: "_pad1 (48 bytes) — cache-line fill"
+    64-71: "read_ptr (i64) — Odin engine"
+    72-127: "_pad2 (56 bytes) — cache-line fill"
+    128-131: "eof (i32) — set by fixate_signal_eof"
+    132-135: "_padding"
+    136-143: "full_stalls_count (i64) — Thread 1"
+    144-151: "full_stalls_time_ns (i64) — Thread 1"
+```
+
+`write_ptr` and `read_ptr` are separated by 48 and 56 bytes of padding respectively to prevent false sharing between the two threads. Both are monotonically increasing byte counters; the modular index into the circular data buffer is `ptr % capacity`.
+
+---
+
+## 5. Native Parse Pipeline
+
+```mermaid
+%%{init: {'theme':'dark'}}%%
+flowchart TD
+    RB1in["Ring Buffer 1\ncompressed bytes"]:::blue
+    Drain["rb1_unread_data()\ndrain available bytes"]:::orange
+    Decomp["zlib-ng\ndecompressor_decompress()\noutput → local_buf"]:::orange
+    ModeQ{"record_length > 0?"}:::orange
+    FixedSlice["Slice exactly\nrecord_length bytes"]:::orange
+    DelimScan["SIMD char_search_fn()\nscan for line_delimiter"]:::orange
+    BoundsQ{"fixed_bounds_safe?"}:::orange
+    BoundsCheck["validate_record_bounds()\nrecord len == record_length"]:::orange
+    TypeQ{"record type\nindicator?"}:::orange
+    HeaderRoute["write_header_row()"]:::orange
+    TrailerRoute["buffer in pending_raw_pool"]:::orange
+    DataRoute["parse_fields_flat()\nflat ParseSchedule loop"]:::orange
+    FilterQ{"pushed filters\npass?"}:::orange
+    NullCheck["is_field_null()\nblank-as-null + null_guard"]:::orange
+    WriteRow["UnsafeRow serialization\n→ batch_row_buffer"]:::orange
+    AggQ{"agg_mode?"}:::orange
+    AggAccum["agg_update_record()\nupdate AggState accumulators"]:::orange
+    EmitRow["emit row pointer\nto Spark"]:::orange
+
+    RB1in --> Drain --> Decomp --> ModeQ
+    ModeQ -->|fixed| FixedSlice
+    ModeQ -->|delimited| DelimScan
+    FixedSlice --> BoundsQ
+    DelimScan --> BoundsQ
+    BoundsQ -->|safe, skip check| TypeQ
+    BoundsQ -->|unsafe| BoundsCheck --> TypeQ
+    TypeQ -->|header| HeaderRoute
+    TypeQ -->|trailer| TrailerRoute
+    TypeQ -->|data| DataRoute
+    DataRoute --> FilterQ
+    FilterQ -->|pass| NullCheck --> WriteRow
+    FilterQ -->|fail| DataRoute
+    WriteRow --> AggQ
+    AggQ -->|yes| AggAccum
+    AggQ -->|no| EmitRow
+
+    classDef blue  fill:#212e3e,stroke:#4a76a8,color:#e6e6e6
+    classDef orange fill:#3e2d21,stroke:#d27b19,color:#e6e6e6
+```
 
 ### Record demarcation
 
-- **Delimited mode** (`record_length == 0`): The engine scans for `line_delimiter` bytes (default `\n`) using the SIMD dispatcher.
-- **Fixed-width mode** (`record_length > 0`): The engine slices exactly `record_length` bytes per record. When every field's `offset + length` falls within `record_length`, a `fixed_bounds_safe` flag is set to eliminate per-field bounds checks on the hot path.
+- **Delimited mode** (`record_length == 0`): The engine scans for the `line_delimiter` byte (default `\n`) using the runtime-selected SIMD function.
+- **Fixed-width mode** (`record_length > 0`): The engine slices exactly `record_length` bytes. A `fixed_bounds_safe` flag is set at initialization when every field's `offset + length` falls within `record_length`, allowing the per-field bounds check to be skipped on the hot path.
 
 ### SIMD delimiter scanning
 
-The `char_search_dispatch` function selects at runtime between:
-- `char_search_avx2`: Loads 32-byte vectors into `%ymm` registers (`simd.u8x32`), broadcasts the delimiter, compares, and extracts the first match position via `simd.extract_msbs` + `intrinsics.count_trailing_zeros`.
-- `char_search_sse2`: Same approach with 16-byte `%xmm` registers (`simd.u8x16`).
-- Scalar fallback for any remaining bytes.
+`char_search_select()` is called once at engine initialization and returns the best available function pointer:
 
-### Numeric parsing (Zero-Trim)
+- `char_search_avx2` — loads 32-byte `simd.u8x32` vectors, broadcasts the delimiter, compares with `simd.lanes_eq`, extracts a bit mask via `simd.extract_msbs`, finds the first match with `intrinsics.count_trailing_zeros`.
+- `char_search_simd128` — same approach with 16-byte `simd.u8x16` vectors (SSE2 on x86, NEON on ARM64).
+- `char_search_scalar` — byte-by-byte fallback for tail bytes.
 
-`parse_int_fast` and `parse_long_fast` skip leading spaces and accumulate ASCII digit values in a single pass. If a non-digit character is encountered, they return `{0, false}` and the caller falls back to `trim_space_bytes` to check null conditions. This eliminates the whitespace-strip phase for well-formed numeric fields.
+On x86_64: AVX2 if available, else SSE2. On ARM64: always the 128-bit NEON path.
 
 ### Parse schedule (flat layout)
 
-`blueprint.build_parse_schedule` pre-computes a flat array of `ParseInstruction` records from the schema tree. On the parsing hot path, `parse_field_flat` iterates this flat slice rather than recursing through the `FieldDefinition` tree, improving branch predictability and cache locality.
+`blueprint.build_parse_schedule` pre-computes a flat `ParseInstruction` slice from the recursive `FieldDefinition` tree. The hot path iterates this flat slice with a single `#partial switch` on `type_code`, avoiding recursive function calls and improving branch predictability and cache locality.
 
-### Error handling
+### Zero-trim numeric parsing
 
-In `FAILFAST` mode: the engine sets `error_flagged = true` and `fixate_next_rows` returns `-1`.
-In `PERMISSIVE` mode: failed fields are written as null; if `corruptFieldIdx >= 0`, the raw record bytes are written to that column as UTF-8 string.
-In `DROPMALFORMED` mode: the record is skipped entirely.
+`parse_int_fast` and `parse_long_fast` skip leading spaces and accumulate ASCII digit values in a single pass. If a non-digit character is encountered they return `{0, false}`, and the caller falls back to `trim_space_bytes` to check null conditions. This eliminates the whitespace-strip phase for well-formed numeric fields.
 
 ---
 
-## 7. UnsafeRow Serialization
+## 6. Decimal Parsing
 
-The native engine writes binary Catalyst-compatible records directly into the 4 MB batch buffer:
+```mermaid
+%%{init: {'theme':'dark'}}%%
+flowchart TD
+    Input["raw bytes from record\n(slice off:off+len)"]:::orange
+    SkipWS["skip leading whitespace"]:::orange
+    Sign["parse sign (+ / -)"]:::orange
+    PrecQ{"precision ≤ 18?"}:::orange
+    I64Path["i64 accumulator\nparse_decimal_generic(T=i64)\nmax_val = 9223372036854775807"]:::orange
+    I128Path["i128 accumulator\nparse_decimal_generic(T=i128)"]:::orange
+    Digits["accumulate_single_digit()\ndigit × scale tracking\ndiscarded_digit for rounding"]:::orange
+    Pad["decimal_apply_padding()\nmultiply for missing scale digits"]:::orange
+    Round["decimal_apply_rounding()\nHALF_UP / HALF_EVEN / DOWN"]:::orange
+    Limit["enforce precision limit\naccum < 10^precision?"]:::orange
+    OkQ{"ok?"}:::orange
+    StoredQ{"precision ≤ 18?"}:::orange
+    InlineI64["store as inline i64\nin fixed slot (8 bytes)"]:::blue
+    BigInt["i128_to_biginteger_bytes()\nstrip sign-extension bytes\nstore in var-len section"]:::blue
+    NullOrErr["null (PERMISSIVE/DROP)\nor error (FAILFAST)"]:::orange
 
+    Input --> SkipWS --> Sign --> PrecQ
+    PrecQ -->|yes| I64Path
+    PrecQ -->|no| I128Path
+    I64Path --> Digits
+    I128Path --> Digits
+    Digits --> Pad --> Round --> Limit --> OkQ
+    OkQ -->|yes| StoredQ
+    OkQ -->|no| NullOrErr
+    StoredQ -->|yes| InlineI64
+    StoredQ -->|no| BigInt
+
+    classDef orange fill:#3e2d21,stroke:#d27b19,color:#e6e6e6
+    classDef blue  fill:#212e3e,stroke:#4a76a8,color:#e6e6e6
 ```
-+------------------------------+----------------------------+--------------------+
-| Null Bitset (ceil(N/64)*8 B) | Fixed Slots (N * 8 bytes)  | Variable-Width     |
-+------------------------------+----------------------------+--------------------+
-```
 
-- **Null bitset**: One bit per column; bit `i` set means column `i` is null.
-- **Fixed slots**: 8 bytes per column. Primitives stored inline; variable-width types store a packed `(offset:32 | length:32)` pointer into the variable-width section.
-- **Variable-width section**: String bytes, nested struct bytes, array bytes. Each block is 8-byte padded.
-
-For `DecimalType(p,s)`:
-- Precision ≤ 18: stored inline as scaled `i64` in the fixed slot.
-- Precision > 18: parsed as `i128`, converted to Java `BigInteger` byte format (big-endian two's-complement), stored in the variable-width section.
-
-For `StringType` with `encoding = LATIN1`:
-- `latin1_to_utf8_size` counts the expanded byte size.
-- `latin1_to_utf8_copy` translates bytes ≥ 128 to two-byte UTF-8 sequences before writing.
+The decimal parser uses a generic procedure parametric over the accumulator type (`i64` for precision ≤ 18, `i128` for precision > 18). A precomputed `POWERS_OF_10[39]` table avoids per-digit multiplication for scale adjustment. For precision > 18, `i128_to_biginteger_bytes` converts the result to Java `BigInteger` format (big-endian two's-complement, minimal sign-extension byte) for storage in the UnsafeRow variable-width section.
 
 ---
 
-## 8. Telemetry
+## 7. Aggregate Pushdown
 
-`FixateTelemetryLogger` reads off-heap counters from the engine and logs a summary per partition to executor stderr on close:
+```mermaid
+%%{init: {'theme':'dark'}}%%
+flowchart TD
+    AggReq["Spark requests aggregate pushdown\npushAggregation(aggregation)"]:::green
+    FilterQ{"pushedFilters\nnon-empty?"}:::green
+    Decline1["decline pushdown\n(agg path ignores row filters)"]:::green
+    GroupQ{"groupByExpressions\nnon-empty?"}:::green
+    Decline2["decline pushdown\n(no GROUP BY support)"]:::green
+    Compile["FixateAggregateCompiler.compile()\nfor each AggregateFunc"]:::green
+    SupportQ{"Supported?\nCOUNT★ / COUNT(col)\nSUM / MIN / MAX\nnumeric columns only"}:::green
+    Accept["return Some(FixateAggSpec)\npushedAgg = Some(spec)"]:::green
+    Decline3["return None\naggregation stays in Spark"]:::green
+    SetAgg["fixate_set_aggregates()\nwrite 16-byte FixateAggDef array\nto off-heap"]:::orange
+    Scan["engine scans entire file\nagg_update_record() per DATA record\nno individual rows emitted"]:::orange
+    EOFEmit["agg_emit_partial()\none partial UnsafeRow at EOF\n(per partition)"]:::orange
+    SparkMerge["Spark merges partial aggregates\nacross partitions (final result)"]:::green
 
+    AggReq --> FilterQ
+    FilterQ -->|yes| Decline1
+    FilterQ -->|no| GroupQ
+    GroupQ -->|yes| Decline2
+    GroupQ -->|no| Compile
+    Compile --> SupportQ
+    SupportQ -->|yes| Accept --> SetAgg --> Scan --> EOFEmit --> SparkMerge
+    SupportQ -->|no| Decline3
+
+    classDef green fill:#243a21,stroke:#4e9a43,color:#e6e6e6
+    classDef orange fill:#3e2d21,stroke:#d27b19,color:#e6e6e6
 ```
-[Fixate Telemetry] Path: /path/to/file.gz
-  -> Total compressed bytes read               : ...
-  -> Total records parsed and emitted           : ...
-  -> Thread 1 (Scala Reader) RB1 Full Stalls   : N stalls, total stalled time = X ms
-  -> Thread 2 (Odin Parser) RB2 Full Stalls    : N stalls, total stalled time = X ms
-  -> Spark Executor Thread RB2 Empty Stalls    : N stalls, total stalled time = X ms
+
+When aggregate pushdown is accepted, the engine switches to accumulator mode. For each DATA record it calls `agg_update_record`, which updates the `AggState` for each aggregate definition:
+
+| Op | Accumulator field | Condition |
+|---|---|---|
+| `COUNT_STAR` (0) | `acc_i64 += 1` | Always |
+| `SUM` (1) | `acc_i64`, `acc_i128`, or `acc_f64` | Field is non-null |
+| `MIN` (2) | Same, with `seen` guard | Field is non-null, value is less than current |
+| `MAX` (3) | Same, with `seen` guard | Field is non-null, value is greater than current |
+| `COUNT(col)` (4) | `acc_i64 += 1` | Field is non-null |
+
+At EOF, `agg_emit_partial` writes one `UnsafeRow` with the partial results into `batch_row_buffer`. SUM/MIN/MAX emit null when no non-null values were seen. Decimal SUM uses output precision `min(38, source_precision + 10)` to match Spark's own partial-sum schema. Spark receives this single row per partition and performs the final cross-partition merge.
+
+---
+
+## 8. UnsafeRow Memory Layout
+
+```mermaid
+%%{init: {'theme':'dark'}}%%
+packet-beta
+    0-7:    "Null Bitset — ceil(N/64)×8 bytes\nbit i set → column i is null"
+    8-15:   "Fixed Slot 0 — 8 bytes\nprimitive inline or (offset:32|length:32) pointer"
+    16-23:  "Fixed Slot 1 — 8 bytes"
+    24-31:  "… Fixed Slot N-1 — 8 bytes"
+    32-39:  "Variable-Width Section start\nString bytes, struct bytes, array bytes\n8-byte padded blocks"
 ```
 
-These counters are also exposed as custom Spark metrics visible in the Spark UI under the task metrics panel:
+**Fixed slot encoding per type:**
 
-- `rb1_full_stalls_count` / `rb1_full_stalls_time_ms`
-- `rb2_full_stalls_count` / `rb2_full_stalls_time_ms`
-- `rb2_empty_stalls_count` / `rb2_empty_stalls_time_ms`
-- `splits_count`, `size_of_files`, `file_index`
+| Type | Encoding |
+|---|---|
+| `IntegerType` | `i32` in low 4 bytes (high 4 bytes zero) |
+| `LongType` | `i64` |
+| `BooleanType` | `i32` (0 or 1) |
+| `ShortType` | `i16` |
+| `ByteType` | `u8` |
+| `FloatType` | `f32` |
+| `DoubleType` | `f64` |
+| `DecimalType(p≤18,s)` | scaled `i64` unscaled value (inline) |
+| `DecimalType(p>18,s)` | packed `(offset:32 | length:32)` → BigInteger bytes in var-len section |
+| `StringType` | packed `(offset:32 | length:32)` → UTF-8 bytes in var-len section |
+| `StructType` | packed `(offset:32 | length:32)` → nested UnsafeRow bytes in var-len section |
+| `ArrayType` | packed `(offset:32 | length:32)` → UnsafeArrayData in var-len section |
+
+**Latin-1 encoding.** When `encoding = ISO-8859-1`, `latin1_to_utf8_size` first calculates the expanded byte size (each byte ≥ 128 becomes a 2-byte UTF-8 sequence), then `latin1_to_utf8_copy` performs the translation before writing to the var-len section.
+
+---
+
+## 9. Telemetry
+
+`FixateTelemetryLogger` reads off-heap counters from the engine at partition close and logs a summary to executor stderr. Counters are also reported as nine custom Spark `CustomSumMetric` values visible in the Spark UI:
+
+| Metric name | Source | Description |
+|---|---|---|
+| `rb1_full_stalls_count` | RB1 header (off-heap) | Times Thread 1 had to wait for Ring Buffer 1 to drain |
+| `rb1_full_stalls_time_ms` | RB1 header (off-heap) | Total milliseconds Thread 1 spent waiting |
+| `rb2_full_stalls_count` | Always 0 | Legacy metric (no Ring Buffer 2) |
+| `rb2_full_stalls_time_ms` | Always 0 | Legacy metric |
+| `rb2_empty_stalls_count` | `EngineInstance.empty_stalls_count` | Times the Odin engine waited for data in Ring Buffer 1 |
+| `rb2_empty_stalls_time_ms` | `EngineInstance.empty_stalls_time_ns` | Total milliseconds the engine spent waiting |
+| `splits_count` | Always 1 | One partition per file |
+| `size_of_files` | `FileStatus.getLen` | Compressed byte size of the file |
+| `file_index` | `FixateInputPartition.fileIndex` | Zero-based file index within the glob |
