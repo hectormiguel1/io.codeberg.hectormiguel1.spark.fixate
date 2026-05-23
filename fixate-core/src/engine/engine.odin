@@ -76,11 +76,14 @@ EngineInstance :: struct {
     
     max_row_size:       int,
     row_buffer:         []u8,
+    batch_row_buffer:   []u8,
     last_row_size:      i32,
     row_ready:          bool,
     pending_read_idx:   int,
     null_bitset_size:   int,
     initial_var_offset: int,
+    is_batching:        bool,
+    batch_write_offset: int,
     
     empty_stalls_count:   i64,
     empty_stalls_time_ns: i64,
@@ -102,6 +105,7 @@ EngineInstance :: struct {
     filter_count:       i32,
     filters:            []bp.FilterDefinition,
     char_search_fn:     sh.CharSearchProc,
+    schedule:           bp.ParseSchedule,
 }
 
 MetricsStruct :: struct {
@@ -120,6 +124,11 @@ engine_blueprint_init :: proc(
     trailer_blueprint: ^bp.FieldDefinition,
 ) {
     engine.blueprint = blueprint
+    
+    sched, ok := bp.build_parse_schedule(blueprint, engine.allocator)
+    if ok {
+        engine.schedule = sched
+    }
     
     if header_blueprint != nil {
         engine.header_blueprint = header_blueprint
@@ -168,6 +177,7 @@ engine_row_buffer_init :: proc(engine: ^EngineInstance) {
     calculated := bp.calculate_max_row_size(engine.blueprint)
     engine.max_row_size = calculated + 65536
     engine.row_buffer, _ = mem.alloc_bytes(engine.max_row_size, 8, engine.allocator)
+    engine.batch_row_buffer, _ = mem.alloc_bytes(4 * 1024 * 1024, 8, engine.allocator)
 }
 
 pre_touch_arena :: proc(arena_ptr: rawptr, arena_size: int) {

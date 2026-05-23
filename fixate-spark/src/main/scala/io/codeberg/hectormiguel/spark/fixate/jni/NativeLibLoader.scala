@@ -171,4 +171,25 @@ object NativeLibLoader {
       ValueLayout.ADDRESS
     )
   )
+
+  /** MethodHandle for native `fixate_next_rows` with critical option. */
+  val fixate_next_rows: MethodHandle = linker.downcallHandle(
+    findAddress("fixate_next_rows"),
+    FunctionDescriptor.of(
+      ValueLayout.JAVA_INT,
+      ValueLayout.ADDRESS,
+      ValueLayout.JAVA_INT,
+      ValueLayout.ADDRESS,
+      ValueLayout.ADDRESS
+    ),
+    Linker.Option.isTrivial()
+  )
+
+  /** MethodHandle for native `fixate_wait_for_data`. */
+  val fixate_wait_for_data: MethodHandle = linker.downcallHandle(
+    findAddress("fixate_wait_for_data"),
+    FunctionDescriptor.ofVoid(
+      ValueLayout.ADDRESS
+    )
+  )
 }

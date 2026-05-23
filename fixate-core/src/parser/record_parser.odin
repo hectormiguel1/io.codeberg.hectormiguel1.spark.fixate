@@ -183,16 +183,16 @@ evaluate_early_filters :: proc(engine: ^engine.EngineInstance, record: []u8) -> 
 }
 
 parse_normal_fields :: proc(engine: ^engine.EngineInstance, record: []u8, wr: ^writer.UnsafeRowWriter) -> (corrupt: bool) {
-    for i in 0..<engine.blueprint.field_count {
+    for i in 0..<engine.schedule.top_level_count {
         if i32(i) == engine.config.corrupt_field_idx do continue
         if i32(i) == engine.config.header_field_idx || i32(i) == engine.config.trailer_field_idx {
             writer.row_writer_write_null(wr, u32(i))
             continue
         }
         
-        child := &engine.blueprint.nested_fields[i]
+        inst := &engine.schedule.instructions[i]
         start_cycles := time.read_cycle_counter()
-        success := writer.parse_recursive_field(engine, record, child, wr, u32(i))
+        success := writer.parse_field_flat(engine, record, inst, wr, engine.schedule.instructions)
         end_cycles := time.read_cycle_counter()
         engine.col_parse_cycles[i] += end_cycles - start_cycles
         
@@ -219,7 +219,7 @@ parse_normal_record :: proc(engine: ^engine.EngineInstance, record: []u8) {
     }
     if !evaluate_early_filters(engine, record) do return
     
-    row_buf := engine.row_buffer
+    row_buf := writer.get_row_buffer(engine)
     wr: writer.UnsafeRowWriter
     writer.row_writer_init(&wr, row_buf, engine.blueprint.field_count, engine)
     

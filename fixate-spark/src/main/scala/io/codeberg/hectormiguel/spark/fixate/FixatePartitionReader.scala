@@ -54,7 +54,11 @@ class FixatePartitionReader(
   
   private var rb1Addr: MemorySegment = MemorySegment.NULL
   private var rb1Capacity: Long = 0
-  private var outSizeSegment: MemorySegment = _
+  private val maxBatch: Int = FixateConstants.MAX_BATCH_SIZE
+  private var rowPtrsSegment: MemorySegment = _
+  private var rowSizesSegment: MemorySegment = _
+  private var batchIdx: Int = 0
+  private var batchSize: Int = 0
   private var metricsSegment: MemorySegment = _
   private var colCyclesSegment: MemorySegment = _
 
@@ -243,7 +247,8 @@ class FixatePartitionReader(
     }
     
     setupRingBuffer1(NativeLibLoader.fixate_get_raw_buffer_address.invoke(engineHandle).asInstanceOf[MemorySegment])
-    outSizeSegment = arena.allocate(ValueLayout.JAVA_INT)
+    rowPtrsSegment = arena.allocate(ValueLayout.JAVA_LONG.byteSize() * maxBatch, 8)
+    rowSizesSegment = arena.allocate(ValueLayout.JAVA_INT.byteSize() * maxBatch, 4)
     metricsSegment = arena.allocate(48, 8)
     colCyclesSegment = arena.allocate(fieldCount * 8, 8)
 
@@ -270,19 +275,35 @@ class FixatePartitionReader(
    */
   override def next(): Boolean = {
     updateFileSystemBytesRead()
-    val rowPtr = NativeLibLoader.fixate_next_row.invoke(engineHandle, outSizeSegment).asInstanceOf[MemorySegment]
-    val rowSize = outSizeSegment.get(ValueLayout.JAVA_INT, 0L)
-    
-    if (rowSize < 0) {
-      throw new SparkException("Fixate native parsing error: FAILFAST mode triggered.")
-    } else if (rowSize == 0 || rowPtr == null || rowPtr.address() == 0) {
-      false
-    } else {
-      reusableRow.pointTo(null, rowPtr.address(), rowSize)
-      currentInternalRow = reusableRow
-      recordsEmitted += 1
-      true
+    if (batchIdx >= batchSize) {
+      var loaded = false
+      while (!loaded) {
+        val res = NativeLibLoader.fixate_next_rows.invoke(
+          engineHandle, maxBatch, rowPtrsSegment, rowSizesSegment
+        ).asInstanceOf[Int]
+        if (res > 0) {
+          batchSize = res
+          batchIdx = 0
+          loaded = true
+        } else if (res == 0) {
+          return false // EOF
+        } else if (res == -2) {
+          // Stalled, wait for data
+          NativeLibLoader.fixate_wait_for_data.invoke(engineHandle)
+        } else {
+          throw new SparkException("Fixate native parsing error: FAILFAST mode triggered.")
+        }
+      }
     }
+    
+    val rowAddr = rowPtrsSegment.get(ValueLayout.JAVA_LONG, batchIdx * 8)
+    val rowSize = rowSizesSegment.get(ValueLayout.JAVA_INT, batchIdx * 4)
+    
+    reusableRow.pointTo(null, rowAddr, rowSize)
+    currentInternalRow = reusableRow
+    recordsEmitted += 1
+    batchIdx += 1
+    true
   }
 
   private def initializeFileSystemStatistics(): Unit = {

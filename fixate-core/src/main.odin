@@ -40,6 +40,10 @@ fixate_get_required_memory_size :: proc "c" (
     max_row_size := bp.calculate_max_row_size(blueprint) + 65536
     total_size += max_row_size + 64
     
+    // Add space for batch row buffer (4 MB) and parse schedule instructions
+    total_size += 4 * 1024 * 1024 + 64
+    total_size += int(blueprint.field_count * 4) * size_of(bp.ParseInstruction) + 65536
+    
     if config != nil {
         T := int(config.skip_trailer_lines)
         if T > 0 {
@@ -252,6 +256,9 @@ fixate_next_row_loop_step :: proc(engine_inst: ^eng.EngineInstance) -> bool {
     
     unread := rb.rb1_unread_data(engine_inst.rb1_header)
     if unread == 0 {
+        if engine_inst.is_batching && !engine_inst.eof_signaled {
+            return false
+        }
         return handle_zero_unread(engine_inst)
     }
     
@@ -292,6 +299,61 @@ fixate_next_row :: proc "c" (engine_ptr: rawptr, out_size: ^i32) -> rawptr {
 }
 
 @(export)
+fixate_next_rows :: proc "c" (
+    engine_ptr: rawptr,
+    max_rows: i32,
+    out_row_ptrs: [^]uintptr,
+    out_row_sizes: [^]i32,
+) -> i32 {
+    context = runtime.default_context()
+    engine_inst := transmute(^eng.EngineInstance)engine_ptr
+    if engine_inst == nil || engine_inst.error_flagged {
+        return -1
+    }
+    context.allocator = engine_inst.allocator
+    
+    engine_inst.is_batching = true
+    engine_inst.batch_write_offset = 0
+    
+    rows_parsed: i32 = 0
+    
+    for rows_parsed < max_rows {
+        if len(engine_inst.batch_row_buffer) - engine_inst.batch_write_offset < engine_inst.max_row_size {
+            break
+        }
+        
+        engine_inst.row_ready = false
+        for !engine_inst.row_ready {
+            if !fixate_next_row_loop_step(engine_inst) do break
+        }
+        
+        if engine_inst.error_flagged {
+            engine_inst.is_batching = false
+            return -1
+        }
+        
+        if engine_inst.row_ready {
+            row_size := engine_inst.last_row_size
+            out_row_ptrs[rows_parsed] = uintptr(raw_data(engine_inst.batch_row_buffer)) + uintptr(engine_inst.batch_write_offset)
+            out_row_sizes[rows_parsed] = row_size
+            
+            rows_parsed += 1
+            engine_inst.batch_write_offset += (int(row_size) + 7) & ~int(7)
+        } else {
+            // EOF or stalled. If stalled and rows_parsed is 0, return -2 to wait.
+            if rows_parsed == 0 && !engine_inst.eof_signaled {
+                engine_inst.is_batching = false
+                return -2
+            }
+            break
+        }
+    }
+    
+    engine_inst.is_batching = false
+    return rows_parsed
+}
+
+@(export)
 fixate_get_metrics :: proc "c" (engine_ptr: rawptr, out: ^eng.MetricsStruct) {
     context = runtime.default_context()
     engine_inst := transmute(^eng.EngineInstance)engine_ptr
@@ -323,5 +385,14 @@ fixate_wait_for_space :: proc "c" (engine_ptr: rawptr) {
     engine_inst := transmute(^eng.EngineInstance)engine_ptr
     if engine_inst != nil {
         sync.sema_wait(&engine_inst.rb1_space_sem)
+    }
+}
+
+@(export)
+fixate_wait_for_data :: proc "c" (engine_ptr: rawptr) {
+    context = runtime.default_context()
+    engine_inst := transmute(^eng.EngineInstance)engine_ptr
+    if engine_inst != nil {
+        sync.sema_wait(&engine_inst.rb1_sem)
     }
 }

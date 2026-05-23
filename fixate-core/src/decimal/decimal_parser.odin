@@ -20,18 +20,22 @@ get_power_of_10 :: proc(p: int) -> i128 {
 }
 
 decimal_skip_whitespace :: proc(s: []u8, idx: ^int) {
-    for idx^ < len(s) && (s[idx^] == ' ' || s[idx^] == '\t' || s[idx^] == '\r' || s[idx^] == '\n') {
-        idx^ += 1
+    #no_bounds_check {
+        for idx^ < len(s) && (s[idx^] == ' ' || s[idx^] == '\t' || s[idx^] == '\r' || s[idx^] == '\n') {
+            idx^ += 1
+        }
     }
 }
 
 decimal_parse_sign :: proc(s: []u8, idx: ^int) -> (neg: bool, ok: bool) {
     neg = false
-    if s[idx^] == '-' {
-        neg = true
-        idx^ += 1
-    } else if s[idx^] == '+' {
-        idx^ += 1
+    #no_bounds_check {
+        if s[idx^] == '-' {
+            neg = true
+            idx^ += 1
+        } else if s[idx^] == '+' {
+            idx^ += 1
+        }
     }
     return neg, true
 }
@@ -68,17 +72,19 @@ accumulate_single_digit :: proc(c: u8, scale: int, state: ^DecimalParseState, ma
 
 decimal_accumulate_digits :: proc(s: []u8, idx: ^int, scale: int, state: ^DecimalParseState) -> bool {
     max_i128 := i128(0x7fffffffffffffffffffffffffffffff)
-    for idx^ < len(s) {
-        c := s[idx^]
-        if c == '.' {
-            if state.dot_seen do return false
-            state.dot_seen = true
-        } else if c >= '0' && c <= '9' {
-            if !accumulate_single_digit(c, scale, state, max_i128) do return false
-        } else {
-            break
+    #no_bounds_check {
+        for idx^ < len(s) {
+            c := s[idx^]
+            if c == '.' {
+                if state.dot_seen do return false
+                state.dot_seen = true
+            } else if c >= '0' && c <= '9' {
+                if !accumulate_single_digit(c, scale, state, max_i128) do return false
+            } else {
+                break
+            }
+            idx^ += 1
         }
-        idx^ += 1
     }
     return state.has_digits
 }

@@ -4,6 +4,14 @@ import "core:mem"
 import bp "../blueprint"
 import "../engine"
 
+// Helper to get the correct output row buffer depending on whether batching is active.
+get_row_buffer :: proc(eng: ^engine.EngineInstance) -> []u8 {
+    if eng.is_batching {
+        return eng.batch_row_buffer[eng.batch_write_offset:]
+    }
+    return eng.row_buffer
+}
+
 // Handles null/corrupt record field updates for a row.
 //
 // Parameters:
@@ -45,7 +53,7 @@ handle_corrupt_record_fields :: proc(
 // Allocator behavior:
 //   This procedure does not allocate dynamic memory.
 write_corrupt_row :: proc(eng: ^engine.EngineInstance, record: []u8) {
-    row_buf := eng.row_buffer
+    row_buf := get_row_buffer(eng)
     writer: UnsafeRowWriter
     row_writer_init(&writer, row_buf, eng.blueprint.field_count, eng)
     
@@ -70,7 +78,7 @@ write_corrupt_row :: proc(eng: ^engine.EngineInstance, record: []u8) {
 // Allocator behavior:
 //   This procedure does not allocate dynamic memory.
 write_header_row :: proc(eng: ^engine.EngineInstance, record: []u8) {
-    row_buf := eng.row_buffer
+    row_buf := get_row_buffer(eng)
     writer: UnsafeRowWriter
     row_writer_init(&writer, row_buf, eng.blueprint.field_count, eng)
     
@@ -99,7 +107,7 @@ write_header_row :: proc(eng: ^engine.EngineInstance, record: []u8) {
 // Allocator behavior:
 //   This procedure does not allocate dynamic memory.
 write_trailer_row :: proc(eng: ^engine.EngineInstance, record: []u8) {
-    row_buf := eng.row_buffer
+    row_buf := get_row_buffer(eng)
     writer: UnsafeRowWriter
     row_writer_init(&writer, row_buf, eng.blueprint.field_count, eng)
     
