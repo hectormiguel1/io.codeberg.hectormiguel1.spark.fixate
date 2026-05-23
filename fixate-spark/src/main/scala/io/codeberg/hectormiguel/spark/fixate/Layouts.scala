@@ -1,0 +1,94 @@
+package io.codeberg.hectormiguel.spark.fixate
+
+import java.lang.foreign.{MemoryLayout, StructLayout, ValueLayout}
+
+object Layouts {
+  // FieldDefinition struct layout matching the Odin definition (64 bytes)
+  val FieldDefinitionLayout: StructLayout = MemoryLayout.structLayout(
+    ValueLayout.JAVA_BYTE.withName("type_code"),
+    ValueLayout.JAVA_BYTE.withName("precision"),
+    ValueLayout.JAVA_BYTE.withName("scale"),
+    MemoryLayout.paddingLayout(1),
+    ValueLayout.JAVA_INT.withName("offset"),
+    ValueLayout.JAVA_INT.withName("length"),
+    MemoryLayout.paddingLayout(4),
+    ValueLayout.ADDRESS.withName("nested_fields"),
+    ValueLayout.JAVA_INT.withName("field_count"),
+    MemoryLayout.paddingLayout(4),
+    ValueLayout.ADDRESS.withName("array_element"),
+    ValueLayout.JAVA_INT.withName("array_count"),
+    MemoryLayout.paddingLayout(4),
+    ValueLayout.ADDRESS.withName("true_value_ptr"),
+    ValueLayout.JAVA_INT.withName("true_value_len"),
+    MemoryLayout.paddingLayout(4)
+  )
+
+  // EngineConfig struct layout matching the Odin definition (64 bytes)
+  val EngineConfigLayout: StructLayout = MemoryLayout.structLayout(
+    ValueLayout.JAVA_BYTE.withName("mode"),
+    ValueLayout.JAVA_BOOLEAN.withName("blank_as_null"),
+    ValueLayout.JAVA_BOOLEAN.withName("zero_numerics_as_null"),
+    ValueLayout.JAVA_BYTE.withName("encoding"),
+    MemoryLayout.paddingLayout(4), // Alignment padding for address (8-byte)
+    ValueLayout.ADDRESS.withName("null_guard"),
+    ValueLayout.JAVA_LONG.withName("null_guard_len"),
+    ValueLayout.JAVA_INT.withName("corrupt_field_idx"),
+    MemoryLayout.paddingLayout(4), // Alignment padding for record_length (8-byte)
+    ValueLayout.JAVA_LONG.withName("record_length"),
+    ValueLayout.JAVA_INT.withName("skip_header_lines"),
+    ValueLayout.JAVA_INT.withName("skip_trailer_lines"),
+    ValueLayout.JAVA_INT.withName("header_field_idx"),
+    ValueLayout.JAVA_INT.withName("trailer_field_idx"),
+    ValueLayout.JAVA_INT.withName("record_type_col_idx"),
+    ValueLayout.JAVA_BYTE.withName("header_indicator"),
+    ValueLayout.JAVA_BYTE.withName("trailer_indicator"),
+    ValueLayout.JAVA_BYTE.withName("data_indicator"),
+    MemoryLayout.paddingLayout(1)  // 8-byte structure alignment padding
+  )
+
+  // OutputRowSlot layout (16 bytes)
+  val OutputRowSlotLayout: StructLayout = MemoryLayout.structLayout(
+    ValueLayout.JAVA_LONG.withName("address"),
+    ValueLayout.JAVA_INT.withName("size"),
+    MemoryLayout.paddingLayout(4) // 8-byte alignment padding
+  )
+
+  // RingBuffer1Header layout (48 bytes)
+  val RingBuffer1HeaderLayout: StructLayout = MemoryLayout.structLayout(
+    ValueLayout.JAVA_LONG.withName("capacity"),
+    ValueLayout.JAVA_LONG.withName("write_ptr"),
+    ValueLayout.JAVA_LONG.withName("read_ptr"),
+    ValueLayout.JAVA_INT.withName("eof"),
+    MemoryLayout.paddingLayout(4), // alignment padding
+    ValueLayout.JAVA_LONG.withName("full_stalls_count"),
+    ValueLayout.JAVA_LONG.withName("full_stalls_time_ns")
+  )
+
+  // RingBuffer2Header layout (64 bytes)
+  val RingBuffer2HeaderLayout: StructLayout = MemoryLayout.structLayout(
+    ValueLayout.JAVA_LONG.withName("capacity"),
+    ValueLayout.JAVA_LONG.withName("write_ptr"),
+    ValueLayout.JAVA_LONG.withName("read_ptr"),
+    ValueLayout.JAVA_BOOLEAN.withName("done"),
+    ValueLayout.JAVA_BOOLEAN.withName("err"),
+    MemoryLayout.paddingLayout(6), // alignment padding
+    ValueLayout.JAVA_LONG.withName("full_stalls_count"),
+    ValueLayout.JAVA_LONG.withName("full_stalls_time_ns"),
+    ValueLayout.JAVA_LONG.withName("empty_stalls_count"),
+    ValueLayout.JAVA_LONG.withName("empty_stalls_time_ns")
+  )
+
+  // FilterDefinition struct layout matching the Odin definition (40 bytes)
+  val FilterDefinitionLayout: StructLayout = MemoryLayout.structLayout(
+    ValueLayout.JAVA_INT.withName("field_idx"),
+    ValueLayout.JAVA_BYTE.withName("type_code"),
+    ValueLayout.JAVA_BYTE.withName("op"),
+    MemoryLayout.paddingLayout(2),
+    ValueLayout.JAVA_INT.withName("val_int"),
+    MemoryLayout.paddingLayout(4),
+    ValueLayout.JAVA_LONG.withName("val_long"),
+    ValueLayout.ADDRESS.withName("val_str_ptr"),
+    ValueLayout.JAVA_INT.withName("val_str_len"),
+    MemoryLayout.paddingLayout(4)
+  )
+}

@@ -1,0 +1,56 @@
+ZLIB_DIR=zlib-ng
+ZLIB_STATIC=$(ZLIB_DIR)/build/libz.a
+
+.PHONY: all clean test zlib-ng
+
+all: libfixate_core.so
+
+zlib-ng: $(ZLIB_STATIC)
+
+$(ZLIB_STATIC):
+	@if [ ! -d "$(ZLIB_DIR)" ]; then \
+		git clone --depth 1 https://github.com/zlib-ng/zlib-ng.git $(ZLIB_DIR); \
+	fi
+	mkdir -p $(ZLIB_DIR)/build
+	cd $(ZLIB_DIR)/build && cmake -DZLIB_COMPAT=ON -DBUILD_TESTING=OFF -DCMAKE_BUILD_TYPE=Release ..
+	cd $(ZLIB_DIR)/build && cmake --build . --config Release
+
+libfixate_core.so: $(ZLIB_STATIC) src/*.odin
+	odin build src -build-mode:shared -out:libfixate_core.so -o:speed -extra-linker-flags:"$(ZLIB_STATIC) -lpthread"
+
+libfixate_core_arm64.so: src/*.odin
+	@if command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then \
+		echo "Found aarch64-linux-gnu-gcc, building ARM64 library..."; \
+		if [ ! -d "$(ZLIB_DIR)" ]; then \
+			git clone --depth 1 https://github.com/zlib-ng/zlib-ng.git $(ZLIB_DIR); \
+		fi; \
+		if [ ! -f zlib-ng/build-arm64/libz.a ]; then \
+			mkdir -p zlib-ng/build-arm64 && (cd zlib-ng/build-arm64 && cmake -DZLIB_COMPAT=ON -DBUILD_TESTING=OFF -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=aarch64 -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc -DCMAKE_BUILD_TYPE=Release .. && make -j$$(nproc)); \
+		fi; \
+		odin build src -build-mode:obj -target:linux_arm64 -out:fixate_core_arm64.o -o:speed && \
+		aarch64-linux-gnu-gcc -shared -o libfixate_core_arm64.so fixate_core_arm64.o zlib-ng/build-arm64/libz.a -lpthread; \
+	else \
+		echo "Skipping ARM64 cross-compile (aarch64-linux-gnu-gcc not found)"; \
+	fi
+
+fixate_core.dll: src/*.odin
+	@if command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then \
+		echo "Found x86_64-w64-mingw32-gcc, building Windows library..."; \
+		if [ ! -d "$(ZLIB_DIR)" ]; then \
+			git clone --depth 1 https://github.com/zlib-ng/zlib-ng.git $(ZLIB_DIR); \
+		fi; \
+		if [ ! -f zlib-ng/build-win64/libz.a ]; then \
+			rm -rf zlib-ng/build-win64 && mkdir -p zlib-ng/build-win64 && (cd zlib-ng/build-win64 && cmake -DZLIB_COMPAT=ON -DBUILD_TESTING=OFF -DCMAKE_SYSTEM_NAME=Windows -DCMAKE_C_COMPILER=x86_64-w64-mingw32-gcc -DCMAKE_CXX_COMPILER=x86_64-w64-mingw32-g++ -DCMAKE_BUILD_TYPE=Release .. && make -j$$(nproc)); \
+		fi; \
+		odin build src -build-mode:obj -target:windows_amd64 -out:fixate_core_win64.o -o:speed && \
+		x86_64-w64-mingw32-gcc -shared -o fixate_core.dll fixate_core_win64.o zlib-ng/build-win64/libz.a -lbcrypt -lsynchronization -lntdll; \
+	else \
+		echo "Skipping Windows cross-compile (x86_64-w64-mingw32-gcc not found)"; \
+	fi
+
+test: $(ZLIB_STATIC)
+	odin test src -extra-linker-flags:"$(ZLIB_STATIC) -lpthread"
+
+clean:
+	rm -f libfixate_core.so libfixate_core_arm64.so fixate_core.dll *.o
+	rm -rf $(ZLIB_DIR)/build zlib-ng/build-arm64 zlib-ng/build-win64

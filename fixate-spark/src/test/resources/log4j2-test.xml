@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Configuration status="WARN">
+    <Appenders>
+        <Console name="Console" target="SYSTEM_OUT">
+            <PatternLayout pattern="%d{yy/MM/dd HH:mm:ss} %p %c{1}: %m%n"/>
+        </Console>
+    </Appenders>
+    <Loggers>
+        <Root level="INFO">
+            <AppenderRef ref="Console"/>
+        </Root>
+        
+        <!-- Suppress highly repetitive Spark components at the package level -->
+        <Logger name="org.apache.spark.scheduler" level="ERROR"/>
+        <Logger name="org.apache.spark.storage" level="ERROR"/>
+        <Logger name="org.apache.spark.executor" level="ERROR"/>
+        <Logger name="org.apache.spark.cleaner" level="ERROR"/>
+        <Logger name="org.apache.spark.sql.execution" level="ERROR"/>
+        
+        <!-- Hadoop and CodecPool -->
+        <Logger name="org.apache.hadoop.util.CodecPool" level="ERROR"/>
+        <Logger name="org.apache.hadoop.util.ShutdownHookManager" level="ERROR"/>
+    </Loggers>
+</Configuration>

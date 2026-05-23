@@ -1,0 +1,11 @@
+.metals/
+.vscode/
+.bloop/
+*.log
+benchmark_data/
+fixate-spark/target/
+fixate-spark/.bloop/
+fixate-spark/project/project/
+fixate-spark/project/target/
+out/
+bin/
