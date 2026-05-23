@@ -1,7 +1,9 @@
 package decimal
 
-DecimalParseState :: struct {
-    accum:                        i128,
+// Parametric over the accumulator type T: i64 for precision <= 18 (single-instruction
+// hardware divide in the per-digit overflow guard) and i128 for precision >= 19.
+DecimalParseState :: struct($T: typeid) {
+    accum:                        T,
     dot_seen:                     bool,
     decimals_count:               int,
     has_digits:                   bool,
@@ -11,12 +13,60 @@ DecimalParseState :: struct {
     any_non_zero_after_discarded: bool,
 }
 
+// Precomputed 10^p for p in 0..=38 (10^38 is the largest power that fits in i128).
+// Avoids an O(p) i128 multiply loop on every decimal field parse.
+@(rodata) POWERS_OF_10 := [39]i128{
+    1,
+    10,
+    100,
+    1000,
+    10000,
+    100000,
+    1000000,
+    10000000,
+    100000000,
+    1000000000,
+    10000000000,
+    100000000000,
+    1000000000000,
+    10000000000000,
+    100000000000000,
+    1000000000000000,
+    10000000000000000,
+    100000000000000000,
+    1000000000000000000,
+    10000000000000000000,
+    100000000000000000000,
+    1000000000000000000000,
+    10000000000000000000000,
+    100000000000000000000000,
+    1000000000000000000000000,
+    10000000000000000000000000,
+    100000000000000000000000000,
+    1000000000000000000000000000,
+    10000000000000000000000000000,
+    100000000000000000000000000000,
+    1000000000000000000000000000000,
+    10000000000000000000000000000000,
+    100000000000000000000000000000000,
+    1000000000000000000000000000000000,
+    10000000000000000000000000000000000,
+    100000000000000000000000000000000000,
+    1000000000000000000000000000000000000,
+    10000000000000000000000000000000000000,
+    100000000000000000000000000000000000000,
+}
+
 get_power_of_10 :: proc(p: int) -> i128 {
-    val: i128 = 1
-    for i in 0..<p {
-        val *= 10
+    if p < 0 || p >= len(POWERS_OF_10) {
+        // Fallback for out-of-range precision (should not occur for valid schemas).
+        val: i128 = 1
+        for _ in 0..<p {
+            val *= 10
+        }
+        return val
     }
-    return val
+    return POWERS_OF_10[p]
 }
 
 decimal_skip_whitespace :: proc(s: []u8, idx: ^int) {
@@ -40,10 +90,10 @@ decimal_parse_sign :: proc(s: []u8, idx: ^int) -> (neg: bool, ok: bool) {
     return neg, true
 }
 
-accumulate_single_digit :: proc(c: u8, scale: int, state: ^DecimalParseState, max_i128: i128) -> bool {
+accumulate_single_digit :: proc(c: u8, scale: int, state: ^DecimalParseState($T), max_val: T) -> bool {
     state.has_digits = true
     digit_val := int(c - '0')
-    
+
     if !state.has_nonzero_seen {
         if digit_val != 0 {
             state.has_nonzero_seen = true
@@ -52,26 +102,25 @@ accumulate_single_digit :: proc(c: u8, scale: int, state: ^DecimalParseState, ma
     } else {
         state.significant_digits += 1
     }
-    
+
     if state.dot_seen {
         state.decimals_count += 1
         if state.decimals_count <= scale {
-            if state.accum > (max_i128 - i128(digit_val)) / 10 do return false
-            state.accum = state.accum * 10 + i128(digit_val)
+            if state.accum > (max_val - T(digit_val)) / 10 do return false
+            state.accum = state.accum * 10 + T(digit_val)
         } else if state.decimals_count == scale + 1 {
             state.discarded_digit = digit_val
         } else if digit_val != 0 {
             state.any_non_zero_after_discarded = true
         }
     } else {
-        if state.accum > (max_i128 - i128(digit_val)) / 10 do return false
-        state.accum = state.accum * 10 + i128(digit_val)
+        if state.accum > (max_val - T(digit_val)) / 10 do return false
+        state.accum = state.accum * 10 + T(digit_val)
     }
     return true
 }
 
-decimal_accumulate_digits :: proc(s: []u8, idx: ^int, scale: int, state: ^DecimalParseState) -> bool {
-    max_i128 := i128(0x7fffffffffffffffffffffffffffffff)
+decimal_accumulate_digits :: proc(s: []u8, idx: ^int, scale: int, state: ^DecimalParseState($T), max_val: T) -> bool {
     #no_bounds_check {
         for idx^ < len(s) {
             c := s[idx^]
@@ -79,7 +128,7 @@ decimal_accumulate_digits :: proc(s: []u8, idx: ^int, scale: int, state: ^Decima
                 if state.dot_seen do return false
                 state.dot_seen = true
             } else if c >= '0' && c <= '9' {
-                if !accumulate_single_digit(c, scale, state, max_i128) do return false
+                if !accumulate_single_digit(c, scale, state, max_val) do return false
             } else {
                 break
             }
@@ -89,9 +138,9 @@ decimal_accumulate_digits :: proc(s: []u8, idx: ^int, scale: int, state: ^Decima
     return state.has_digits
 }
 
-decimal_apply_padding :: proc(state: ^DecimalParseState, scale: int, max_i128: i128) -> bool {
+decimal_apply_padding :: proc(state: ^DecimalParseState($T), scale: int, max_val: T) -> bool {
     for state.decimals_count < scale {
-        if state.accum > max_i128 / 10 do return false
+        if state.accum > max_val / 10 do return false
         state.accum *= 10
         state.decimals_count += 1
         if state.has_nonzero_seen {
@@ -104,7 +153,7 @@ decimal_apply_padding :: proc(state: ^DecimalParseState, scale: int, max_i128: i
     return true
 }
 
-decimal_apply_rounding :: proc(state: ^DecimalParseState, rounding_mode: int, max_i128: i128) -> bool {
+decimal_apply_rounding :: proc(state: ^DecimalParseState($T), rounding_mode: int, max_val: T) -> bool {
     if state.discarded_digit == -1 do return true
     round_up := false
     switch rounding_mode {
@@ -120,38 +169,51 @@ decimal_apply_rounding :: proc(state: ^DecimalParseState, rounding_mode: int, ma
         round_up = false
     }
     if round_up {
-        if state.accum == max_i128 do return false
+        if state.accum == max_val do return false
         state.accum += 1
     }
     return true
 }
 
-parse_decimal_fast :: proc(s: []u8, precision, scale: int, rounding_mode: int) -> (unscaled: i128, ok: bool) {
+// Generic decimal parse. Instantiated for T=i64 (fast path) and T=i128.
+parse_decimal_generic :: proc(s: []u8, precision, scale: int, rounding_mode: int, max_val: $T) -> (unscaled: T, ok: bool) {
     if len(s) == 0 do return 0, false
-    max_i128 := i128(0x7fffffffffffffffffffffffffffffff)
     idx := 0
     decimal_skip_whitespace(s, &idx)
     if idx >= len(s) do return 0, false
-    
+
     neg := false
     neg, ok = decimal_parse_sign(s, &idx)
     if !ok || idx >= len(s) do return 0, false
-    
-    state := DecimalParseState{discarded_digit = -1}
-    if !decimal_accumulate_digits(s, &idx, scale, &state) do return 0, false
-    
+
+    state := DecimalParseState(T){discarded_digit = -1}
+    if !decimal_accumulate_digits(s, &idx, scale, &state, max_val) do return 0, false
+
     for idx < len(s) {
         if s[idx] != ' ' && s[idx] != '\t' && s[idx] != '\r' && s[idx] != '\n' do return 0, false
         idx += 1
     }
-    
-    if !decimal_apply_padding(&state, scale, max_i128) do return 0, false
-    if !decimal_apply_rounding(&state, rounding_mode, max_i128) do return 0, false
-    
-    limit := get_power_of_10(precision)
+
+    if !decimal_apply_padding(&state, scale, max_val) do return 0, false
+    if !decimal_apply_rounding(&state, rounding_mode, max_val) do return 0, false
+
+    limit := T(get_power_of_10(precision))
     if state.accum >= limit do return 0, false
-    
+
     return neg ? -state.accum : state.accum, true
+}
+
+// Smart dispatch: precision <= 18 fits in i64 (whose unscaled max ~9.22e18 exceeds
+// 10^18), so use the i64 fast path; precision >= 19 needs i128.
+MAX_I64 :: i64(0x7fffffffffffffff)
+MAX_I128 :: i128(0x7fffffffffffffffffffffffffffffff)
+
+parse_decimal_fast :: proc(s: []u8, precision, scale: int, rounding_mode: int) -> (unscaled: i128, ok: bool) {
+    if precision <= 18 {
+        val, k := parse_decimal_generic(s, precision, scale, rounding_mode, MAX_I64)
+        return i128(val), k
+    }
+    return parse_decimal_generic(s, precision, scale, rounding_mode, MAX_I128)
 }
 
 i128_to_biginteger_bytes :: proc(val: i128, buf: []u8) -> (byte_count: int) {

@@ -196,7 +196,8 @@ parse_field_flat :: proc(
     start := int(inst.src_offset)
     length := int(inst.src_length)
     if inst.type_code != .Struct && inst.type_code != .Array {
-        if start + length > len(record) {
+        // fixed_bounds_safe guarantees start+length <= record_length == len(record).
+        if !eng.fixed_bounds_safe && start + length > len(record) {
             row_writer_write_null(writer, inst.dst_field)
             is_null = true
         } else {
@@ -207,7 +208,7 @@ parse_field_flat :: proc(
             }
         }
     } else {
-        if start > len(record) {
+        if !eng.fixed_bounds_safe && start > len(record) {
             row_writer_write_null(writer, inst.dst_field)
             is_null = true
         }

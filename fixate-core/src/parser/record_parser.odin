@@ -1,11 +1,16 @@
 package parser
 
 import "core:mem"
-import "core:time"
+@(require) import "core:time"
 
 import bp "../blueprint"
 import "../engine"
 import "../writer"
+
+// Compile-time gate for per-column parse-cycle profiling (rdtsc in the hot loop).
+// Enable with `-define:FIXATE_PROFILE=true`. Off by default: the two rdtsc reads
+// per field per row serialize the CPU pipeline and dominate full-schema throughput.
+PROFILE_COLUMNS :: #config(FIXATE_PROFILE, false)
 
 RecordType :: enum {
     Data,
@@ -76,10 +81,13 @@ parse_next_record :: proc(engine: ^engine.EngineInstance) -> bool {
 }
 
 validate_record_bounds :: proc(engine: ^engine.EngineInstance, record: []u8) -> (ok: bool) {
-    if engine.config.record_length > 0 && len(record) != engine.config.record_length {
-        return false
+    if engine.config.record_length > 0 {
+        if len(record) != engine.config.record_length do return false
+        // All field offsets pre-validated against record_length at init; the
+        // per-field loop below would be redundant.
+        if engine.fixed_bounds_safe do return true
     }
-    
+
     for i in 0..<engine.blueprint.field_count {
         if i32(i) == engine.config.corrupt_field_idx || i32(i) == engine.config.header_field_idx || i32(i) == engine.config.trailer_field_idx {
             continue
@@ -183,19 +191,33 @@ evaluate_early_filters :: proc(engine: ^engine.EngineInstance, record: []u8) -> 
 }
 
 parse_normal_fields :: proc(engine: ^engine.EngineInstance, record: []u8, wr: ^writer.UnsafeRowWriter) -> (corrupt: bool) {
+    // The corrupt/header/trailer columns are special-cased only when configured.
+    // In the common case all three indices are -1, so a single hoisted branch lets
+    // the loop skip three per-field comparisons.
+    has_special := engine.config.corrupt_field_idx >= 0 ||
+                   engine.config.header_field_idx >= 0 ||
+                   engine.config.trailer_field_idx >= 0
+
     for i in 0..<engine.schedule.top_level_count {
-        if i32(i) == engine.config.corrupt_field_idx do continue
-        if i32(i) == engine.config.header_field_idx || i32(i) == engine.config.trailer_field_idx {
-            writer.row_writer_write_null(wr, u32(i))
-            continue
+        if has_special {
+            if i32(i) == engine.config.corrupt_field_idx do continue
+            if i32(i) == engine.config.header_field_idx || i32(i) == engine.config.trailer_field_idx {
+                writer.row_writer_write_null(wr, u32(i))
+                continue
+            }
         }
-        
+
         inst := &engine.schedule.instructions[i]
-        start_cycles := time.read_cycle_counter()
-        success := writer.parse_field_flat(engine, record, inst, wr, engine.schedule.instructions)
-        end_cycles := time.read_cycle_counter()
-        engine.col_parse_cycles[i] += end_cycles - start_cycles
-        
+        success: bool
+        when PROFILE_COLUMNS {
+            start_cycles := time.read_cycle_counter()
+            success = writer.parse_field_flat(engine, record, inst, wr, engine.schedule.instructions)
+            end_cycles := time.read_cycle_counter()
+            engine.col_parse_cycles[i] += end_cycles - start_cycles
+        } else {
+            success = writer.parse_field_flat(engine, record, inst, wr, engine.schedule.instructions)
+        }
+
         if !success {
             corrupt = true
             if engine.config.mode == .FailFast {

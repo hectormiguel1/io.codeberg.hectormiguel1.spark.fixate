@@ -2,6 +2,7 @@ package io.codeberg.hectormiguel.spark.fixate
 
 import java.lang.foreign.{MemorySegment, ValueLayout}
 import java.lang.invoke.VarHandle
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.LockSupport
 import org.apache.hadoop.fs.{FileSystem, Path}
 import org.apache.spark.TaskContext
@@ -36,18 +37,15 @@ class FixateBackgroundReader(
   private var readerInputStream: org.apache.hadoop.fs.FSDataInputStream = _
   private var readerThread: Thread = _
   @volatile private var destroyRequested: Boolean = false
-  @volatile private var totalBytesRead = 0L
+  private val totalBytesRead = new AtomicLong(0L)
 
   /**
    * Returns and atomically resets the counter of bytes read since the last call.
+   * Lock-free so the per-batch consumer read does not contend with the reader thread.
    *
    * @return Number of bytes read.
    */
-  def getAndResetBytesRead(): Long = synchronized {
-    val temp = totalBytesRead
-    totalBytesRead = 0L
-    temp
-  }
+  def getAndResetBytesRead(): Long = totalBytesRead.getAndSet(0L)
 
   /**
    * Spawns and starts the background reader daemon thread.
@@ -109,9 +107,7 @@ class FixateBackgroundReader(
           if (bytesRead == -1) {
             fileEof = true
           } else {
-            synchronized {
-              totalBytesRead += bytesRead
-            }
+            totalBytesRead.addAndGet(bytesRead)
             if (inputMetrics != null) {
               org.apache.spark.sql.connector.read.fixate.InputMetricsAccessor.incBytesRead(inputMetrics, bytesRead)
             }

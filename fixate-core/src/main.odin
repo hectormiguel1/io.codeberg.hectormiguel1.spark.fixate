@@ -94,9 +94,29 @@ init_trailer_pool :: proc(engine_inst: ^eng.EngineInstance) {
     }
 }
 
+// compute_fixed_bounds_safe returns true when, in fixed-width mode, every field in the
+// flat schedule is statically contained within record_length. When true, the per-record
+// and per-field bounds checks are redundant (len(record) == record_length is enforced
+// by validate_record_bounds) and can be skipped on the hot path.
+compute_fixed_bounds_safe :: proc(engine_inst: ^eng.EngineInstance) -> bool {
+    if engine_inst.config.record_length <= 0 do return false
+    insts := engine_inst.schedule.instructions
+    if len(insts) == 0 do return false
+    rl := u32(engine_inst.config.record_length)
+    for &inst in insts {
+        if inst.type_code == .Struct || inst.type_code == .Array {
+            if inst.src_offset > rl do return false
+        } else {
+            if inst.src_offset + inst.src_length > rl do return false
+        }
+    }
+    return true
+}
+
 init_buffers_and_dec :: proc(engine_inst: ^eng.EngineInstance, blueprint: ^bp.FieldDefinition) {
     engine_inst.null_bitset_size = int((blueprint.field_count + 63) / 64) * 8
     engine_inst.initial_var_offset = engine_inst.null_bitset_size + int(blueprint.field_count) * 8
+    engine_inst.fixed_bounds_safe = compute_fixed_bounds_safe(engine_inst)
     
     engine_inst.local_buf = make([]u8, 1024 * 1024, engine_inst.allocator)
     engine_inst.col_parse_cycles = make([]u64, blueprint.field_count, engine_inst.allocator)

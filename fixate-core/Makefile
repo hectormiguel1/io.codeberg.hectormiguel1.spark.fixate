@@ -5,7 +5,10 @@ DEBUG ?= 0
 ifeq ($(DEBUG), 1)
   ODIN_FLAGS=-o:none -debug
 else
-  ODIN_FLAGS=-o:speed
+  # -no-bounds-check / -disable-assert: the engine guards every record/field access
+  # with explicit length checks (validate_record_bounds, start+length > len(record)),
+  # so Odin's automatic per-access bounds checks are pure overhead on the hot path.
+  ODIN_FLAGS=-o:speed -no-bounds-check -disable-assert
 endif
 
 .PHONY: all clean test zlib-ng

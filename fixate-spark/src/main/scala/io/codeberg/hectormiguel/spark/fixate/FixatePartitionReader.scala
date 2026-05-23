@@ -274,8 +274,10 @@ class FixatePartitionReader(
    * @return True if a row was parsed and is ready, false on EOF.
    */
   override def next(): Boolean = {
-    updateFileSystemBytesRead()
     if (batchIdx >= batchSize) {
+      // Flush accumulated FS bytes-read once per batch refill rather than per row,
+      // avoiding cross-thread synchronization on the hot row path.
+      updateFileSystemBytesRead()
       var loaded = false
       while (!loaded) {
         val res = NativeLibLoader.fixate_next_rows.invoke(

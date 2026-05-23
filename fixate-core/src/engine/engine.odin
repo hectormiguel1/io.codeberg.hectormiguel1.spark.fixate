@@ -74,6 +74,11 @@ EngineInstance :: struct {
     dec:                zb.Decompressor,
     dec_initialized:    bool,
     
+    // True when record_length > 0 and every (nested) field's src_offset+src_length
+    // fits within record_length. Lets the hot path skip per-field bounds checks,
+    // since validate_record_bounds already guarantees len(record) == record_length.
+    fixed_bounds_safe:  bool,
+
     max_row_size:       int,
     row_buffer:         []u8,
     batch_row_buffer:   []u8,

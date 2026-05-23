@@ -181,6 +181,26 @@ test_decimal_parsing :: proc(t: ^testing.T) {
     testing.expect(t, ok, "Expected parse success")
     testing.expect(t, val == 5, fmt.tprintf("Expected 5, got %d", val))
 
+    // HALF_UP rounding on a discarded digit (i64 fast path).
+    val, ok = dec.parse_decimal_fast(transmute([]u8)string("1.005"), 5, 2, 0)
+    testing.expect(t, ok, "Expected parse success")
+    testing.expect(t, val == 101, fmt.tprintf("Expected 101 (1.005 -> 1.01), got %d", val))
+
+    // Dispatch boundary: precision 18 uses the i64 path; largest 18-digit unscaled value.
+    val, ok = dec.parse_decimal_fast(transmute([]u8)string("999999999999999999"), 18, 0, 0)
+    testing.expect(t, ok, "Expected parse success at precision 18 (i64 path)")
+    testing.expect(t, val == 999999999999999999, fmt.tprintf("Expected 999999999999999999, got %d", val))
+
+    // precision 19 crosses into the i128 path; value exceeds i64 max (~9.22e18).
+    val, ok = dec.parse_decimal_fast(transmute([]u8)string("9999999999999999999"), 19, 0, 0)
+    testing.expect(t, ok, "Expected parse success at precision 19 (i128 path)")
+    testing.expect(t, val == 9999999999999999999, fmt.tprintf("Expected 9999999999999999999, got %d", val))
+
+    // Large i128-only value with scale, matching the Scala large-decimal test.
+    val, ok = dec.parse_decimal_fast(transmute([]u8)string("-12345678901234.5678"), 25, 4, 0)
+    testing.expect(t, ok, "Expected parse success for large negative decimal")
+    testing.expect(t, val == -123456789012345678, fmt.tprintf("Expected -123456789012345678, got %d", val))
+
     buf: [16]u8
     
     len_0 := dec.i128_to_biginteger_bytes(0, buf[:])
