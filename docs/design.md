@@ -1,249 +1,216 @@
-# Project Fixate: Architectural & Technical Design Document
+# Fixate: Architectural Design Document
 
-**Fixate** is a hyper-performance data-parsing ecosystem designed to process monolithic, fixed-width or delimited mainframe records at hardware-native speeds. It bypasses the serialization and object creation overheads of Apache Spark by utilizing a dual-layer approach:
+**Fixate** is a hyper-optimized data-parsing ecosystem that processes fixed-width or newline-delimited records at near-bare-metal throughput. It bypasses Spark's JVM serialization overhead by using a dual-layer architecture:
 
-1. **The Scala Spark Binding Layer (`fixate-spark`):** A custom **DataSource V2** connector that integrates with Spark's query planner to support column pruning and filter pushdown, managing off-heap shared memory buffers.
-2. **The Odin Parsing Layer (`fixate-core`):** A bare-metal, unboxed parsing library written in **Odin** (compiled to a native `.so`/`.dll` library), executing SIMD-accelerated positional bit-slicing and line extraction over decompression streams powered by **zlib-ng**.
-
----
-
-## 1. High-Level Ecosystem Topology
-
-The diagram below maps the runtime lifecycle of a data record as it moves from storage through the pipelined engine and directly into Spark's internal memory representation:
-
-```mermaid
-graph TD
-    A["Mainframe File (HDFS / S3)"] -->|"Hadoop FileSystem Stream"| B["Thread 1: Scala Reader"]
-    B -->|"Compressed Bytes"| C["Ring Buffer 1: Raw Chunks"]
-    C -->|"zlib-ng Decompress & SIMD Slice (Thread 2: Odin Parser)"| E["Pool: UnsafeRow Buffer Array"]
-    E -->|"Enqueues pointer"| F["Ring Buffer 2: Output Rows"]
-    F -->|"Spark Task Thread: next()"| G["Scala: Wrap Spark UnsafeRow"]
-    G -->|"DataFrame DSL"| H["Downstream Spark Analytics Pipeline"]
-
-    style B fill:#243a21,stroke:#4e9a43,stroke-width:2px
-    style G fill:#243a21,stroke:#4e9a43,stroke-width:2px
-    style C fill:#212e3e,stroke:#4a76a8,stroke-width:2px
-    style F fill:#212e3e,stroke:#4a76a8,stroke-width:2px
-    style E fill:#3e2d21,stroke:#d27b19,stroke-width:2px
-```
+1. **`fixate-spark`** — A Scala **DataSource V2** connector that integrates with Spark's Catalyst optimizer and manages off-heap shared memory buffers via Java Project Panama (Foreign Function & Memory API, Java 21).
+2. **`fixate-core`** — A native parsing library written in **Odin**, compiled to a shared library (`libfixate_core.so` / `.dylib` / `.dll`), statically linking **zlib-ng** for gzip decompression.
 
 ---
 
-## 2. Scala Spark Binding Layer (fixate-spark)
+## 1. System Topology
 
-The Scala binding layer uses the **Spark DataSource V2 (DSv2)** API. This allows Fixate to hook directly into Spark's catalyst optimizer, ensuring that only the fields required by the query are parsed.
-
-### 2.1 DataSource V2 Reader Class Structure
-
-The DataSource V2 connector is structured as follows:
-
-```mermaid
-classDiagram
-    class FixateDataSource {
-        +getTable(options: CaseInsensitiveStringMap) : Table
-    }
-
-    class FixateTable {
-        +newScanBuilder(options: CaseInsensitiveStringMap) : ScanBuilder
-    }
-
-    class FixateScanBuilder {
-        +pruneColumns(requiredSchema: StructType) : void
-        +pushFilters(filters: Array) : Filter[]
-        +build() : Scan
-    }
-
-    class FixateScan {
-        +toBatch() : Batch
-    }
-
-    class FixateBatch {
-        +planInputPartitions() : InputPartition[]
-        +createReaderFactory() : PartitionReaderFactory
-    }
-
-    class FixatePartitionReaderFactory {
-        +createReader(partition: InputPartition) : PartitionReader
-    }
-
-    class FixatePartitionReader {
-        -engineHandle : Pointer
-        -scalaReaderThread : Thread
-        +next() : boolean
-        +get() : InternalRow
-        +close() : void
-    }
-
-    FixateDataSource ..> FixateTable : Creates
-    FixateTable ..> FixateScanBuilder : Creates
-    FixateScanBuilder ..> FixateScan : Creates
-    FixateScan ..> FixateBatch : Creates
-    FixateBatch ..> FixatePartitionReaderFactory : Creates
-    FixatePartitionReaderFactory ..> FixatePartitionReader : Creates
 ```
-
-### 2.2 Column Pruning & Filter Pushdown Lifecycle
-1. **Resolution:** During planning, Spark resolves which columns are required by downstream operations (e.g., `df.select("col1", "col3")`).
-2. **Pushdown:** Spark calls `pruneColumns` on `FixateScanBuilder`, passing the pruned `StructType` schema. Filters are evaluated via `pushFilters`.
-3. **Execution Schema Compilation:** The fields in the pruned schema are ordered, and their byte offsets, lengths, and type codes are compiled into a flat blueprint segment.
+Hadoop FS / Local File (compressed)
+        |
+        | (Hadoop FSDataInputStream.read)
+        v
+[Thread 1: FixateBackgroundReader — Scala daemon thread]
+  Reads raw bytes using io_buffer_size-byte JVM array
+  Writes into Ring Buffer 1 (off-heap, circular)
+  Calls fixate_notify_pushed() on each write
+        |
+        | Ring Buffer 1 (raw compressed bytes)
+        v
+[Native Odin Engine — runs on Spark task thread via fixate_next_rows]
+  Reads compressed bytes from Ring Buffer 1
+  Decompresses via zlib-ng into a 1 MB local buffer
+  Scans record boundaries (SIMD AVX2/SSE2 dispatch)
+  Parses fields and serializes UnsafeRows into a 4 MB batch buffer
+  Returns batch of (address, size) pairs to Spark task thread
+        |
+        | fixate_next_rows returns row pointers (trivial Panama downcall)
+        v
+[Spark Task Thread — FixatePartitionReader.next()]
+  Receives batch of up to 2048 row pointers
+  Reuses a single UnsafeRow object (pointTo) — zero copy
+        |
+        v
+Catalyst Execution Engine (WSCG)
+```
 
 ---
 
-## 3. The Odin Parsing Layer (fixate-core)
+## 2. DataSource V2 Execution Lifecycle
 
-The Odin layer handles raw decompression, record identification, type casting, and null conversions.
-
-### 3.1 Pipelined Execution Model
-
-Odin coordinates work across two threads to isolate IO bottleneck from parsing/decompression bottleneck:
-
-* **IO Stage (Thread 1 Context):**
-  Scala reads compressed chunks (e.g., `.gz` format) from the Hadoop input stream and writes them directly to Ring Buffer 1. If Ring Buffer 1 is full, Thread 1 blocks/waits synchronously. It updates Ring Buffer 1's `write_ptr` directly in the Panama memory region and calls the notification handler `fixate_notify_pushed` to alert Thread 2.
-* **Decompression & Parsing Stage (Thread 2: Parser):**
-  Spawned by Odin during initialization. It monitors Ring Buffer 1, blocking synchronously if empty. When data is available, it decompresses the chunks locally using **zlib-ng** into a thread-local buffer, scans for record boundaries, parses the fields, and formats them into the Spark `UnsafeRow` layout. If Ring Buffer 2 is full (i.e. `write_ptr - read_ptr == capacity`), Thread 2 blocks synchronously until Spark consumes rows and advances `read_ptr`. It then enqueues the row descriptors into Ring Buffer 2 and advances the `write_ptr` (the parser index) in the Panama memory region.
-
-```mermaid
-graph LR
-    subgraph IO ["IO Stage (Thread 1)"]
-        A["Hadoop FS Stream"] -->|"Write"| B["Ring Buffer 1: Raw Chunks"]
-    end
-
-    subgraph Parser ["Parser Stage (Thread 2)"]
-        B -->|"Read"| C["zlib-ng Decompressor"]
-        C -->|"Decompressed Bytes"| D["Record Demarcation & Slicing"]
-        D -->|"Record Bytes"| E["Casting & Null Guarding"]
-        E -->|"Field Extraction"| F["UnsafeRow Writer"]
-        F -->|"Register pointer"| G["Ring Buffer 2: Output Rows"]
-    end
-```
-
-### 3.2 Record Demarcation
-- **Delimited Mode:** If `record_length == 0` in `EngineConfig`, Odin scans for the specified `delimiter` (e.g. `\n`) to identify records.
-- **Delimiter-less Mode:** If `record_length > 0`, Odin parses contiguous blocks of exactly `record_length` bytes.
+1. **Schema requirement**: `FixateDataSource.inferSchema` throws `IllegalArgumentException`. A schema must be supplied via `.schema(userSchema)`.
+2. **Column pruning**: `FixateScanBuilder` implements `SupportsPushDownRequiredColumns`. Spark's optimizer calls `pruneColumns(requiredSchema)` before task launch, so only referenced columns are compiled into the native blueprint.
+3. **Limit pushdown**: `FixateScanBuilder` implements `SupportsPushDownLimit`. The limit value is passed to the native engine; the engine stops emitting records after that count. `pushLimit` returns `false` so Spark enforces the limit again as a safety net.
+4. **Filter pushdown**: `FixateScanBuilder` implements `SupportsPushDownFilters`. Comparison predicates (`EqualTo`, `LessThan`, `LessThanOrEqual`, `GreaterThan`, `GreaterThanOrEqual`) on top-level `StringType`, `IntegerType`, or `LongType` columns are compiled into native `FilterDefinition` structs and evaluated in the native engine before a row is emitted.
+5. **Schema compilation**: `FixateSchemaCompiler.compileSchema` recursively translates the pruned Spark schema into a tree of off-heap `FieldDefinition` structs in the Panama Arena.
+6. **Memory allocation**: `fixate_get_required_memory_size` computes the total off-heap footprint for the engine. A single Panama `Arena.allocate(size, 64)` satisfies the entire request. The engine never calls `malloc`/`free` during parsing.
+7. **Engine initialization**: `fixate_initialize` sets up Ring Buffer 1, the batch row buffer, the decompressor, and the parse schedule inside the pre-allocated arena.
+8. **Partition execution**: `FixateBatch.planInputPartitions` maps each matched file to one `FixateInputPartition` (one partition per file). The background reader and native engine run within the Spark executor task thread.
 
 ---
 
-## 4. Advanced Native-Layer Optimizations
+## 3. Pipelined Threading Model
 
-To push record throughput to hardware boundaries, the native parsing loop is optimized with two major architectural features:
+Fixate uses a cooperative 2-thread model:
 
-### 4.1 Dynamic SIMD CPU Target Dispatching
-Because the library is shipped inside a JAR that runs across heterogeneous clusters, compiling the entire library with AVX2/AVX-512 compiler flags would crash legacy CPUs with Illegal Instruction errors (`SIGILL`).
-- **Compile-Time Target Attributes**: We compile the base library targeting a baseline `x86_64` architecture (guaranteeing SSE2 compatibility). We isolate the AVX2 search path inside `char_search_avx2` and annotate it with `@(enable_target_feature = "avx2")`. This instructs the LLVM compiler backend to generate optimized 256-bit AVX2 vector instructions (e.g. `vpcmpeqb`, `vpmovmskb`, and `vinserti128` using `%ymm` registers) specifically for that procedure.
-- **Runtime Dispatching**:
-  At runtime, the dispatcher checks the CPU features using `info.cpu_features()` from `core:sys/info`:
-  ```mermaid
-  graph TD
-      Dispatch[char_search_dispatch] --> Check{AVX2 present in cpu_features?}
-      Check -->|Yes| AVX2[char_search_avx2 / 256-bit SIMD]
-      Check -->|No| SSE2[char_search_sse2 / 128-bit SIMD]
-  ```
+### Thread 1: Scala Background Reader (daemon)
 
-### 4.2 Zero-Trim Numeric Parsing
-In standard CSV/text parsers, fields are trimmed (to remove spaces/tabs) before parsing them into integers, incurring multiple sweeps over the memory slice.
-- **Zero-Trim Happy Path**:
-  We implemented padding-aware fast parsers (`parse_int_fast` and `parse_long_fast`). They skip leading spaces and accumulate digits in a single pass. 
-  The engine passes raw untrimmed record slices directly to the parsers.
-  If parsing succeeds (covering $>99.9\%$ of valid numeric records), the trimming phase is bypassed entirely.
-  If parsing fails, the engine falls back to `trim_space_bytes` to check if the field is a valid null value (e.g., blank or matching a null guard).
+- Spawned by `FixateBackgroundReader.start()` at partition reader construction.
+- Opens the Hadoop `FSDataInputStream` and reads in `io_buffer_size`-byte chunks (default 4 MB).
+- Copies chunk bytes into Ring Buffer 1 using `MemorySegment.copy`. If Ring Buffer 1 is full, parks for 100 microseconds and retries.
+- Updates Ring Buffer 1's `write_ptr` and calls `fixate_notify_pushed` (a semaphore post) to wake the Odin loop if it is waiting.
+- On EOF or error, calls `fixate_signal_eof`.
+- Tracks `full_stalls_count` and `full_stalls_time_ns` directly in the Ring Buffer 1 header (off-heap) for telemetry.
+
+### Spark Task Thread (consumer + parser)
+
+- `FixatePartitionReader.next()` calls `fixate_next_rows(engine, maxBatch=2048, ptrArray, sizeArray)`.
+- Inside the native engine, the call processes the cooperative loop: drains available compressed bytes, decompresses, scans delimiters, parses fields, serializes rows into the 4 MB batch buffer, and returns up to `maxBatch` row pointers.
+- If no data is ready yet (Ring Buffer 1 empty, EOF not signaled), `fixate_next_rows` returns `-2`. The Scala layer then calls `fixate_wait_for_data` (a semaphore wait) to block until more compressed data is pushed.
+- If an error occurred, `fixate_next_rows` returns `-1` and `next()` throws `SparkException`.
+- If `fixate_next_rows` returns `0` and EOF is signaled, `next()` returns `false`.
+- On success, the returned row pointers are stored in an off-heap segment. `next()` calls `reusableRow.pointTo(null, addr, size)` — no byte copying, zero allocation.
 
 ---
 
-## 5. Spark Decimal & BigDecimal Support
+## 4. Memory Layout
 
-Fixate supports Spark SQL's `DecimalType` using two memory layout models:
+A single off-heap `Arena` allocation holds everything for the lifetime of one partition reader:
 
-### 5.1 ABI-Safe Layout Integration
-To support decimal precision and scale without breaking the 48-byte binary layout of `FieldDefinition`, we mapped `precision` and `scale` inside the 3 bytes of compiler alignment padding between `type_code` (1 byte) and `offset` (4 bytes):
 ```
-+-------------------+--------------------+-----------------+-----------------+------------------------+
-| type_code (1 byte)| precision (1 byte) | scale (1 byte)  | padding (1 byte)| offset (4 bytes)       |
-+-------------------+--------------------+-----------------+-----------------+------------------------+
-```
-This preserves the binary layout offsets for all subsequent fields and satisfies Java Project Panama's structure assertions without shifting memory addresses.
-
-### 5.2 Decimal Serialization Layouts
-
-```mermaid
-graph TD
-    Decimal[Parse Decimal String] --> Precision{Precision <= 18?}
-    Precision -->|Yes: Compact| Inline[Serialize Inline as Scaled Long]
-    Precision -->|No: Large| OutOfLine[Convert to Java BigInteger bytes]
-    OutOfLine --> VarLen[Write bytes to variable-length section]
-    VarLen --> FixedSlot[Write offset + length pointer to fixed slot]
++------------------+-----------------+---------------------+--------------------+
+| EngineInstance   | FieldDefinitions | RB1 Control Header  | RB1 Data Buffer    |
+| (+ config copy)  | (blueprint tree) | (write/read/eof/...) | (rb1_size bytes)   |
++------------------+-----------------+---------------------+--------------------+
+| RB1 Temp Buffer  | Row Buffer       | Batch Row Buffer    | Parse Schedule     |
+| (rb1_size bytes) | (max_row_size)   | (4 MB)              | instructions       |
++------------------+-----------------+---------------------+--------------------+
+| Trailer Pool     | Local Decomp    | Filter definitions  | Col cycles array   |
+| (if configured)  | Buffer (1 MB)   | (if any pushed)     | (u64 * field_count)|
++------------------+-----------------+---------------------+--------------------+
 ```
 
-- **Compact Decimals (Precision $\le$ 18)**:
-  Parsed into a scaled `i64` unscaled value and written inline into the 8-byte fixed-width slot:
-  `row_writer_write_long(writer, col_idx, unscaled_i64)`.
-- **Large Decimals (Precision $>18$)**:
-  Parsed into a scaled `i128` unscaled value. The value is converted into a big-endian two's-complement byte array (matching Java's `BigInteger.toByteArray()`), written to the variable-width section, and referenced by an 8-byte pointer (offset in upper 32-bits, length in lower 32-bits) in the fixed slot.
+### Ring Buffer 1 control header layout (off-heap, cache-line padded)
+
+| Field | Offset | Type | Updated by |
+|---|---|---|---|
+| `capacity` | 0 | `i64` | Initialized once |
+| `write_ptr` | 8 | `i64` | Thread 1 (Scala) |
+| (padding) | 16 | 48 bytes | — |
+| `read_ptr` | 64 | `i64` | Odin engine |
+| (padding) | 72 | 56 bytes | — |
+| `eof` | 128 | `i32` | Thread 1 (set via `fixate_signal_eof`) |
+| (padding) | 132 | 4 bytes | — |
+| `full_stalls_count` | 136 | `i64` | Thread 1 |
+| `full_stalls_time_ns` | 144 | `i64` | Thread 1 |
 
 ---
 
-## 6. End-to-End Execution Sequence
+## 5. Schema Compilation
 
-This sequence diagram traces how data moves through the pipeline from a file on HDFS/S3 to a row consumed by Spark:
+`FixateSchemaCompiler` translates each Spark `DataType` into a `FieldDefinition` struct written into the Panama Arena:
 
-```mermaid
-sequenceDiagram
-    autonumber
-    participant Spark as "Spark Task Thread"
-    participant Scala as "Scala PartitionReader"
-    participant Thread1 as "Scala Reader (Thread 1)"
-    participant Odin2 as "Odin Parser (Thread 2)"
-    participant RB as "Shared Ring Buffers"
+| Spark Type | Native type_code | Compile notes |
+|---|---|---|
+| `StringType` | 0 | offset + length from metadata or option |
+| `IntegerType` | 1 | offset + length |
+| `LongType` | 2 | offset + length |
+| `StructType` | 3 | Recursively compiles child fields into a contiguous `nested_fields` array |
+| `ArrayType` | 4 | Requires `array_count` and `element_length` metadata; element type compiled recursively |
+| `DecimalType(p,s)` | 5 | precision and scale packed into `FieldDefinition` |
+| `BooleanType` | 6 | Optional `true_value` metadata compiled into off-heap string |
+| `DoubleType` | 7 | offset + length |
+| `FloatType` | 8 | offset + length |
+| `ShortType` | 9 | offset + length |
+| `ByteType` | 10 | offset + length |
 
-    Note over Scala, Odin2: Engine Initialized (Queues and Thread 2 spawned)
+`DateType` and `TimestampType` are **not handled** and throw `UnsupportedOperationException`.
 
-    par Thread 1 Loop
-        Thread1->>Thread1: Read compressed block from Hadoop FS
-        Thread1->>RB: Write raw chunk to Ring Buffer 1
-        Thread1->>Odin2: Notify via fixate_notify_pushed()
-    and Thread 2 Loop
-        Odin2->>RB: Read compressed block from Ring Buffer 1
-        Odin2->>Odin2: Decompress locally via zlib-ng
-        Odin2->>Odin2: Identify record boundaries (SIMD Dispatch)
-        Odin2->>Odin2: Parse and cast fields (Zero-Trim & Decimals)
-        alt Record is valid
-            Odin2->>Odin2: Write fields to UnsafeRow pool
-            Odin2->>RB: Enqueue UnsafeRow slot descriptor to Ring Buffer 2
-        else Record is malformed
-            alt Mode is FAILFAST
-                Odin2->>RB: Set error flag & eof = 1, abort Thread 2
-            else Mode is PERMISSIVE
-                Odin2->>Odin2: Null-fill fields, write raw line to corrupt column
-                Odin2->>RB: Enqueue UnsafeRow slot descriptor to Ring Buffer 2
-            else Mode is DROPMALFORMED
-                Odin2->>Odin2: Discard record, do not push to Ring Buffer 2
-            end
-        end
-    end
+Column offsets are resolved with the following priority:
+1. `offset` metadata on the field itself.
+2. Accumulated sum of preceding field lengths (auto-offset inference).
 
-    Spark->>Scala: next() (Request row)
-    activate Scala
-    loop Poll Ring Buffer 2
-        Scala->>RB: Read read_ptr and write_ptr
-        alt Row ready
-            RB-->>Scala: return UnsafeRow pointer & size
-            Scala->>Scala: Clone row bytes to JVM off-heap segment
-            Scala->>RB: Advance read_ptr of Ring Buffer 2
-            Scala-->>Spark: return true (Row available)
-        else Empty
-            Scala->>RB: Check eof and error flags
-            alt eof == 1
-                alt Error flagged
-                    Scala-->>Spark: Throw SparkException (FAILFAST error)
-                else No error
-                    Scala-->>Spark: return false (EOF reached)
-                end
-            else eof == 0
-                Scala->>Scala: Thread.yield() or LockSupport.parkNanos(1000)
-            end
-        end
-    end
-    deactivate Scala
+Column lengths are resolved with the following priority:
+1. `length` metadata on the field itself.
+2. `col.<fieldName>.length` reader option.
+3. `0` (causes a validation error for non-struct/array leaf fields).
 
-    Spark->>Scala: get() (Retrieve row)
-    Scala-->>Spark: return InternalRow (wrapped clone)
+---
+
+## 6. Native Record Parsing
+
+### Record demarcation
+
+- **Delimited mode** (`record_length == 0`): The engine scans for `line_delimiter` bytes (default `\n`) using the SIMD dispatcher.
+- **Fixed-width mode** (`record_length > 0`): The engine slices exactly `record_length` bytes per record. When every field's `offset + length` falls within `record_length`, a `fixed_bounds_safe` flag is set to eliminate per-field bounds checks on the hot path.
+
+### SIMD delimiter scanning
+
+The `char_search_dispatch` function selects at runtime between:
+- `char_search_avx2`: Loads 32-byte vectors into `%ymm` registers (`simd.u8x32`), broadcasts the delimiter, compares, and extracts the first match position via `simd.extract_msbs` + `intrinsics.count_trailing_zeros`.
+- `char_search_sse2`: Same approach with 16-byte `%xmm` registers (`simd.u8x16`).
+- Scalar fallback for any remaining bytes.
+
+### Numeric parsing (Zero-Trim)
+
+`parse_int_fast` and `parse_long_fast` skip leading spaces and accumulate ASCII digit values in a single pass. If a non-digit character is encountered, they return `{0, false}` and the caller falls back to `trim_space_bytes` to check null conditions. This eliminates the whitespace-strip phase for well-formed numeric fields.
+
+### Parse schedule (flat layout)
+
+`blueprint.build_parse_schedule` pre-computes a flat array of `ParseInstruction` records from the schema tree. On the parsing hot path, `parse_field_flat` iterates this flat slice rather than recursing through the `FieldDefinition` tree, improving branch predictability and cache locality.
+
+### Error handling
+
+In `FAILFAST` mode: the engine sets `error_flagged = true` and `fixate_next_rows` returns `-1`.
+In `PERMISSIVE` mode: failed fields are written as null; if `corruptFieldIdx >= 0`, the raw record bytes are written to that column as UTF-8 string.
+In `DROPMALFORMED` mode: the record is skipped entirely.
+
+---
+
+## 7. UnsafeRow Serialization
+
+The native engine writes binary Catalyst-compatible records directly into the 4 MB batch buffer:
+
 ```
++------------------------------+----------------------------+--------------------+
+| Null Bitset (ceil(N/64)*8 B) | Fixed Slots (N * 8 bytes)  | Variable-Width     |
++------------------------------+----------------------------+--------------------+
+```
+
+- **Null bitset**: One bit per column; bit `i` set means column `i` is null.
+- **Fixed slots**: 8 bytes per column. Primitives stored inline; variable-width types store a packed `(offset:32 | length:32)` pointer into the variable-width section.
+- **Variable-width section**: String bytes, nested struct bytes, array bytes. Each block is 8-byte padded.
+
+For `DecimalType(p,s)`:
+- Precision ≤ 18: stored inline as scaled `i64` in the fixed slot.
+- Precision > 18: parsed as `i128`, converted to Java `BigInteger` byte format (big-endian two's-complement), stored in the variable-width section.
+
+For `StringType` with `encoding = LATIN1`:
+- `latin1_to_utf8_size` counts the expanded byte size.
+- `latin1_to_utf8_copy` translates bytes ≥ 128 to two-byte UTF-8 sequences before writing.
+
+---
+
+## 8. Telemetry
+
+`FixateTelemetryLogger` reads off-heap counters from the engine and logs a summary per partition to executor stderr on close:
+
+```
+[Fixate Telemetry] Path: /path/to/file.gz
+  -> Total compressed bytes read               : ...
+  -> Total records parsed and emitted           : ...
+  -> Thread 1 (Scala Reader) RB1 Full Stalls   : N stalls, total stalled time = X ms
+  -> Thread 2 (Odin Parser) RB2 Full Stalls    : N stalls, total stalled time = X ms
+  -> Spark Executor Thread RB2 Empty Stalls    : N stalls, total stalled time = X ms
+```
+
+These counters are also exposed as custom Spark metrics visible in the Spark UI under the task metrics panel:
+
+- `rb1_full_stalls_count` / `rb1_full_stalls_time_ms`
+- `rb2_full_stalls_count` / `rb2_full_stalls_time_ms`
+- `rb2_empty_stalls_count` / `rb2_empty_stalls_time_ms`
+- `splits_count`, `size_of_files`, `file_index`
