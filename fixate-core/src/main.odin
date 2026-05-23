@@ -59,6 +59,8 @@ fixate_get_required_memory_size :: proc "c" (
         total_size += int(filter_count) * size_of(bp.FilterDefinition) + 16384
     }
     total_size += int(blueprint.field_count) * size_of(u64) + 64
+    // zlib-ng inflate state + 32KB window now allocate from the arena (custom zalloc).
+    total_size += 256 * 1024
     return total_size
 }
 
@@ -130,7 +132,7 @@ init_buffers_and_dec :: proc(engine_inst: ^eng.EngineInstance, blueprint: ^bp.Fi
     engine_inst.empty_stalls_time_ns = 0
     engine_inst.char_search_fn = sh.char_search_select()
     
-    if zb.decompressor_init(&engine_inst.dec, 47) {
+    if zb.decompressor_init(&engine_inst.dec, 47, &engine_inst.arena) {
         engine_inst.dec_initialized = true
     } else {
         engine_inst.error_flagged = true

@@ -1,6 +1,27 @@
 package zlib
 
 import "core:c"
+import "core:mem"
+
+// zlib_arena_alloc / zlib_arena_free back zlib-ng's z_stream allocations with the
+// engine's bump arena (passed as `opaque`), so the inflate state/window live in our
+// off-heap arena instead of the C heap. zfree is a no-op — the arena is freed wholesale.
+zlib_arena_alloc :: proc "c" (opaque: rawptr, items: c.uint, size: c.uint) -> rawptr {
+    arena := (^mem.Arena)(opaque)
+    total := int(items) * int(size)
+    // 16-byte align the bump offset (zlib state structs want natural alignment).
+    aligned := (arena.offset + 15) & ~int(15)
+    if aligned + total > len(arena.data) {
+        return nil
+    }
+    ptr := &arena.data[aligned]
+    arena.offset = aligned + total
+    return ptr
+}
+
+zlib_arena_free :: proc "c" (opaque: rawptr, address: rawptr) {
+    // No-op: memory is reclaimed when the engine arena is released.
+}
 
 Z_OK            :: 0
 Z_STREAM_END    :: 1
@@ -63,8 +84,14 @@ Decompressor :: struct {
     stream_end:  bool,
 }
 
-decompressor_init :: proc(dec: ^Decompressor, window_bits: int) -> bool {
+decompressor_init :: proc(dec: ^Decompressor, window_bits: int, arena: ^mem.Arena = nil) -> bool {
     dec.stream = {}
+    // Route zlib's allocations through the engine arena when provided.
+    if arena != nil {
+        dec.stream.zalloc = cast(rawptr)zlib_arena_alloc
+        dec.stream.zfree  = cast(rawptr)zlib_arena_free
+        dec.stream.opaque = arena
+    }
     res := inflateInit2(&dec.stream, c.int(window_bits))
     if res == Z_OK {
         dec.initialized = true
