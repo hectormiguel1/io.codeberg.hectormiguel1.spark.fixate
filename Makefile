@@ -40,7 +40,7 @@ test-native:
 test-scala: build-native
 	cd fixate-spark && JAVA_HOME=/usr/lib/jvm/java-21-openjdk PATH=/usr/lib/jvm/java-21-openjdk/bin:$$PATH mvn test
 
-BENCHMARK_SIZE ?= 3
+BENCHMARK_SIZE ?= 0.5
 BENCHMARK_FILES ?= 5
 BENCHMARK_BASELINE ?= true
 

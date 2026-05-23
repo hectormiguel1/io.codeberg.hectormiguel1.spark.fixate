@@ -36,20 +36,37 @@ object BenchmarkOdinGenerator {
     val futures = (1 to numFiles).map { fileIdx =>
       Future {
         val file = new File(typeDir, s"benchmark_$fileIdx.gz")
-        if (!file.exists()) {
-          println(s"Generating $file ($layoutType) using Odin generator (target size >= $sizeGB GB)...")
+        // The generator targets compressed output bytes, so on-disk size ~= targetSize.
+        // Regenerate when the file is absent or its size doesn't match the request,
+        // so changing benchmark.size.gb actually takes effect (stale files are replaced).
+        if (file.exists() && fileSizeMatches(file.length(), targetSize)) {
+          val sizeInGB = file.length().toDouble / (1024 * 1024 * 1024)
+          println(f"Found existing cached benchmark file: $file ($sizeInGB%.3f GB)")
+        } else {
+          if (file.exists()) {
+            val haveGB = file.length().toDouble / (1024 * 1024 * 1024)
+            println(f"Regenerating $file: on-disk size $haveGB%.3f GB does not match target $sizeGB%.3f GB")
+            file.delete()
+          } else {
+            println(s"Generating $file ($layoutType) using Odin generator (target size >= $sizeGB GB)...")
+          }
           runOdinGenerator(generatorBin, file.getAbsolutePath, targetSize, flat)
           val sizeInGB = file.length().toDouble / (1024 * 1024 * 1024)
           println(f"Finished generating $file. Final size: $sizeInGB%.3f GB")
-        } else {
-          val sizeInGB = file.length().toDouble / (1024 * 1024 * 1024)
-          println(f"Found existing cached benchmark file: $file ($sizeInGB%.3f GB)")
         }
       }
     }
 
     Await.result(Future.sequence(futures), Duration.Inf)
     executor.shutdown()
+  }
+
+  /** True when an existing file's size is close enough to the requested target.
+   * The generator stops just past targetSize (plus the final flush), so a valid
+   * file is >= ~90% of target; anything smaller is stale/under a previous size.
+   */
+  private def fileSizeMatches(actual: Long, target: Long): Boolean = {
+    actual >= (target * 0.9).toLong && actual <= (target * 2.0).toLong
   }
 
   /** Resolves the location of the compiled `fixate_generator` binary.

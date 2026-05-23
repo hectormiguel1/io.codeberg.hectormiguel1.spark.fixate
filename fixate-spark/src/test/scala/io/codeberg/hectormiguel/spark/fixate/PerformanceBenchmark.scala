@@ -78,7 +78,7 @@ object PerformanceBenchmark {
       benchmarkDir.mkdirs()
     }
 
-    val sizeGB = System.getProperty("benchmark.size.gb", "3").toDouble
+    val sizeGB = System.getProperty("benchmark.size.gb", "0.5").toDouble
     val targetSize = (sizeGB * 1024.0 * 1024.0 * 1024.0).toLong
     val runBaseline = System.getProperty("benchmark.run.baseline", "true").toBoolean
     val numFiles = System.getProperty("benchmark.num.files", "5").toInt
