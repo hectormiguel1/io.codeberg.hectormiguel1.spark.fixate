@@ -49,7 +49,10 @@ write_padded_decimal :: proc(buf: []u8, offset: ^int, val: f64, width: int) {
     write_padded_str(buf, offset, val_str, width)
 }
 
-generate_record :: proc(buf: []u8, offset: ^int, row_idx: int) {
+// generate_record writes one fixed-width record. When flat is true, only the 110
+// scalar columns are emitted (matching BenchmarkSchema.flatSchema); when false, the
+// 30 nested struct/array/array-of-struct columns are appended (the wide schema).
+generate_record :: proc(buf: []u8, offset: ^int, row_idx: int, flat: bool) {
     for j in 1..=10 do write_padded_str(buf, offset, "str_val", 10)
     for j in 1..=10 do write_padded_int(buf, offset, row_idx + j, 8)
     for j in 1..=10 do write_padded_int(buf, offset, 1000000000 + row_idx + j, 12)
@@ -61,9 +64,11 @@ generate_record :: proc(buf: []u8, offset: ^int, row_idx: int) {
     for j in 1..=10 do write_padded_int(buf, offset, (row_idx + j) % 120, 4)
     for j in 1..=10 do write_padded_str(buf, offset, "2026-05-23", 10)
     for j in 1..=10 do write_padded_str(buf, offset, "2026-05-23 11:35:00.000", 23)
-    for j in 1..=10 do write_padded_str(buf, offset, "usr1 025", 8)
-    for j in 1..=10 do write_padded_str(buf, offset, "12345678", 8)
-    for j in 1..=10 do write_padded_str(buf, offset, "12345678", 8)
+    if !flat {
+        for j in 1..=10 do write_padded_str(buf, offset, "usr1 025", 8)
+        for j in 1..=10 do write_padded_str(buf, offset, "12345678", 8)
+        for j in 1..=10 do write_padded_str(buf, offset, "12345678", 8)
+    }
     buf[offset^] = '\n'
     offset^ += 1
 }
@@ -89,19 +94,19 @@ compress_and_write :: proc(fd: ^os.File, strm: ^zlib.z_stream, input: []u8, out_
     return true
 }
 
-write_loop :: proc(fd: ^os.File, strm: ^zlib.z_stream, target_size: i64) {
+write_loop :: proc(fd: ^os.File, strm: ^zlib.z_stream, target_size: i64, flat: bool) {
     in_buf := make([]u8, 64 * 1024)
     defer delete(in_buf)
     out_buf := make([]u8, 64 * 1024)
     defer delete(out_buf)
-    
+
     total_written := i64(0)
     row_idx := 0
-    
+
     for total_written < target_size {
         in_offset := 0
         for in_offset + 1450 < len(in_buf) {
-            generate_record(in_buf, &in_offset, row_idx)
+            generate_record(in_buf, &in_offset, row_idx, flat)
             row_idx += 1
         }
         
@@ -115,7 +120,7 @@ write_loop :: proc(fd: ^os.File, strm: ^zlib.z_stream, target_size: i64) {
 main :: proc() {
     args := os.args
     if len(args) < 3 {
-        fmt.println("Usage: fixate_generator <output_path> <target_size_bytes>")
+        fmt.println("Usage: fixate_generator <output_path> <target_size_bytes> [flat]")
         os.exit(1)
     }
     out_path := args[1]
@@ -124,6 +129,7 @@ main :: proc() {
         fmt.println("Invalid target size:", args[2])
         os.exit(1)
     }
+    flat := len(args) >= 4 && args[3] == "flat"
     fd, ferr := os.open(out_path, os.O_WRONLY | os.O_CREATE | os.O_TRUNC)
     if ferr != nil {
         fmt.println("Failed to open file:", out_path)
@@ -137,5 +143,5 @@ main :: proc() {
         os.exit(1)
     }
     defer deflateEnd(&strm)
-    write_loop(fd, &strm, i64(target_size))
+    write_loop(fd, &strm, i64(target_size), flat)
 }

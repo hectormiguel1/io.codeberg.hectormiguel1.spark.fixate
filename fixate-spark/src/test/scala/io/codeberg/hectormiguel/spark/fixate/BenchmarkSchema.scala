@@ -37,7 +37,10 @@ import org.apache.spark.sql.types._
  */
 object BenchmarkSchema {
 
-  val wideSchema: StructType = {
+  // The 110 scalar columns shared by both layouts (str/int/long/dec/bool/dbl/flt/
+  // sht/byt/date/ts, 10 each). Returns the built struct and the byte offset that
+  // follows it (where nested columns begin in the wide layout).
+  private def buildFlat(): (StructType, Long) = {
     val s0 = new StructType()
     val (s1, o1) = addCols(s0, "str", StringType, 10, 10, 0L)
     val (s2, o2) = addCols(s1, "int", IntegerType, 10, 8, o1)
@@ -49,7 +52,15 @@ object BenchmarkSchema {
     val (s8, o8) = addCols(s7, "sht", IntegerType, 10, 6, o7)
     val (s9, o9) = addCols(s8, "byt", IntegerType, 10, 4, o8)
     val (s10, o10) = addCols(s9, "date", StringType, 10, 10, o9)
-    val (s11, o11) = addCols(s10, "ts", StringType, 10, 23, o10)
+    addCols(s10, "ts", StringType, 10, 23, o10)
+  }
+
+  /** Flat layout: 110 scalar columns, no nested struct/array fields. */
+  val flatSchema: StructType = buildFlat()._1
+
+  /** Wide layout: flat columns plus 30 nested struct/array/array-of-struct columns. */
+  val wideSchema: StructType = {
+    val (s11, o11) = buildFlat()
     val (s12, o12) = addStructCols(s11, o11)
     val (s13, o13) = addArrayCols(s12, o12)
     val (s14, _) = addArrayStructCols(s13, o13)

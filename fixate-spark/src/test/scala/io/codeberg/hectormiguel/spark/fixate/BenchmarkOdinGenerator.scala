@@ -20,21 +20,25 @@ object BenchmarkOdinGenerator {
    * @param targetSize Target size of each file in bytes.
    */
   def generateFilesIfMissing(
-      benchmarkDir: File,
+      baseDir: File,
+      layoutType: String,
+      flat: Boolean,
       numFiles: Int,
       sizeGB: Double,
       targetSize: Long
   ): Unit = {
     val generatorBin = findGeneratorBinary()
+    val typeDir = new File(baseDir, layoutType)
+    typeDir.mkdirs()
     val executor = Executors.newFixedThreadPool(numFiles)
     implicit val ec: ExecutionContext = ExecutionContext.fromExecutor(executor)
 
     val futures = (1 to numFiles).map { fileIdx =>
       Future {
-        val file = new File(benchmarkDir, s"benchmark_wide_$fileIdx.gz")
+        val file = new File(typeDir, s"benchmark_$fileIdx.gz")
         if (!file.exists()) {
-          println(s"Generating $file using Odin generator (target size >= $sizeGB GB)...")
-          runOdinGenerator(generatorBin, file.getAbsolutePath, targetSize)
+          println(s"Generating $file ($layoutType) using Odin generator (target size >= $sizeGB GB)...")
+          runOdinGenerator(generatorBin, file.getAbsolutePath, targetSize, flat)
           val sizeInGB = file.length().toDouble / (1024 * 1024 * 1024)
           println(f"Finished generating $file. Final size: $sizeInGB%.3f GB")
         } else {
@@ -73,13 +77,12 @@ object BenchmarkOdinGenerator {
   private def runOdinGenerator(
       generatorBin: File,
       outputPath: String,
-      targetSizeBytes: Long
+      targetSizeBytes: Long,
+      flat: Boolean
   ): Unit = {
-    val pb = new java.lang.ProcessBuilder(
-      generatorBin.getAbsolutePath,
-      outputPath,
-      targetSizeBytes.toString
-    )
+    val baseArgs = Seq(generatorBin.getAbsolutePath, outputPath, targetSizeBytes.toString)
+    val args = if (flat) baseArgs :+ "flat" else baseArgs
+    val pb = new java.lang.ProcessBuilder(args: _*)
     pb.inheritIO()
     val process = pb.start()
     val exitCode = process.waitFor()

@@ -22,14 +22,16 @@ object BenchmarkBaseline {
   def buildBaseline(
       spark: SparkSession,
       schema: StructType,
-      benchmarkDir: File
+      typeDir: File,
+      flat: Boolean
   ): DataFrame = {
-    val path = new File(benchmarkDir, "benchmark_wide_*.gz").getAbsolutePath
+    val path = new File(typeDir, "benchmark_*.gz").getAbsolutePath
+    val fieldCount = schema.fields.length
     implicit val encoder: Encoder[Row] = Encoders.row(schema)
 
     spark.read.text(path).map { row =>
       val line = row.getString(0)
-      val values = new Array[Any](140)
+      val values = new Array[Any](fieldCount)
 
       val s0 = ParseState(0, 0)
       val s1 = parseFlat(line, values, FlatSpec(10, 10, "", identity), s0)
@@ -43,9 +45,11 @@ object BenchmarkBaseline {
       val s9 = parseFlat(line, values, FlatSpec(4, 10, 0, s => if (s.isEmpty) 0 else s.toInt), s8)
       val s10 = parseFlat(line, values, FlatSpec(10, 10, "", identity), s9)
       val s11 = parseFlat(line, values, FlatSpec(23, 10, "", identity), s10)
-      val s12 = parseStructs(line, values, s11)
-      val s13 = parseArrays(line, values, s12)
-      val _ = parseArrayStructs(line, values, s13)
+      if (!flat) {
+        val s12 = parseStructs(line, values, s11)
+        val s13 = parseArrays(line, values, s12)
+        val _ = parseArrayStructs(line, values, s13)
+      }
 
       new GenericRowWithSchema(values, schema).asInstanceOf[Row]
     }

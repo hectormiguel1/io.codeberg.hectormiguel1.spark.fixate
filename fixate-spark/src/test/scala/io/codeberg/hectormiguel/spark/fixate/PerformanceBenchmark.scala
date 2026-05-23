@@ -18,7 +18,9 @@ object PerformanceBenchmark {
       spark: SparkSession,
       listener: BenchmarkMetricListener,
       runBaseline: Boolean,
-      numFiles: Int
+      numFiles: Int,
+      typeDir: File,
+      flat: Boolean
   )
 
   def main(args: Array[String]): Unit = {
@@ -81,32 +83,40 @@ object PerformanceBenchmark {
     val runBaseline = System.getProperty("benchmark.run.baseline", "true").toBoolean
     val numFiles = System.getProperty("benchmark.num.files", "5").toInt
 
-    println(s"Benchmark Target: $numFiles files, each >= $sizeGB GB, Schema: 140 Columns, Run Baseline: $runBaseline")
-    BenchmarkOdinGenerator.generateFilesIfMissing(benchmarkDir, numFiles, sizeGB, targetSize)
+    // Layout selects the record shape: "flat" (110 scalar columns) or "nested"
+    // (flat + 30 struct/array/array-of-struct columns). Files live under
+    // <benchmarkDir>/<layout>/ so the two layouts coexist.
+    val layout = System.getProperty("benchmark.layout", "nested").toLowerCase
+    val flat = layout == "flat"
+    val schema = if (flat) BenchmarkSchema.flatSchema else BenchmarkSchema.wideSchema
+    val recordLen = if (flat) 1151 else 1391
+    val typeDir = new File(benchmarkDir, layout)
 
-    println("\n--- Starting Wide Schema Benchmark ---")
-    val wideSchema = BenchmarkSchema.wideSchema
-    FixateMemoryEstimator.printReport(wideSchema, 1391, 0.35, 10, 10500000)
+    println(s"Benchmark Target: $numFiles files, each >= $sizeGB GB, Layout: $layout (${schema.fields.length} columns), Run Baseline: $runBaseline")
+    BenchmarkOdinGenerator.generateFilesIfMissing(benchmarkDir, layout, flat, numFiles, sizeGB, targetSize)
 
-    val readDf = loadFixateDataframes(spark, benchmarkDir, wideSchema)
+    println(s"\n--- Starting $layout Schema Benchmark ---")
+    FixateMemoryEstimator.printReport(schema, recordLen, 0.35, 10, 10500000)
+
+    val readDf = loadFixateDataframes(spark, typeDir, schema)
     val baselineDfOpt = if (runBaseline) {
-      Some(BenchmarkBaseline.buildBaseline(spark, wideSchema, benchmarkDir))
+      Some(BenchmarkBaseline.buildBaseline(spark, schema, typeDir, flat))
     } else {
       None
     }
 
-    executeBenchmark(readDf, baselineDfOpt, BenchmarkContext(spark, listener, runBaseline, numFiles))
+    executeBenchmark(readDf, baselineDfOpt, BenchmarkContext(spark, listener, runBaseline, numFiles, typeDir, flat))
   }
 
   private def loadFixateDataframes(
       spark: SparkSession,
-      benchmarkDir: File,
-      wideSchema: org.apache.spark.sql.types.StructType
+      typeDir: File,
+      schema: org.apache.spark.sql.types.StructType
   ): DataFrame = {
-    val path = new File(benchmarkDir, "benchmark_wide_*.gz").getAbsolutePath
+    val path = new File(typeDir, "benchmark_*.gz").getAbsolutePath
     val readDf = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
-      .schema(wideSchema)
+      .schema(schema)
       .option("io_buffer_size", (2 * 1024 * 1024).toString)
       .load(path)
     println("=== SAMPLE DATAFRAME ===")
@@ -120,10 +130,12 @@ object PerformanceBenchmark {
       baselineDfOpt: Option[DataFrame],
       ctx: BenchmarkContext
   ): Unit = {
+    // 11 columns; the wide layout swaps in a nested struct column, the flat layout
+    // uses an extra scalar so both exercise an 11-column projection.
     val prunedColumns = Seq(
       "str_1", "str_2", "str_3", "str_4", "str_5",
       "int_1", "int_2", "int_3", "int_4", "int_5",
-      "struct_1"
+      if (ctx.flat) "long_1" else "struct_1"
     )
     val fixatePrunedDf = readDf.select(prunedColumns.map(col): _*)
     val fixateLimitDf = readDf.limit(100000)
@@ -145,8 +157,7 @@ object PerformanceBenchmark {
     val resCount = BenchmarkPhaseRunner.runPhase("PHASE 5: COUNT(*) AGGREGATE", fixateCountDf, baselineDfOpt.map(_.agg(countAgg.head, countAgg.tail: _*)), 3, ctx.spark, ctx.listener)
     val resSum = BenchmarkPhaseRunner.runPhase("PHASE 6: SUM AGGREGATE (7 NUMERIC COLUMNS)", fixateSumDf, baselineDfOpt.map(_.agg(sumExprs.head, sumExprs.tail: _*)), 3, ctx.spark, ctx.listener)
 
-    val benchmarkDir = new File("../benchmark_data")
-    val exactBytes = (1 to ctx.numFiles).map(i => new File(benchmarkDir, s"benchmark_wide_$i.gz").length()).sum
+    val exactBytes = (1 to ctx.numFiles).map(i => new File(ctx.typeDir, s"benchmark_$i.gz").length()).sum
     printComprehensiveResults(exactBytes, ctx.runBaseline, resFull, resPruned, resLimit, resFiltered, resCount, resSum)
   }
 
