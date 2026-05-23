@@ -47,12 +47,14 @@ object BenchmarkSchema {
     val (s3, o3) = addCols(s2, "long", LongType, 10, 12, o2)
     val (s4, o4) = addCols(s3, "dec", DecimalType(15, 4), 10, 15, o3)
     val (s5, o5) = addCols(s4, "bool", BooleanType, 10, 5, o4)
-    val (s6, o6) = addCols(s5, "dbl", DecimalType(12, 6), 10, 12, o5)
-    val (s7, o7) = addCols(s6, "flt", DecimalType(10, 6), 10, 10, o6)
-    val (s8, o8) = addCols(s7, "sht", IntegerType, 10, 6, o7)
-    val (s9, o9) = addCols(s8, "byt", IntegerType, 10, 4, o8)
-    val (s10, o10) = addCols(s9, "date", StringType, 10, 10, o9)
-    addCols(s10, "ts", StringType, 10, 23, o10)
+    // Real scalar/temporal types (the generator already writes compatible bytes:
+    // %.6f floats, small ints, and date/timestamp strings).
+    val (s6, o6) = addCols(s5, "dbl", DoubleType, 10, 12, o5)
+    val (s7, o7) = addCols(s6, "flt", FloatType, 10, 10, o6)
+    val (s8, o8) = addCols(s7, "sht", ShortType, 10, 6, o7)
+    val (s9, o9) = addCols(s8, "byt", ByteType, 10, 4, o8)
+    val (s10, o10) = addCols(s9, "date", DateType, 10, 10, o9, "yyyy-MM-dd")
+    addCols(s10, "ts", TimestampType, 10, 23, o10, "yyyy-MM-dd HH:mm:ss.SSS")
   }
 
   /** Flat layout: 110 scalar columns, no nested struct/array fields. */
@@ -73,17 +75,15 @@ object BenchmarkSchema {
       dataType: DataType,
       count: Int,
       len: Int,
-      offset: Long
+      offset: Long,
+      format: String = null
   ): (StructType, Long) = {
     var s = struct
     var off = offset
     for (i <- 1 to count) {
-      s = s.add(
-        s"${prefix}_$i",
-        dataType,
-        false,
-        new MetadataBuilder().putLong("offset", off).putLong("length", len).build()
-      )
+      val mb = new MetadataBuilder().putLong("offset", off).putLong("length", len)
+      if (format != null) mb.putString("format", format)
+      s = s.add(s"${prefix}_$i", dataType, false, mb.build())
       off += len
     }
     (s, off)

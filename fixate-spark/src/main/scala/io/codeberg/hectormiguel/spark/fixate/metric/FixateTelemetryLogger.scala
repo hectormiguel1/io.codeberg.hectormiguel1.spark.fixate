@@ -82,9 +82,12 @@ class FixateTelemetryLogger(
       finalRb2FullStallTimeNs = counters._4
       finalRb2EmptyStalls = counters._5
       finalRb2EmptyStallTimeNs = counters._6
-      
-      val sb = buildTelemetryString(recordsEmitted)
-      logger.info(sb.toString())
+
+      // Verbose per-file telemetry is diagnostic only; emit at DEBUG and skip building
+      // the report (and the fixate_get_column_cycles downcall) unless DEBUG is enabled.
+      if (logger.isDebugEnabled) {
+        logger.debug(buildTelemetryString(recordsEmitted).toString())
+      }
     }
   }
 

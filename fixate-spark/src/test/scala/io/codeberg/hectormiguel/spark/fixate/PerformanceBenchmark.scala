@@ -230,13 +230,38 @@ object PerformanceBenchmark {
           "PHASE 6: SUM AGGREGATE (7 NUMERIC COLUMNS)",
           () => readDf.agg(sumExprs.head, sumExprs.tail: _*),
           () => baselineDfOpt.map(_.agg(sumExprs.head, sumExprs.tail: _*))
+        ),
+        // int_1 = rowIdx+1 (ascending, unique per row) -> int_1 < 500000 is selective.
+        (
+          7,
+          "PHASE 7: PROJECTION + PREDICATE (4 cols, int_1 < 500000)",
+          () => readDf.select("str_1", "str_2", "int_1", "int_2").filter(col("int_1") < 500000),
+          () => baselineDfOpt.map(_.select("str_1", "str_2", "int_1", "int_2").filter(col("int_1") < 500000))
+        ),
+        (
+          8,
+          "PHASE 8: FILTER + SUM AGGREGATE (sum(int_2) where int_1 < 500000)",
+          () => readDf.filter(col("int_1") < 500000).agg(sum(col("int_2"))),
+          () => baselineDfOpt.map(_.filter(col("int_1") < 500000).agg(sum(col("int_2"))))
+        ),
+        (
+          9,
+          "PHASE 9: SELECTIVE PREDICATE (int_1 < 500000)",
+          () => readDf.filter(col("int_1") < 500000),
+          () => baselineDfOpt.map(_.filter(col("int_1") < 500000))
+        ),
+        (
+          10,
+          "PHASE 10: FILTER ON PRUNED COLUMN (select str_1,str_2 where int_1 < 500000)",
+          () => readDf.select("str_1", "str_2").filter(col("int_1") < 500000),
+          () => baselineDfOpt.map(_.select("str_1", "str_2").filter(col("int_1") < 500000))
         )
       )
 
     // -Dbenchmark.phases=5,6 runs a subset (e.g. to perf-profile the aggregate
     // phases in isolation). Default: all phases.
     val selected = System
-      .getProperty("benchmark.phases", "1,2,3,4,5,6")
+      .getProperty("benchmark.phases", "1,2,3,4,5,6,7,8,9,10")
       .split(",")
       .map(_.trim)
       .filter(_.nonEmpty)
