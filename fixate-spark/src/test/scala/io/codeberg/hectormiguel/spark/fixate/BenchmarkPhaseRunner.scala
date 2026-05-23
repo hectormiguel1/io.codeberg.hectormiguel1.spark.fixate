@@ -58,8 +58,13 @@ object BenchmarkPhaseRunner {
       listener: BenchmarkMetricListener
   ): Unit = {
     println("Warmup Fixate Panama...")
+    val df = mkDf()
+    // Log the physical plan so pushdowns (PushedAggregation / PushedFilters / pruned
+    // columns) are visible for each phase.
+    println("  [Physical Plan]")
+    println(df.queryExecution.explainString(org.apache.spark.sql.execution.ExplainMode.fromString("simple")))
     listener.clear()
-    mkDf().foreach(_ => ())
+    df.foreach(_ => ())
     waitListenerBus(spark)
     listener.printFileProcessingStats()
   }
