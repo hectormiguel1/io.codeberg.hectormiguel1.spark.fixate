@@ -3,65 +3,9 @@ package io.codeberg.hectormiguel.spark.fixate
 import java.io.File
 import org.apache.spark.sql.{DataFrame, Encoder, Encoders, Row, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.GenericRowWithSchema
-import org.apache.spark.sql.types._
+import org.apache.spark.sql.types.StructType
 
 object BenchmarkBaseline {
-
-  /**
-   * A *fair* naive baseline for column-reduced queries: parses ONLY the requested
-   * columns out of each fixed-width line (a real hand-written parser wouldn't
-   * materialize all 110 fields just to keep a few). `fullSchema` must carry each
-   * field's offset/length metadata.
-   */
-  def projectedBaseline(
-      spark: SparkSession,
-      fullSchema: StructType,
-      cols: Seq[String],
-      typeDir: File
-  ): DataFrame = {
-    val path = new File(typeDir, "benchmark_*.gz").getAbsolutePath
-    val projSchema = StructType(cols.map(c => fullSchema(fullSchema.fieldIndex(c))))
-    // (offset, length, parseFn) per projected column, resolved once on the driver.
-    val specs: Array[(Int, Int, String => Any)] = cols.map { c =>
-      val f = fullSchema(fullSchema.fieldIndex(c))
-      (f.metadata.getLong("offset").toInt, f.metadata.getLong("length").toInt, parseFnFor(f.dataType))
-    }.toArray
-    implicit val encoder: Encoder[Row] = Encoders.row(projSchema)
-
-    spark.read.text(path).map { row =>
-      val line = row.getString(0)
-      val values = new Array[Any](specs.length)
-      var i = 0
-      while (i < specs.length) {
-        val (off, len, fn) = specs(i)
-        values(i) = if (line.length >= off + len) fn(line.substring(off, off + len).trim) else null
-        i += 1
-      }
-      new GenericRowWithSchema(values, projSchema).asInstanceOf[Row]
-    }
-  }
-
-  /** Fair baseline for COUNT(*): just the decompressed lines, no field parsing. */
-  def lineCountBaseline(spark: SparkSession, typeDir: File): DataFrame = {
-    val path = new File(typeDir, "benchmark_*.gz").getAbsolutePath
-    spark.read.text(path)
-  }
-
-  /** Per-type substring parse function mirroring the engine's supported types. */
-  private def parseFnFor(dt: DataType): String => Any = dt match {
-    case StringType     => (s: String) => s
-    case IntegerType    => (s: String) => if (s.isEmpty) 0 else s.toInt
-    case LongType       => (s: String) => if (s.isEmpty) 0L else s.toLong
-    case DoubleType     => (s: String) => if (s.isEmpty) 0.0 else s.toDouble
-    case FloatType      => (s: String) => if (s.isEmpty) 0.0f else s.toFloat
-    case ShortType      => (s: String) => if (s.isEmpty) 0.toShort else s.toShort
-    case ByteType       => (s: String) => if (s.isEmpty) 0.toByte else s.toByte
-    case _: DecimalType => (s: String) => if (s.isEmpty) null else BigDecimal(s)
-    case BooleanType    => (s: String) => s.equalsIgnoreCase("true")
-    case DateType       => (s: String) => if (s.isEmpty) null else java.sql.Date.valueOf(s)
-    case TimestampType  => (s: String) => if (s.isEmpty) null else java.sql.Timestamp.valueOf(s)
-    case _              => (s: String) => s
-  }
 
   private case class FlatSpec(
       colLen: Int,
