@@ -813,6 +813,32 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
     rows.map(_.getInt(1)).toSeq shouldBe Seq(10, 30)
   }
 
+  test("Filter and aggregate push down together and compose correctly (native)") {
+    import org.apache.spark.sql.functions.{sum, col}
+    // id(3) grp(3) v(3). grp=AAA -> rows 1,3 (v=10,30); grp=BBB -> row 2 (v=20).
+    val content = "001AAA010\n002BBB020\n003AAA030\n"
+    val path = writeGzipFile("filter_agg_pushdown.gz", content)
+    val schema = new StructType()
+      .add("id", IntegerType, false, new MetadataBuilder().putLong("length", 3).build())
+      .add("grp", StringType, false, new MetadataBuilder().putLong("length", 3).build())
+      .add("v", IntegerType, false, new MetadataBuilder().putLong("length", 3).build())
+
+    val df = spark.read
+      .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .schema(schema)
+      .load(path)
+      .filter(col("grp") === "AAA")
+      .agg(sum(col("v")))
+
+    val plan = df.queryExecution.explainString(org.apache.spark.sql.execution.ExplainMode.fromString("simple"))
+    info(plan)
+    plan should include ("PushedAggregation")           // aggregate pushed
+    plan should include ("EqualTo(grp")                  // filter pushed alongside it
+    // Sum of v over only the AAA rows = 10 + 30 = 40 (NOT 60); proves the filter was
+    // applied natively before aggregation.
+    df.collect()(0).getLong(0) shouldBe 40L
+  }
+
   test("Support FixateMemoryEstimator reporting and recommendations") {
     val schema = new StructType()
       .add("id", IntegerType)

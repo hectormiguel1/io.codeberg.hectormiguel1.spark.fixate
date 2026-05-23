@@ -95,13 +95,8 @@ class FixateScanBuilder(
    * @return True if the entire aggregation was accepted.
    */
   override def pushAggregation(aggregation: Aggregation): Boolean = {
-    // The native aggregate path accumulates over ALL data records and does not apply
-    // pushed filters, so refuse aggregate push-down when any filter was pushed (Spark
-    // then performs the aggregation itself over the filtered scan).
-    if (pushedFiltersArray.nonEmpty) {
-      pushedAgg = None
-      return false
-    }
+    // The native aggregate path applies pushed filters before accumulating, so a
+    // pushed filter and a pushed aggregate compose correctly (filtered rows only).
     FixateAggregateCompiler.compile(aggregation, schema, options) match {
       case Some(spec) => pushedAgg = Some(spec); true
       case None       => pushedAgg = None; false

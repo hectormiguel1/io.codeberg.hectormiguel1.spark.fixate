@@ -230,10 +230,12 @@ parse_normal_fields :: proc(engine: ^engine.EngineInstance, record: []u8, wr: ^w
 }
 
 parse_normal_record :: proc(engine: ^engine.EngineInstance, record: []u8) {
-    // In aggregate mode, accumulate into the agg accumulators instead of
-    // building an output row.  Filters, limit, and corrupt-field handling are
-    // intentionally bypassed: the aggregate absorbs ALL data records.
+    // In aggregate mode, accumulate into the agg accumulators instead of building an
+    // output row. Pushed filters are applied first (filters are self-describing via
+    // src_offset/len, so they work without the column being in the output blueprint),
+    // then the surviving record is folded into the aggregates.
     if engine.agg_mode {
+        if engine.filter_count > 0 && !evaluate_early_filters(engine, record) do return
         ag.agg_update_record(engine, record)
         return
     }
