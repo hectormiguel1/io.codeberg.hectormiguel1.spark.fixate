@@ -43,18 +43,26 @@ class FixateScan(
   }
 
   /**
-   * Returns a description of the Scan, displaying pushed-down filters and limits.
+   * Scan description shown in the physical plan, following the same `Key: value`
+   * convention as Spark's built-in DataSource V2 scans (FileScan / JDBCScan):
+   * only-present pushdowns are listed, then ReadSchema. Appears after Spark's
+   * `BatchScan <table>[output]` prefix in the plan.
    *
    * @return A formatted description string.
    */
   override def description(): String = {
-    val filtersStr = if (pushedFilters.nonEmpty) pushedFilters.mkString("[", ", ", "]") else "[]"
-    val limitStr = if (limitValue > 0) limitValue.toString else "none"
-    val aggStr = aggSpec match {
-      case Some(spec) => s", PushedAggregation=[${spec.partialSchema.fieldNames.mkString(", ")}]"
-      case None       => ""
+    val parts = scala.collection.mutable.ArrayBuffer.empty[String]
+    if (pushedFilters.nonEmpty) {
+      parts += s"PushedFilters: [${pushedFilters.mkString(", ")}]"
     }
-    s"FixateScan(filters=$filtersStr, limit=$limitStr$aggStr)"
+    aggSpec.foreach { spec =>
+      parts += s"PushedAggregation: [${spec.partialSchema.fieldNames.mkString(", ")}]"
+    }
+    if (limitValue > 0) {
+      parts += s"PushedLimit: $limitValue"
+    }
+    parts += s"ReadSchema: ${readSchema().catalogString}"
+    parts.mkString(", ")
   }
 
   /**
