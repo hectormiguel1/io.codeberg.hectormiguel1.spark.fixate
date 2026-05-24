@@ -1,16 +1,20 @@
-# Forgejo Actions workflow (Codeberg CI) — builds the native engine for the host
-# (linux/amd64) and packages the Scala connector JAR, then uploads it as an artifact.
+# Forgejo Actions workflow (Codeberg CI).
+#   1. Runs the native Odin unit tests (`make -C fixate-core test`).
+#   2. Builds the native engine for every available target and cross-compiles the
+#      Windows x64 DLL + Linux ARM64 .so (via mingw-w64 / aarch64 cross-gcc), copying
+#      each into the JAR's resources/natives/<platform>/ tree.
+#   3. Runs the Scala test suite and packages the JAR (which now bundles
+#      linux_x64 + linux_arm64 + windows_x64 native libraries).
+#   4. Uploads the JAR as an artifact.
 #
-# Prerequisites on Codeberg:
-#   - Enable Actions for the repo: Settings -> Units -> Actions.
-#   - Uses Codeberg's shared "docker" runners.
+# Prerequisites on Codeberg: enable Actions (Settings -> Units -> Actions). Runs on the
+# shared "docker" runners. macOS dylibs are NOT built here (no apt-installable Darwin
+# cross-compiler) — the Makefile skips them gracefully; a macOS runner / osxcross would
+# be needed to bundle those.
 #
-# NOTE: the build chain (Odin compiler + zlib-ng via CMake + JDK 21/Maven) is not present
-# in stock runner images, so every dependency is installed below. The Odin release asset is
-# resolved dynamically (Odin tags releases by date), so this should keep working as Odin
-# publishes new builds. If a first run fails, the likely spots are the Odin asset match or
-# the artifact-action version — both are easy to pin.
-name: build
+# NOTE: first run on Codeberg may need a small tweak (Odin asset match / artifact action
+# version) since this can't be validated outside Codeberg's runners.
+name: build & test
 
 on:
   push:
@@ -23,17 +27,18 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build-jar:
+  build-test-jar:
     runs-on: docker
     container:
       image: eclipse-temurin:21-jdk-jammy
     steps:
-      - name: Install toolchain (git, CMake, C toolchain + linker, Maven)
+      - name: Install toolchain (CMake, host + cross C toolchains, Maven)
         run: |
           set -eux
           apt-get update
           apt-get install -y --no-install-recommends \
-            git cmake make build-essential clang llvm curl unzip ca-certificates maven
+            git cmake make build-essential clang llvm curl unzip ca-certificates maven \
+            gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 gcc-aarch64-linux-gnu
 
       - name: Checkout
         uses: https://github.com/actions/checkout@v4
@@ -58,18 +63,17 @@ jobs:
           echo "ODIN_ROOT=$ODIN_DIR" >> "$GITHUB_ENV"
           "$ODIN_BIN" version
 
-      - name: Build native engine (libfixate_core.so + fixate_generator)
-        run: make -C fixate-core all
+      - name: Native unit tests (odin test)
+        run: make -C fixate-core test
 
-      - name: Stage native library into JAR resources
-        run: |
-          set -eux
-          mkdir -p fixate-spark/src/main/resources/natives/linux_x64
-          cp fixate-core/libfixate_core.so \
-             fixate-spark/src/main/resources/natives/linux_x64/libfixate_core.so
+      - name: Build native engine (host + cross-compile Windows x64 / Linux ARM64)
+        run: make build-native
 
-      - name: Package JAR (skip tests)
-        run: mvn -B -ntp -f fixate-spark/pom.xml -Dmaven.test.skip=true package
+      - name: Scala tests + package JAR (bundles all built native libraries)
+        run: mvn -B -ntp -f fixate-spark/pom.xml package
+
+      - name: List bundled native libraries
+        run: find fixate-spark/src/main/resources/natives -type f -print
 
       - name: Upload JAR artifact
         uses: https://github.com/actions/upload-artifact@v3
