@@ -1,6 +1,14 @@
 package writer
 
 import "base:intrinsics"
+import "core:strconv"
+
+// parse_f64_default is the scalar f64 kernel: a thin []u8 wrapper over core:strconv's
+// correctly-rounded float parser. It is the default implementation stored behind
+// engine.Dispatch.parse_f64 (a faster SWAR/SIMD float kernel can replace it there).
+parse_f64_default :: proc(s: []u8) -> (val: f64, ok: bool) {
+    return strconv.parse_f64(string(s))
+}
 
 // Trims leading and trailing whitespace characters from a byte slice.
 //

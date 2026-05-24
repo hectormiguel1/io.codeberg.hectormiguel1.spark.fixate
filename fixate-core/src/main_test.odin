@@ -365,6 +365,15 @@ make_agg_engine :: proc(defs: []eng.FixateAggDef) -> (engine_inst: ^eng.EngineIn
     engine_inst.config.null_guard = nil
     engine_inst.config.decimal_rounding_mode = .HalfUp
 
+    // Populate the kernel dispatch table (normally done by fixate_initialize); the agg
+    // path now invokes parse kernels through engine.dispatch.
+    engine_inst.dispatch = eng.Dispatch{
+        char_search   = sh.char_search_select(),
+        parse_long    = wr.parse_long_fast,
+        parse_f64     = wr.parse_f64_default,
+        parse_decimal = dec.parse_decimal_fast,
+    }
+
     // Copy agg defs into the inline fixed-capacity arrays (no allocation).
     n := len(defs)
     if n > eng.MAX_AGGS do n = eng.MAX_AGGS

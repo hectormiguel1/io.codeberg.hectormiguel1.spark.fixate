@@ -112,6 +112,24 @@ AggState :: struct {
     seen:     bool,
 }
 
+// Kernel proc types. The concrete implementation (scalar or SIMD/SWAR) is resolved ONCE
+// at engine init and stored in Dispatch, so the per-field hot loops invoke the chosen proc
+// directly — no per-call CPU-feature query or type-keyed re-selection.
+ParseLongProc    :: #type proc(s: []u8) -> (val: i64, ok: bool)
+ParseF64Proc     :: #type proc(s: []u8) -> (val: f64, ok: bool)
+ParseDecimalProc :: #type proc(s: []u8, precision: int, scale: int, rounding_mode: int) -> (val: i128, ok: bool)
+
+// Dispatch bundles the byte-scan and numeric-parse kernels chosen for the host CPU at
+// init. One struct, populated once (see fixate_initialize); the parse hot loops call
+// through it (e.g. eng.dispatch.parse_long(...)) so a faster kernel can be slotted in
+// behind the pointer without touching the loops.
+Dispatch :: struct {
+    char_search:   sh.CharSearchProc,
+    parse_long:    ParseLongProc,
+    parse_f64:     ParseF64Proc,
+    parse_decimal: ParseDecimalProc,
+}
+
 // EngineInstance is the single, arena-backed state object for one parsing engine. It is
 // allocated (along with all its buffers and inline aggregate state) from one bump arena
 // in fixate_initialize and lives for the engine's lifetime. It owns the compiled
@@ -178,7 +196,7 @@ EngineInstance :: struct {
     emitted_count:      i32,
     filter_count:       i32,
     filters:            []bp.FilterDefinition,
-    char_search_fn:     sh.CharSearchProc,
+    dispatch:           Dispatch,
     schedule:           bp.ParseSchedule,
 
     // Aggregate mode fields.  Populated by fixate_set_aggregates after initialize.

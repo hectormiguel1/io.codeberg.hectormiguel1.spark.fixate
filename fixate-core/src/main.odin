@@ -171,8 +171,15 @@ init_buffers_and_dec :: proc(engine_inst: ^eng.EngineInstance, blueprint: ^bp.Fi
     engine_inst.last_row_size = 0
     engine_inst.empty_stalls_count = 0
     engine_inst.empty_stalls_time_ns = 0
-    engine_inst.char_search_fn = sh.char_search_select()
-    
+    // Resolve the scan/parse kernels once and store them in the dispatch table; the parse
+    // hot loops invoke through engine.dispatch rather than re-selecting per field/call.
+    engine_inst.dispatch = eng.Dispatch{
+        char_search   = sh.char_search_select(),
+        parse_long    = wr.parse_long_fast,
+        parse_f64     = wr.parse_f64_default,
+        parse_decimal = dec.parse_decimal_fast,
+    }
+
     // Plaintext input is copied verbatim (see io_thread_copy_chunk), so the zlib
     // decompressor is only initialized when the stream is actually compressed.
     if engine_inst.config.compressed {

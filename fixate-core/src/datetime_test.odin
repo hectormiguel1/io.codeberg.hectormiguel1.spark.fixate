@@ -8,6 +8,8 @@ import bp "./blueprint"
 import eng "./engine"
 import wr "./writer"
 import dt "./datetime"
+import sh "./search"
+import dec "./decimal"
 
 // ---------------------------------------------------------------------------
 // Layout assertions for FieldDefinition (FFI contract with Scala).
@@ -225,6 +227,13 @@ make_test_engine :: proc(arena_buf: []u8, blank_as_null: bool) -> ^eng.EngineIns
     engine_inst.null_bitset_size = 8     // (1 field + 63)/64 * 8
     engine_inst.initial_var_offset = 16  // 8 (null bitset) + 1 field * 8
     engine_inst.fixed_bounds_safe = false
+    // parse_field_flat now invokes parse kernels through engine.dispatch.
+    engine_inst.dispatch = eng.Dispatch{
+        char_search   = sh.char_search_select(),
+        parse_long    = wr.parse_long_fast,
+        parse_f64     = wr.parse_f64_default,
+        parse_decimal = dec.parse_decimal_fast,
+    }
     return engine_inst
 }
 

@@ -1,12 +1,10 @@
 package aggregate
 
-import "core:strconv"
 import "core:mem"
 
 import bp "../blueprint"
 import eng "../engine"
 import wr "../writer"
-import dec "../decimal"
 import dt "../datetime"
 
 // AggOp enumerates the supported aggregate operations.
@@ -119,7 +117,7 @@ agg_update_record :: proc(engine: ^eng.EngineInstance, record: []u8) {
                 d, k := dt.parse_date(trimmed, def.format_ptr[:int(def.format_len)])
                 days, ok = i64(d), k
             } else {
-                v, k := wr.parse_long_fast(trimmed)
+                v, k := engine.dispatch.parse_long(trimmed)
                 days, ok = v, k
             }
             if !ok do continue
@@ -132,7 +130,7 @@ agg_update_record :: proc(engine: ^eng.EngineInstance, record: []u8) {
                 m, k := dt.parse_timestamp(trimmed, def.format_ptr[:int(def.format_len)])
                 micros, ok = m, k
             } else {
-                v, k := wr.parse_long_fast(trimmed)
+                v, k := engine.dispatch.parse_long(trimmed)
                 micros, ok = v, k
             }
             if !ok do continue
@@ -144,12 +142,12 @@ agg_update_record :: proc(engine: ^eng.EngineInstance, record: []u8) {
             v: i64 = agg_parse_bool_default(trimmed) ? 1 : 0
             agg_apply_int(state, op, v)
         } else if agg_is_integral(tc) {
-            val, ok := wr.parse_long_fast(trimmed)
+            val, ok := engine.dispatch.parse_long(trimmed)
             if !ok do continue
             if zero_as_null && val == 0 do continue
             agg_apply_int(state, op, val)
         } else if tc == .Decimal {
-            val, ok := dec.parse_decimal_fast(trimmed, int(def.precision), int(def.scale), rounding)
+            val, ok := engine.dispatch.parse_decimal(trimmed, int(def.precision), int(def.scale), rounding)
             if !ok do continue
             if zero_as_null && val == 0 do continue
             switch op {
@@ -172,7 +170,7 @@ agg_update_record :: proc(engine: ^eng.EngineInstance, record: []u8) {
                 // handled above
             }
         } else if agg_is_float(tc) {
-            val, ok := strconv.parse_f64(string(trimmed))
+            val, ok := engine.dispatch.parse_f64(trimmed)
             if !ok do continue
             if zero_as_null && val == 0.0 do continue
             switch op {

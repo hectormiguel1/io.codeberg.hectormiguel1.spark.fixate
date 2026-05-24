@@ -75,7 +75,7 @@ parse_next_record_delimited :: proc(engine: ^engine.EngineInstance) -> bool {
     bytes_to_scan := engine.local_write_offset - engine.local_read_offset
     if bytes_to_scan > 0 {
         slice_to_scan := engine.local_buf[engine.local_read_offset : engine.local_write_offset]
-        idx := engine.char_search_fn(raw_data(slice_to_scan), engine.delimiter, len(slice_to_scan))
+        idx := engine.dispatch.char_search(raw_data(slice_to_scan), engine.delimiter, len(slice_to_scan))
         if idx >= 0 {
             delim_pos = engine.local_read_offset + idx
         }
@@ -211,10 +211,10 @@ check_string_filter :: proc(trimmed: []u8, filter: ^bp.FilterDefinition) -> bool
 //
 // Allocator behavior:
 //   This procedure does not allocate dynamic memory.
-check_int_filter :: proc(trimmed: []u8, filter: ^bp.FilterDefinition, zero_as_null: bool) -> bool {
-    val, parse_ok := writer.parse_long_fast(trimmed)
+check_int_filter :: proc(eng: ^engine.EngineInstance, trimmed: []u8, filter: ^bp.FilterDefinition) -> bool {
+    val, parse_ok := eng.dispatch.parse_long(trimmed)
     if !parse_ok do return false
-    if val == 0 && zero_as_null do return false
+    if val == 0 && eng.config.zero_numerics_as_null do return false
     
     #partial switch filter.op {
     case .EqualTo:
@@ -245,10 +245,10 @@ check_int_filter :: proc(trimmed: []u8, filter: ^bp.FilterDefinition, zero_as_nu
 //
 // Allocator behavior:
 //   This procedure does not allocate dynamic memory.
-check_long_filter :: proc(trimmed: []u8, filter: ^bp.FilterDefinition, zero_as_null: bool) -> bool {
-    val, parse_ok := writer.parse_long_fast(trimmed)
+check_long_filter :: proc(eng: ^engine.EngineInstance, trimmed: []u8, filter: ^bp.FilterDefinition) -> bool {
+    val, parse_ok := eng.dispatch.parse_long(trimmed)
     if !parse_ok do return false
-    if val == 0 && zero_as_null do return false
+    if val == 0 && eng.config.zero_numerics_as_null do return false
     
     #partial switch filter.op {
     case .EqualTo:
@@ -294,13 +294,13 @@ check_single_filter :: proc(engine: ^engine.EngineInstance, record: []u8, filter
         return check_string_filter(trimmed, filter)
     case .Int, .Byte, .Short:
         // Byte/Short share the i32 comparison path (their values fit in i32).
-        return check_int_filter(trimmed, filter, engine.config.zero_numerics_as_null)
+        return check_int_filter(engine, trimmed, filter)
     case .Long:
-        return check_long_filter(trimmed, filter, engine.config.zero_numerics_as_null)
+        return check_long_filter(engine, trimmed, filter)
     case .Boolean:
         return check_bool_filter(trimmed, filter)
     case .Date:
-        return check_date_filter(trimmed, filter)
+        return check_date_filter(engine, trimmed, filter)
     }
     return true
 }
@@ -336,13 +336,13 @@ check_bool_filter :: proc(trimmed: []u8, filter: ^bp.FilterDefinition) -> bool {
 // check_date_filter evaluates a comparison predicate on a Date column. The column's parse
 // format is carried in val_str (overloaded for date filters; empty => integer epoch-day
 // field), and the threshold is epoch days in val_int.
-check_date_filter :: proc(trimmed: []u8, filter: ^bp.FilterDefinition) -> bool {
+check_date_filter :: proc(eng: ^engine.EngineInstance, trimmed: []u8, filter: ^bp.FilterDefinition) -> bool {
     days: i32
     ok: bool
     if filter.val_str_len > 0 {
         days, ok = dt.parse_date(trimmed, filter.val_str_ptr[:filter.val_str_len])
     } else {
-        v, pok := writer.parse_long_fast(trimmed)
+        v, pok := eng.dispatch.parse_long(trimmed)
         days, ok = i32(v), pok
     }
     if !ok do return false

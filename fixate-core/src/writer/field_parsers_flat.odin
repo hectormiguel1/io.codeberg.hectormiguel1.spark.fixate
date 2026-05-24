@@ -1,10 +1,8 @@
 package writer
 
 import "core:mem"
-import "core:strconv"
 import bp "../blueprint"
 import "../engine"
-import "../decimal"
 import dt "../datetime"
 
 // Helper to write all nested fields within a structure using flat schedule.
@@ -76,7 +74,7 @@ parse_array_element_flat :: proc(
                 write_array_numeric_value(array_writer, inst.dst_field, i64(days), .Date)
             }
         } else {
-            val, parse_ok := parse_long_fast(trimmed)
+            val, parse_ok := eng.dispatch.parse_long(trimmed)
             if !parse_ok || !check_numeric_bounds(val, inst.type_code) do return false
             if val == 0 && eng.config.zero_numerics_as_null {
                 array_writer_write_null(array_writer, inst.dst_field)
@@ -94,7 +92,7 @@ parse_array_element_flat :: proc(
                 write_array_numeric_value(array_writer, inst.dst_field, micros, .Timestamp)
             }
         } else {
-            val, parse_ok := parse_long_fast(trimmed)
+            val, parse_ok := eng.dispatch.parse_long(trimmed)
             if !parse_ok || !check_numeric_bounds(val, inst.type_code) do return false
             if val == 0 && eng.config.zero_numerics_as_null {
                 array_writer_write_null(array_writer, inst.dst_field)
@@ -103,7 +101,7 @@ parse_array_element_flat :: proc(
             }
         }
     case .Byte, .Short, .Int, .Long:
-        val, parse_ok := parse_long_fast(trimmed)
+        val, parse_ok := eng.dispatch.parse_long(trimmed)
         if !parse_ok || !check_numeric_bounds(val, inst.type_code) do return false
         if val == 0 && eng.config.zero_numerics_as_null {
             array_writer_write_null(array_writer, inst.dst_field)
@@ -111,7 +109,7 @@ parse_array_element_flat :: proc(
             write_array_numeric_value(array_writer, inst.dst_field, val, inst.type_code)
         }
     case .Double, .Float:
-        val, parse_ok := strconv.parse_f64(string(trimmed))
+        val, parse_ok := eng.dispatch.parse_f64(trimmed)
         if !parse_ok do return false
         if val == 0.0 && eng.config.zero_numerics_as_null {
             array_writer_write_null(array_writer, inst.dst_field)
@@ -123,7 +121,7 @@ parse_array_element_flat :: proc(
             }
         }
     case .Decimal:
-        val, parse_ok := decimal.parse_decimal_fast(trimmed, int(inst.precision), int(inst.scale), int(eng.config.decimal_rounding_mode))
+        val, parse_ok := eng.dispatch.parse_decimal(trimmed, int(inst.precision), int(inst.scale), int(eng.config.decimal_rounding_mode))
         if !parse_ok do return false
         if val == 0 && eng.config.zero_numerics_as_null {
             array_writer_write_null(array_writer, inst.dst_field)
@@ -278,7 +276,7 @@ parse_field_flat :: proc(
                 row_writer_write_int(writer, inst.dst_field, days)
             }
         } else {
-            val, parse_ok := parse_long_fast(trimmed)
+            val, parse_ok := eng.dispatch.parse_long(trimmed)
             if !parse_ok || !check_numeric_bounds(val, inst.type_code) do return false
             if val == 0 && eng.config.zero_numerics_as_null {
                 row_writer_write_null(writer, inst.dst_field)
@@ -296,7 +294,7 @@ parse_field_flat :: proc(
                 row_writer_write_long(writer, inst.dst_field, micros)
             }
         } else {
-            val, parse_ok := parse_long_fast(trimmed)
+            val, parse_ok := eng.dispatch.parse_long(trimmed)
             if !parse_ok || !check_numeric_bounds(val, inst.type_code) do return false
             if val == 0 && eng.config.zero_numerics_as_null {
                 row_writer_write_null(writer, inst.dst_field)
@@ -305,7 +303,7 @@ parse_field_flat :: proc(
             }
         }
     case .Byte, .Short, .Int, .Long:
-        val, parse_ok := parse_long_fast(trimmed)
+        val, parse_ok := eng.dispatch.parse_long(trimmed)
         if !parse_ok || !check_numeric_bounds(val, inst.type_code) do return false
         if val == 0 && eng.config.zero_numerics_as_null {
             row_writer_write_null(writer, inst.dst_field)
@@ -313,7 +311,7 @@ parse_field_flat :: proc(
             write_numeric_value(writer, inst.dst_field, val, inst.type_code)
         }
     case .Double, .Float:
-        val, parse_ok := strconv.parse_f64(string(trimmed))
+        val, parse_ok := eng.dispatch.parse_f64(trimmed)
         if !parse_ok do return false
         if val == 0.0 && eng.config.zero_numerics_as_null {
             row_writer_write_null(writer, inst.dst_field)
@@ -325,7 +323,7 @@ parse_field_flat :: proc(
             }
         }
     case .Decimal:
-        val, parse_ok := decimal.parse_decimal_fast(trimmed, int(inst.precision), int(inst.scale), int(eng.config.decimal_rounding_mode))
+        val, parse_ok := eng.dispatch.parse_decimal(trimmed, int(inst.precision), int(inst.scale), int(eng.config.decimal_rounding_mode))
         if !parse_ok do return false
         if val == 0 && eng.config.zero_numerics_as_null {
             row_writer_write_null(writer, inst.dst_field)
