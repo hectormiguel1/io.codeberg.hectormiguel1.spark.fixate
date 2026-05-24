@@ -49,6 +49,48 @@ char_search_avx2 :: proc(s: ^byte, c: u8, n: int) -> int {
     return -1
 }
 
+// AVX-512 implementation of the byte search: scans 64 bytes per iteration with a vector compare
+// and trailing-zero scan over the 64-bit lane mask, falling back to a scalar tail. Requires the
+// avx512f + avx512bw + avx512vl target features. avx512bw provides the byte-granular
+// compare; avx512vl is required because the 64-lane compare legalizes through 256-bit
+// masked compares (v32i1) which only exist with the vector-length extensions.
+//
+// Parameters:
+//   s: Pointer to the bytes to search.
+//   c: The byte to find.
+//   n: Number of bytes to scan.
+//
+// Returns:
+//   The index of the first match, or -1 if c is not present.
+//
+// Allocator behavior:
+//   This procedure does not allocate dynamic memory.
+@(enable_target_feature = "avx512f,avx512bw,avx512vl")
+char_search_avx512 :: proc(s: ^byte, c: u8, n: int) -> int {
+    i := 0
+    c_vec: simd.u8x64 = c
+
+    for i + 64 <= n {
+        slice := ([^]u8)(s)[i : i + 64]
+        chunk := simd.from_slice(simd.u8x64, slice)
+        cmp := simd.lanes_eq(chunk, c_vec)
+        mask := simd.extract_msbs(cmp)
+        val := transmute(u64)mask
+        if val != 0 {
+            return i + int(intrinsics.count_trailing_zeros(val))
+        }
+        i += 64
+    }
+
+    for i < n {
+        if ([^]u8)(s)[i] == c {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
 // 128-bit SIMD implementation of the byte search: scans 16 bytes per iteration with a vector
 // compare and trailing-zero scan, falling back to a scalar tail. Used on SSE2 (x86) and arm64.
 //
@@ -119,6 +161,9 @@ char_search_scalar :: proc(s: ^byte, c: u8, n: int) -> int {
 char_search_select :: proc() -> CharSearchProc {
     features := info.cpu_features()
     when ODIN_ARCH == .amd64 {
+        if .avx512f in features && .avx512bw in features && .avx512vl in features {
+            return char_search_avx512
+        }
         if .avx2 in features {
             return char_search_avx2
         }
@@ -147,7 +192,9 @@ char_search_select :: proc() -> CharSearchProc {
 //   This procedure does not allocate dynamic memory.
 char_search_dispatch :: proc(s: ^byte, c: u8, n: int) -> int {
     features := info.cpu_features()
-    if .avx2 in features {
+    if .avx512f in features && .avx512bw in features && .avx512vl in features {
+        return char_search_avx512(s, c, n)
+    } else if .avx2 in features {
         return char_search_avx2(s, c, n)
     } else {
         return char_search_simd128(s, c, n)

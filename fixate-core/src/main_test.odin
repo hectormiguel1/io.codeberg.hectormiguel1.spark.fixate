@@ -4,6 +4,7 @@ import "core:testing"
 import "core:fmt"
 import "core:mem"
 import "core:time"
+import "core:sys/info"
 
 import bp "./blueprint"
 import rb "./ring_buffer"
@@ -247,6 +248,18 @@ test_char_search :: proc(t: ^testing.T) {
     testing.expect(t, sh.char_search_avx2(raw_data(buf), 'z', 100) == -1, "AVX2: Expected -1")
     testing.expect(t, sh.char_search_simd128(raw_data(buf), 'z', 100) == -1, "SIMD128: Expected -1")
     testing.expect(t, sh.char_search_scalar(raw_data(buf), 'z', 100) == -1, "Scalar: Expected -1")
+
+    // AVX-512 path: only exercised on hosts that support it (the proc contains avx512
+    // instructions that would fault on a CPU without avx512f+avx512bw).
+    when ODIN_ARCH == .amd64 {
+        feats := info.cpu_features()
+        if .avx512f in feats && .avx512bw in feats && .avx512vl in feats {
+            testing.expect(t, sh.char_search_avx512(raw_data(buf), 'b', 100) == 5,  "AVX512: Expected 5")
+            testing.expect(t, sh.char_search_avx512(raw_data(buf), 'd', 100) == 45, "AVX512: Expected 45")
+            testing.expect(t, sh.char_search_avx512(raw_data(buf), 'e', 100) == 95, "AVX512: Expected 95")
+            testing.expect(t, sh.char_search_avx512(raw_data(buf), 'z', 100) == -1, "AVX512: Expected -1")
+        }
+    }
 }
 
 @test
