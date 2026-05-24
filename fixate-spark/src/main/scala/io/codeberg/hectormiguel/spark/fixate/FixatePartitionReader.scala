@@ -4,9 +4,6 @@ import java.lang.{Byte => JByte, Integer => JInteger, Long => JLong}
 import java.lang.foreign.{Arena, MemorySegment, ValueLayout}
 import java.lang.invoke.VarHandle
 import java.util
-import java.util.HashMap
-import java.util.concurrent.locks.LockSupport
-import org.apache.hadoop.fs.{FileSystem, Path}
 import org.apache.spark.SparkException
 import org.apache.spark.TaskContext
 import org.apache.spark.util.SerializableConfiguration
@@ -18,55 +15,51 @@ import org.apache.spark.sql.connector.metric.CustomTaskMetric
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.sources
 
+import io.codeberg.hectormiguel.spark.fixate.config._
+import io.codeberg.hectormiguel.spark.fixate.compiler._
+import io.codeberg.hectormiguel.spark.fixate.metric._
+import io.codeberg.hectormiguel.spark.fixate.jni._
+
 /**
- * Factory class for producing FixatePartitionReaders.
+ * Context parameters bundle for FixatePartitionReader constructor.
  */
-class FixatePartitionReaderFactory(
-    val originalSchema: StructType,
-    val prunedSchema: StructType, 
-    val options: util.Map[String, String],
-    val serializableConf: SerializableConfiguration,
-    val limitValue: Int,
-    val pushedFilters: Array[sources.Filter]
-) extends PartitionReaderFactory {
-  
-  override def createReader(partition: InputPartition): PartitionReader[InternalRow] = {
-    val p = partition.asInstanceOf[FixateInputPartition]
-    new FixatePartitionReader(p.path, originalSchema, prunedSchema, options, serializableConf, limitValue, pushedFilters)
-  }
-}
+case class FixateReaderContext(
+    filePath: String,
+    fileIndex: Int,
+    fileSize: Long,
+    originalSchema: StructType,
+    schema: StructType,
+    options: util.Map[String, String],
+    serializableConf: SerializableConfiguration,
+    limit: Int,
+    pushedFilters: Array[sources.Filter],
+    aggSpec: Option[io.codeberg.hectormiguel.spark.fixate.compiler.FixateAggSpec] = None
+)
 
 /**
  * A partition reader that bridges the Spark Catalyst engine and the native Odin fixed-width parser.
  *
- * @param filePath Path of the file to be read.
- * @param originalSchema The original, unpruned schema defined on the table.
- * @param schema The requested schema after column pruning.
- * @param options User options passed to the reader.
- * @param serializableConf Serializable Hadoop Configuration wrapper.
- * @param limit The limit of rows to read.
- * @param pushedFilters The filters pushed down by Spark.
+ * @param ctx The reader context parameters bundle.
  */
 class FixatePartitionReader(
-    val filePath: String,
-    val originalSchema: StructType,
-    val schema: StructType,
-    val options: util.Map[String, String],
-    val serializableConf: SerializableConfiguration,
-    val limit: Int,
-    val pushedFilters: Array[sources.Filter]
+    val ctx: FixateReaderContext
 ) extends PartitionReader[InternalRow] {
+
+  import ctx._
 
   private val arena: Arena = Arena.ofShared()
   private var engineHandle: MemorySegment = MemorySegment.NULL
-  private var readerThread: Thread = _
-  private var destroyRequested: Boolean = false
+  private val writePtrHandle: VarHandle = Layouts.RingBuffer1HeaderLayout.varHandle(java.lang.foreign.MemoryLayout.PathElement.groupElement("write_ptr"))
+  private val readPtrHandle: VarHandle = Layouts.RingBuffer1HeaderLayout.varHandle(java.lang.foreign.MemoryLayout.PathElement.groupElement("read_ptr"))
   private var currentInternalRow: InternalRow = _
   
   private var rb1Addr: MemorySegment = MemorySegment.NULL
   private var rb1Capacity: Long = 0
-  
-  private var outSizeSegment: MemorySegment = _
+  private val maxBatch: Int = FixateConstants.MAX_BATCH_SIZE
+  private var rowPtrsSegment: MemorySegment = _
+  private var rowSizesSegment: MemorySegment = _
+  private var batchIdx: Int = 0
+  private var batchSize: Int = 0
   private var metricsSegment: MemorySegment = _
   private var colCyclesSegment: MemorySegment = _
 
@@ -75,410 +68,130 @@ class FixatePartitionReader(
   private var trailerBlueprintSegment: MemorySegment = MemorySegment.NULL
   private var configSegment: MemorySegment = _
 
-  // Schema properties
-  private val fieldCount: Int = schema.fields.length
+  // In aggregate-pushdown mode the engine parses the full data layout but emits one
+  // partial-aggregate row per partition; output follows the partial schema while
+  // parsing/record-typing follows the data schema.
+  private val isAgg: Boolean = aggSpec.isDefined
+  private val dataSchema: StructType = if (isAgg) originalSchema else schema
+  private val outputSchema: StructType = aggSpec.map(_.partialSchema).getOrElse(schema)
+  private val fieldCount: Int = outputSchema.fields.length
+  private val reusableRow: UnsafeRow = new UnsafeRow(fieldCount)
   private var isClosed = false
-  private var ioBufferSize: Int = 524288
-
-  private var finalRb1FullStalls = 0L
-  private var finalRb1FullStallTimeNs = 0L
-  private var finalRb2FullStalls = 0L
-  private var finalRb2FullStallTimeNs = 0L
-  private var finalRb2EmptyStalls = 0L
-  private var finalRb2EmptyStallTimeNs = 0L
+  private val config = FixateReaderConfig.parse(options, dataSchema)
   private var recordsEmitted = 0L
 
-  // Initialization sequence
-  compileSchema()
-  parseConfig()
-  initializeNativeEngine()
-  startBackgroundReader()
+  private var backgroundReader: FixateBackgroundReader = _
+  private var telemetryLogger: FixateTelemetryLogger = _
+  private var fsStats: org.apache.hadoop.fs.FileSystem.Statistics = _
 
-  // Register TaskContext completion listener to prevent native memory leaks
+  validateCompression()
+  setupBlueprintsAndConfig()
+  initializeNativeEngine()
+  setupAggregates()
+  startBackgroundReader()
+  InputFileBlockHolderAccessor.set(filePath, 0L, -1L)
+  initializeFileSystemStatistics()
+
   val taskContext = TaskContext.get()
   if (taskContext != null) {
     taskContext.addTaskCompletionListener[Unit](_ => close())
   }
 
   /**
-   * Recursively compiles a Spark DataType into an off-heap FieldDefinition tree structure.
+   * Sets up blueprint schema segments and allocates the engine configuration structure.
    */
-  private def compileDataType(dataType: DataType, offset: Int, length: Int, parentSchema: Option[StructType], metadata: Metadata, arena: Arena): MemorySegment = {
-    val fieldSeg = arena.allocate(Layouts.FieldDefinitionLayout)
-    
-    dataType match {
-      case BooleanType =>
-        fieldSeg.set(ValueLayout.JAVA_BYTE, 0, 6.toByte)
-        fieldSeg.set(ValueLayout.JAVA_INT, 4, offset)
-        fieldSeg.set(ValueLayout.JAVA_INT, 8, length)
-        
-        val trueValueStr = if (metadata != null && metadata.contains("true_value")) {
-          metadata.getString("true_value")
-        } else {
-          ""
-        }
-        
-        if (trueValueStr.nonEmpty) {
-          val bytes = trueValueStr.getBytes("UTF-8")
-          val strSeg = arena.allocate(ValueLayout.JAVA_BYTE.byteSize() * bytes.length, 1)
-          MemorySegment.copy(MemorySegment.ofArray(bytes), 0L, strSeg, 0L, bytes.length)
-          fieldSeg.set(ValueLayout.ADDRESS, 48, strSeg)
-          fieldSeg.set(ValueLayout.JAVA_INT, 56, bytes.length)
-        } else {
-          fieldSeg.set(ValueLayout.ADDRESS, 48, MemorySegment.NULL)
-          fieldSeg.set(ValueLayout.JAVA_INT, 56, 0)
-        }
+  private def setupBlueprintsAndConfig(): Unit = {
+    // Normal reads compile the pruned layout against the original schema's offsets.
+    // Aggregate mode parses the full data layout (its offsets feed the agg src offsets).
+    val (layoutSchema, refSchema) = if (isAgg) (dataSchema, dataSchema) else (schema, originalSchema)
+    val compiled = FixateSchemaCompiler.compileSchema(layoutSchema, refSchema, options, arena)
+    blueprintSegment = compiled._1
+    headerBlueprintSegment = compiled._2
+    trailerBlueprintSegment = compiled._3
 
-      case StringType =>
-        fieldSeg.set(ValueLayout.JAVA_BYTE, 0, 0.toByte)
-        fieldSeg.set(ValueLayout.JAVA_INT, 4, offset)
-        fieldSeg.set(ValueLayout.JAVA_INT, 8, length)
-
-      case IntegerType =>
-        fieldSeg.set(ValueLayout.JAVA_BYTE, 0, 1.toByte)
-        fieldSeg.set(ValueLayout.JAVA_INT, 4, offset)
-        fieldSeg.set(ValueLayout.JAVA_INT, 8, length)
-
-      case LongType =>
-        fieldSeg.set(ValueLayout.JAVA_BYTE, 0, 2.toByte)
-        fieldSeg.set(ValueLayout.JAVA_INT, 4, offset)
-        fieldSeg.set(ValueLayout.JAVA_INT, 8, length)
-
-      case dt: DecimalType =>
-        fieldSeg.set(ValueLayout.JAVA_BYTE, 0, 5.toByte)
-        fieldSeg.set(ValueLayout.JAVA_BYTE, 1, dt.precision.toByte)
-        fieldSeg.set(ValueLayout.JAVA_BYTE, 2, dt.scale.toByte)
-        fieldSeg.set(ValueLayout.JAVA_INT, 4, offset)
-        fieldSeg.set(ValueLayout.JAVA_INT, 8, length)
-
-      case st: StructType =>
-        fieldSeg.set(ValueLayout.JAVA_BYTE, 0, 3.toByte)
-        fieldSeg.set(ValueLayout.JAVA_INT, 4, offset)
-        fieldSeg.set(ValueLayout.JAVA_INT, 8, length)
-        
-        val nestedFieldsSeg = arena.allocate(Layouts.FieldDefinitionLayout.byteSize() * st.fields.length, 8)
-        
-        val originalFieldsMap = {
-          val map = new HashMap[String, (Int, Int)]()
-          val refSchema = parentSchema.getOrElse(st)
-          var currentOffset = 0
-          for (i <- 0 until refSchema.fields.length) {
-            val field = refSchema.fields(i)
-            val metadata = field.metadata
-            val len = if (metadata.contains("length")) {
-              metadata.getLong("length").toInt
-            } else {
-              options.getOrDefault(s"col.${field.name}.length", "0").toInt
-            }
-            val off = if (metadata.contains("offset")) {
-              metadata.getLong("offset").toInt
-            } else {
-              currentOffset
-            }
-            map.put(field.name, (off, len))
-            currentOffset = off + len
-          }
-          map
-        }
-        
-        for (i <- 0 until st.fields.length) {
-          val child = st.fields(i)
-          val (childOffset, childLength) = if (originalFieldsMap.containsKey(child.name)) {
-            originalFieldsMap.get(child.name)
-          } else {
-            (0, 0)
-          }
-          
-          val childParentSchema = child.dataType match {
-            case childStruct: StructType if parentSchema.isDefined =>
-              parentSchema.get.fields.find(_.name == child.name).map(_.dataType.asInstanceOf[StructType])
-            case _ => None
-          }
-          
-          val childSeg = compileDataType(child.dataType, childOffset, childLength, childParentSchema, child.metadata, arena)
-          MemorySegment.copy(childSeg, 0L, nestedFieldsSeg, i * Layouts.FieldDefinitionLayout.byteSize(), Layouts.FieldDefinitionLayout.byteSize())
-        }
-        
-        fieldSeg.set(ValueLayout.ADDRESS, 16, nestedFieldsSeg)
-        fieldSeg.set(ValueLayout.JAVA_INT, 24, st.fields.length)
-
-      case at: ArrayType =>
-        fieldSeg.set(ValueLayout.JAVA_BYTE, 0, 4.toByte)
-        fieldSeg.set(ValueLayout.JAVA_INT, 4, offset)
-        fieldSeg.set(ValueLayout.JAVA_INT, 8, length)
-        
-        val elementCount = if (metadata.contains("array_count")) {
-          metadata.getLong("array_count").toInt
-        } else {
-          options.getOrDefault("array_count", "0").toInt
-        }
-        val elementLength = if (metadata.contains("element_length")) {
-          metadata.getLong("element_length").toInt
-        } else {
-          options.getOrDefault("element_length", "0").toInt
-        }
-        
-        val elementSeg = compileDataType(at.elementType, 0, elementLength, None, Metadata.empty, arena)
-        
-        fieldSeg.set(ValueLayout.ADDRESS, 32, elementSeg)
-        fieldSeg.set(ValueLayout.JAVA_INT, 40, elementCount)
-
-      case other =>
-        throw new UnsupportedOperationException(s"Unsupported type $other for fixed-width parsing")
-    }
-    
-    fieldSeg
-  }
-
-  /**
-   * Compiles the main, header, and trailer schemas.
-   */
-  private def compileSchema(): Unit = {
-    // Compile main blueprint
-    blueprintSegment = compileDataType(schema, 0, 0, Some(originalSchema), Metadata.empty, arena)
-
-    // Check and compile header blueprint
-    val headerFieldIdx = schema.fieldNames.indexOf("header")
-    if (headerFieldIdx >= 0 && schema.fields(headerFieldIdx).dataType.isInstanceOf[StructType]) {
-      val headerField = schema.fields(headerFieldIdx)
-      val headerSchema = headerField.dataType.asInstanceOf[StructType]
-      val offset = if (headerField.metadata.contains("offset")) headerField.metadata.getLong("offset").toInt else 0
-      val length = if (headerField.metadata.contains("length")) headerField.metadata.getLong("length").toInt else 0
-      headerBlueprintSegment = compileDataType(headerSchema, offset, length, None, Metadata.empty, arena)
-    }
-
-    // Check and compile trailer blueprint
-    val trailerFieldIdx = schema.fieldNames.indexOf("trailer")
-    if (trailerFieldIdx >= 0 && schema.fields(trailerFieldIdx).dataType.isInstanceOf[StructType]) {
-      val trailerField = schema.fields(trailerFieldIdx)
-      val trailerSchema = trailerField.dataType.asInstanceOf[StructType]
-      val offset = if (trailerField.metadata.contains("offset")) trailerField.metadata.getLong("offset").toInt else 0
-      val length = if (trailerField.metadata.contains("length")) trailerField.metadata.getLong("length").toInt else 0
-      trailerBlueprintSegment = compileDataType(trailerSchema, offset, length, None, Metadata.empty, arena)
-    }
-  }
-
-  /**
-   * Parses and structures configurations, including header/trailer column redirections
-   * and record type indicators.
-   */
-  private def parseConfig(): Unit = {
-    ioBufferSize = try {
-      val raw = options.getOrDefault("io_buffer_size", "524288")
-      val size = raw.toInt
-      if (size <= 0) 524288 else size
-    } catch {
-      case _: NumberFormatException => 524288
-    }
-
-    val mode: Byte = options.getOrDefault("mode", "FAILFAST").toUpperCase match {
-      case "FAILFAST"      => 0.toByte
-      case "PERMISSIVE"    => 1.toByte
-      case "DROPMALFORMED" => 2.toByte
-      case _               => 0.toByte
-    }
-    val blankAsNull: Boolean = options.getOrDefault("blankasnull", "true").toBoolean
-    val zeroNumericsAsNull: Boolean = options.getOrDefault("zeronumericsasnull", "false").toBoolean
-    val encoding: Byte = options.getOrDefault("encoding", "UTF-8").toUpperCase match {
-      case "UTF-8" | "UTF8" => 0.toByte
-      case "US-ASCII" | "ASCII" => 1.toByte
-      case "ISO-8859-1" | "ISO-8859-15" | "ISO88591" | "LATIN1" => 2.toByte
-      case _ => 0.toByte
-    }
-
-    val nullGuardStr: String = options.getOrDefault("nullguard", "")
-    val nullGuardPtr: MemorySegment = if (nullGuardStr.nonEmpty) {
-      val bytes = nullGuardStr.getBytes("UTF-8")
+    val nullGuardPtr = if (config.nullGuardStr.nonEmpty) {
+      val bytes = config.nullGuardStr.getBytes("UTF-8")
       val seg = arena.allocate(ValueLayout.JAVA_BYTE.byteSize() * bytes.length, ValueLayout.JAVA_BYTE.byteAlignment())
       MemorySegment.copy(MemorySegment.ofArray(bytes), 0L, seg, 0L, bytes.length)
       seg
     } else {
       MemorySegment.NULL
     }
-    val nullGuardLen: Long = if (nullGuardStr.nonEmpty) {
-      nullGuardStr.getBytes("UTF-8").length.toLong
-    } else {
-      0L
-    }
-
-    val corruptColName: String = options.getOrDefault("columnnameofcorruptrecord", "_corrupt_record")
-    val corruptFieldIdx: Int = schema.fieldNames.indexOf(corruptColName)
-    val recordLength: Long = options.getOrDefault("recordlength", "0").toLong
-    val skipHeaderLines: Int = options.getOrDefault("skipheaderlines", "0").toInt
-    val skipTrailerLines: Int = options.getOrDefault("skiptrailerlines", "0").toInt
-
-    val headerFieldIdx: Int = schema.fieldNames.indexOf("header")
-    val trailerFieldIdx: Int = schema.fieldNames.indexOf("trailer")
-
-    val recordTypeColName: String = options.getOrDefault("recordtypecolumn", "record_type")
-    val recordTypeColIdx: Int = schema.fieldNames.indexOf(recordTypeColName)
-
-    val headerIndicator: Byte = options.getOrDefault("headerindicator", "H").getBytes("UTF-8").headOption.getOrElse('H'.toByte)
-    val trailerIndicator: Byte = options.getOrDefault("trailerindicator", "T").getBytes("UTF-8").headOption.getOrElse('T'.toByte)
-    val dataIndicator: Byte = options.getOrDefault("dataindicator", "D").getBytes("UTF-8").headOption.getOrElse('D'.toByte)
+    val nullGuardLen = if (config.nullGuardStr.nonEmpty) config.nullGuardStr.getBytes("UTF-8").length.toLong else 0L
 
     configSegment = arena.allocate(Layouts.EngineConfigLayout)
-    configSegment.set(ValueLayout.JAVA_BYTE, 0, mode)
-    configSegment.set(ValueLayout.JAVA_BOOLEAN, 1, blankAsNull)
-    configSegment.set(ValueLayout.JAVA_BOOLEAN, 2, zeroNumericsAsNull)
-    configSegment.set(ValueLayout.JAVA_BYTE, 3, encoding)
+    configSegment.set(ValueLayout.JAVA_BYTE, 0, config.mode)
+    configSegment.set(ValueLayout.JAVA_BOOLEAN, 1, config.blankAsNull)
+    configSegment.set(ValueLayout.JAVA_BOOLEAN, 2, config.zeroNumericsAsNull)
+    configSegment.set(ValueLayout.JAVA_BYTE, 3, config.encoding)
+    configSegment.set(ValueLayout.JAVA_BYTE, 4, config.decimalRoundingMode)
+    configSegment.set(ValueLayout.JAVA_BOOLEAN, 5, config.preTouchArena)
+    configSegment.set(ValueLayout.JAVA_BOOLEAN, 6, config.compressed)
     configSegment.set(ValueLayout.ADDRESS, 8, nullGuardPtr)
     configSegment.set(ValueLayout.JAVA_LONG, 16, nullGuardLen)
-    configSegment.set(ValueLayout.JAVA_INT, 24, corruptFieldIdx)
-    configSegment.set(ValueLayout.JAVA_LONG, 32, recordLength)
-    configSegment.set(ValueLayout.JAVA_INT, 40, skipHeaderLines)
-    configSegment.set(ValueLayout.JAVA_INT, 44, skipTrailerLines)
-    configSegment.set(ValueLayout.JAVA_INT, 48, headerFieldIdx)
-    configSegment.set(ValueLayout.JAVA_INT, 52, trailerFieldIdx)
-    configSegment.set(ValueLayout.JAVA_INT, 56, recordTypeColIdx)
-    configSegment.set(ValueLayout.JAVA_BYTE, 60, headerIndicator)
-    configSegment.set(ValueLayout.JAVA_BYTE, 61, trailerIndicator)
-    configSegment.set(ValueLayout.JAVA_BYTE, 62, dataIndicator)
-  }
-
-  case class PushedFilter(
-    fieldIdx: Int,
-    typeCode: Byte,
-    op: Byte,
-    valInt: Int,
-    valLong: Long,
-    valStr: String
-  )
-
-  private def parsePushedFilters(): Array[PushedFilter] = {
-    if (pushedFilters == null) return Array.empty
-    
-    pushedFilters.flatMap {
-      case sources.EqualTo(attr, value) =>
-        buildPushedFilter(attr, 0.toByte, value)
-      case sources.LessThan(attr, value) =>
-        buildPushedFilter(attr, 1.toByte, value)
-      case sources.LessThanOrEqual(attr, value) =>
-        buildPushedFilter(attr, 2.toByte, value)
-      case sources.GreaterThan(attr, value) =>
-        buildPushedFilter(attr, 3.toByte, value)
-      case sources.GreaterThanOrEqual(attr, value) =>
-        buildPushedFilter(attr, 4.toByte, value)
-      case _ =>
-        None
-    }
-  }
-
-  private def buildPushedFilter(attr: String, op: Byte, value: Any): Option[PushedFilter] = {
-    val fieldIdx = schema.fieldNames.indexOf(attr)
-    if (fieldIdx < 0) return None
-    
-    val dataType = schema.fields(fieldIdx).dataType
-    dataType match {
-      case StringType =>
-        Some(PushedFilter(fieldIdx, 0.toByte, op, 0, 0L, if (value != null) value.toString else ""))
-      case IntegerType =>
-        val intVal = value match {
-          case n: Number => n.intValue()
-          case s: String => s.toInt
-          case _ => 0
-        }
-        Some(PushedFilter(fieldIdx, 1.toByte, op, intVal, 0L, null))
-      case LongType =>
-        val longVal = value match {
-          case n: Number => n.longValue()
-          case s: String => s.toLong
-          case _ => 0L
-        }
-        Some(PushedFilter(fieldIdx, 2.toByte, op, 0, longVal, null))
-      case _ =>
-        None
-    }
+    configSegment.set(ValueLayout.JAVA_INT, 24, config.corruptFieldIdx)
+    configSegment.set(ValueLayout.JAVA_LONG, 32, config.recordLength)
+    configSegment.set(ValueLayout.JAVA_INT, 40, config.skipHeaderLines)
+    configSegment.set(ValueLayout.JAVA_INT, 44, config.skipTrailerLines)
+    configSegment.set(ValueLayout.JAVA_INT, 48, config.headerFieldIdx)
+    configSegment.set(ValueLayout.JAVA_INT, 52, config.trailerFieldIdx)
+    configSegment.set(ValueLayout.JAVA_INT, 56, config.recordTypeColIdx)
+    configSegment.set(ValueLayout.JAVA_BYTE, 60, config.headerIndicator)
+    configSegment.set(ValueLayout.JAVA_BYTE, 61, config.trailerIndicator)
+    configSegment.set(ValueLayout.JAVA_BYTE, 62, config.dataIndicator)
   }
 
   /**
-   * Instantiates the native C parser engine and sets up direct memory mappings.
+   * Allocates an off-heap segment mapping pushed filters to native filter definitions.
+   *
+   * @param pushedFiltersList The parsed pushed filter sequence.
+   * @param arena The Panama Arena.
+   * @return A MemorySegment containing filter definitions.
    */
-  private def initializeNativeEngine(): Unit = {
-    val poolCapacity: Int = try {
-      val raw = options.getOrDefault("rb2_slots", "1024")
-      val cap = raw.toLong
-      if (cap <= 0 || cap > Int.MaxValue) {
-        throw new IllegalArgumentException(s"Invalid 'rb2_slots' configuration: $cap. Must be between 1 and ${Int.MaxValue}.")
-      }
-      cap.toInt
-    } catch {
-      case _: NumberFormatException =>
-        throw new IllegalArgumentException(s"Invalid 'rb2_slots' configuration: ${options.getOrDefault("rb2_slots", "")}. Must be a valid integer.")
-      case e: IllegalArgumentException => throw e
-    }
-
-    val rb1Size: Long = try {
-      val raw = options.getOrDefault("rb1_size", "65536")
-      val size = raw.toLong
-      if (size <= 0) {
-        throw new IllegalArgumentException(s"Invalid 'rb1_size' configuration: $size. Must be positive.")
-      }
-      size
-    } catch {
-      case _: NumberFormatException =>
-        throw new IllegalArgumentException(s"Invalid 'rb1_size' configuration: ${options.getOrDefault("rb1_size", "")}. Must be a valid long integer.")
-      case e: IllegalArgumentException => throw e
-    }
-
-    val rb2Slots: Long = poolCapacity.toLong
-    val delimiter: Byte = options
-      .getOrDefault("linedelimiter", "\n")
-      .getBytes("UTF-8")
-      .headOption
-      .getOrElse('\n'.toByte)
-
-    val pushedFiltersList = parsePushedFilters()
+  private def allocateFiltersSegment(pushedFiltersList: Array[PushedFilter], arena: Arena): MemorySegment = {
     val filterCount = pushedFiltersList.length
-    val filtersSegment = if (filterCount > 0) {
-      val seg = arena.allocate(Layouts.FilterDefinitionLayout.byteSize() * filterCount, 8)
-      for (i <- 0 until filterCount) {
-        val f = pushedFiltersList(i)
-        val offset = i * Layouts.FilterDefinitionLayout.byteSize()
-        seg.set(ValueLayout.JAVA_INT, offset + 0, f.fieldIdx)
-        seg.set(ValueLayout.JAVA_BYTE, offset + 4, f.typeCode)
-        seg.set(ValueLayout.JAVA_BYTE, offset + 5, f.op)
-        seg.set(ValueLayout.JAVA_INT, offset + 8, f.valInt)
-        seg.set(ValueLayout.JAVA_LONG, offset + 16, f.valLong)
-        
-        if (f.valStr != null) {
-          val bytes = f.valStr.getBytes("UTF-8")
-          val strSeg = arena.allocate(ValueLayout.JAVA_BYTE.byteSize() * bytes.length, 1)
-          MemorySegment.copy(MemorySegment.ofArray(bytes), 0L, strSeg, 0L, bytes.length)
-          seg.set(ValueLayout.ADDRESS, offset + 24, strSeg)
-          seg.set(ValueLayout.JAVA_INT, offset + 32, bytes.length)
-        } else {
-          seg.set(ValueLayout.ADDRESS, offset + 24, MemorySegment.NULL)
-          seg.set(ValueLayout.JAVA_INT, offset + 32, 0)
-        }
+    if (filterCount <= 0) return MemorySegment.NULL
+    
+    val seg = arena.allocate(Layouts.FilterDefinitionLayout.byteSize() * filterCount, 8)
+    for (i <- 0 until filterCount) {
+      val f = pushedFiltersList(i)
+      val offset = i * Layouts.FilterDefinitionLayout.byteSize()
+      seg.set(ValueLayout.JAVA_INT, offset + 0, f.fieldIdx)
+      seg.set(ValueLayout.JAVA_BYTE, offset + 4, f.typeCode)
+      seg.set(ValueLayout.JAVA_BYTE, offset + 5, f.op)
+      seg.set(ValueLayout.JAVA_INT, offset + 8, f.valInt)
+      seg.set(ValueLayout.JAVA_LONG, offset + 16, f.valLong)
+      
+      if (f.valStr != null) {
+        val bytes = f.valStr.getBytes("UTF-8")
+        val strSeg = arena.allocate(ValueLayout.JAVA_BYTE.byteSize() * bytes.length, 1)
+        MemorySegment.copy(MemorySegment.ofArray(bytes), 0L, strSeg, 0L, bytes.length)
+        seg.set(ValueLayout.ADDRESS, offset + 24, strSeg)
+        seg.set(ValueLayout.JAVA_INT, offset + 32, bytes.length)
+      } else {
+        seg.set(ValueLayout.ADDRESS, offset + 24, MemorySegment.NULL)
+        seg.set(ValueLayout.JAVA_INT, offset + 32, 0)
       }
-      seg
-    } else {
-      MemorySegment.NULL
+      // Self-describing source location (original-schema offsets) so the native filter
+      // works even when the column is pruned from the output blueprint.
+      seg.set(ValueLayout.JAVA_INT, offset + 36, f.srcOffset)
+      seg.set(ValueLayout.JAVA_INT, offset + 40, f.srcLength)
     }
+    seg
+  }
 
-    val requiredMemorySize = NativeLibLoader.fixate_get_required_memory_size
-      .invoke(
-        blueprintSegment,
-        headerBlueprintSegment,
-        trailerBlueprintSegment,
-        configSegment,
-        JInteger.valueOf(poolCapacity),
-        JLong.valueOf(rb1Size.toLong),
-        JLong.valueOf(rb2Slots.toLong),
-        JInteger.valueOf(limit),
-        JInteger.valueOf(filterCount),
-        filtersSegment
-      )
-      .asInstanceOf[Long]
-
+  /**
+   * Validates that the requested native parser memory footprint fits inside JVM limits.
+   *
+   * @param requiredMemorySize The estimated native memory requirement in bytes.
+   */
+  private def checkMemoryLimit(requiredMemorySize: Long): Unit = {
     val executorMemory = {
       val sparkMem = Option(org.apache.spark.SparkEnv.get)
         .flatMap(env => scala.util.Try(env.conf.getSizeAsBytes("spark.executor.memory")).toOption)
         .getOrElse(0L)
       if (sparkMem > 0) sparkMem else Runtime.getRuntime.maxMemory()
     }
-
     if (requiredMemorySize > executorMemory) {
       throw new IllegalArgumentException(
         s"Required off-heap memory for ring buffers ($requiredMemorySize bytes) " +
@@ -486,308 +199,312 @@ class FixatePartitionReader(
         s"Please reduce 'rb1_size' or 'rb2_slots', or increase 'spark.executor.memory'."
       )
     }
+  }
 
-    val nativeArenaSegment = arena.allocate(requiredMemorySize, 64)
-
-    engineHandle = NativeLibLoader.fixate_initialize
-      .invoke(
-        blueprintSegment,
-        headerBlueprintSegment,
-        trailerBlueprintSegment,
-        configSegment,
-        JInteger.valueOf(poolCapacity),
-        JLong.valueOf(rb1Size.toLong),
-        JLong.valueOf(rb2Slots.toLong),
-        JByte.valueOf(delimiter),
-        nativeArenaSegment,
-        JLong.valueOf(requiredMemorySize),
-        JInteger.valueOf(limit),
-        JInteger.valueOf(filterCount),
-        filtersSegment
-      )
-      .asInstanceOf[MemorySegment]
-
-    if (engineHandle == null || engineHandle.address() == 0) {
-      throw new RuntimeException("Failed to initialize native Fixate engine instance")
-    }
-
-    val rb1RawAddr = NativeLibLoader.fixate_get_raw_buffer_address
-      .invoke(engineHandle)
-      .asInstanceOf[MemorySegment]
+  /**
+   * Resolves the start address and capacity bounds of Ring Buffer 1.
+   *
+   * @param rb1RawAddr Address pointer returned by the native engine.
+   */
+  private def setupRingBuffer1(rb1RawAddr: MemorySegment): Unit = {
     val rb1HeaderSize = Layouts.RingBuffer1HeaderLayout.byteSize()
     val rb1Header = rb1RawAddr.reinterpret(rb1HeaderSize)
     rb1Capacity = rb1Header.get(ValueLayout.JAVA_LONG, 0)
     rb1Addr = rb1RawAddr.reinterpret(rb1HeaderSize + rb1Capacity)
+  }
 
-    outSizeSegment = arena.allocate(ValueLayout.JAVA_INT)
+  /**
+   * Invokes downcall to compute native memory sizing.
+   *
+   * @param filterCount Count of pushed filters.
+   * @param filtersSegment The filter definition memory segment.
+   * @return Required memory size in bytes.
+   */
+  private def getRequiredMemory(filterCount: Int, filtersSegment: MemorySegment): Long = {
+    NativeLibLoader.fixate_get_required_memory_size.invoke(
+      blueprintSegment, headerBlueprintSegment, trailerBlueprintSegment, configSegment,
+      JInteger.valueOf(config.rb2Slots), JLong.valueOf(config.rb1Size), JLong.valueOf(config.rb2Slots.toLong),
+      JInteger.valueOf(limit), JInteger.valueOf(filterCount), filtersSegment
+    ).asInstanceOf[Long]
+  }
+
+  /**
+   * Invokes downcall to initialize the native Odin engine.
+   *
+   * @param filterCount Count of pushed filters.
+   * @param filtersSegment The filter definition memory segment.
+   * @param nativeArenaSegment The allocated off-heap memory region segment.
+   * @param requiredMemorySize Pre-calculated total memory size.
+   * @return Pointer to initialized engine instance.
+   */
+  private def callFixateInitialize(filterCount: Int, filtersSegment: MemorySegment, nativeArenaSegment: MemorySegment, requiredMemorySize: Long): MemorySegment = {
+    NativeLibLoader.fixate_initialize.invoke(
+      blueprintSegment, headerBlueprintSegment, trailerBlueprintSegment, configSegment,
+      JInteger.valueOf(config.rb2Slots), JLong.valueOf(config.rb1Size), JLong.valueOf(config.rb2Slots.toLong),
+      JByte.valueOf(config.lineDelimiter), nativeArenaSegment, JLong.valueOf(requiredMemorySize),
+      JInteger.valueOf(limit), JInteger.valueOf(filterCount), filtersSegment
+    ).asInstanceOf[MemorySegment]
+  }
+
+  /**
+   * Initializes the native parser engine downcall setup.
+   */
+  private def initializeNativeEngine(): Unit = {
+    // Compile filters against the ORIGINAL schema (not the pruned one) so a filter on a
+    // column excluded from the projection still resolves its byte offset/length.
+    val pushedFiltersList = FixateFilterCompiler.compileFilters(pushedFilters, originalSchema, options)
+    val filtersSegment = allocateFiltersSegment(pushedFiltersList, arena)
+    val reqMem = getRequiredMemory(pushedFiltersList.length, filtersSegment)
+    
+    checkMemoryLimit(reqMem)
+    
+    val nativeArenaSegment = arena.allocate(reqMem, 64)
+    engineHandle = callFixateInitialize(pushedFiltersList.length, filtersSegment, nativeArenaSegment, reqMem)
+    
+    if (engineHandle == null || engineHandle.address() == 0) {
+      throw new RuntimeException("Failed to initialize native Fixate engine instance")
+    }
+    
+    setupRingBuffer1(NativeLibLoader.fixate_get_raw_buffer_address.invoke(engineHandle).asInstanceOf[MemorySegment])
+    rowPtrsSegment = arena.allocate(ValueLayout.JAVA_LONG.byteSize() * maxBatch, 8)
+    rowSizesSegment = arena.allocate(ValueLayout.JAVA_INT.byteSize() * maxBatch, 4)
     metricsSegment = arena.allocate(48, 8)
-    colCyclesSegment = arena.allocate(fieldCount * 8, 8)
+    // fixate_get_column_cycles writes one u64 per BLUEPRINT (data-schema) column, which
+    // in aggregate mode differs from the output (partial) schema. Size to the data schema
+    // to avoid an off-heap buffer overflow, and report column cycles against it.
+    val cycleColCount = dataSchema.fields.length
+    colCyclesSegment = arena.allocate(cycleColCount.toLong * 8, 8)
+
+    telemetryLogger = new FixateTelemetryLogger(
+      filePath, engineHandle, metricsSegment, colCyclesSegment, dataSchema, cycleColCount, rb1Addr
+    )
   }
 
   /**
-   * Spawns Thread 1 as a background daemon thread that reads raw byte chunks 
-   * from the target Hadoop FileSystem path and pushes them into Ring Buffer 1.
+   * In aggregate-pushdown mode, encodes the aggregate definitions into an off-heap
+   * 32-byte-per-entry array (matching the native FixateAggDef #packed layout) and
+   * registers them with the engine, switching it into native aggregate mode. Any
+   * per-column null sentinel is written to its own arena segment and referenced by
+   * pointer, mirroring the blueprint's null_value handling.
    */
-  private def startBackgroundReader(): Unit = {
-    val hadoopConf = serializableConf.value
-
-    readerThread = new Thread(new Runnable {
-      override def run(): Unit = {
-        try {
-          val fs = FileSystem.get(hadoopConf)
-          val path = new Path(filePath)
-          val inputStream = fs.open(path)
-          
-          val tempBuffer = new Array[Byte](ioBufferSize) // Configurable heap read buffer
-          var fileEof = false
-          
-          val inputMetrics = if (taskContext != null) taskContext.taskMetrics().inputMetrics else null
-          
-          while (!fileEof && !destroyRequested) {
-            val bytesRead = inputStream.read(tempBuffer)
-            if (bytesRead == -1) {
-              fileEof = true
-            } else {
-              if (inputMetrics != null) {
-                org.apache.spark.sql.connector.read.fixate.InputMetricsAccessor.incBytesRead(inputMetrics, bytesRead)
-              }
-              pushChunksToRingBuffer(tempBuffer, bytesRead)
-            }
-          }
-          inputStream.close()
-        } catch {
-          case _: InterruptedException => // normal shutdown
-          case e: Exception => e.printStackTrace()
-        } finally {
-          signalEofToNative()
+  private def setupAggregates(): Unit = {
+    aggSpec.foreach { spec =>
+      val n = spec.defs.length
+      val seg = arena.allocate(32L * n, 8)
+      for (i <- 0 until n) {
+        val d = spec.defs(i)
+        val base = i * 32L
+        seg.set(ValueLayout.JAVA_BYTE, base + 0, d.op)
+        seg.set(ValueLayout.JAVA_BYTE, base + 1, d.typeCode)
+        seg.set(ValueLayout.JAVA_BYTE, base + 2, d.precision)
+        seg.set(ValueLayout.JAVA_BYTE, base + 3, d.scale)
+        seg.set(ValueLayout.JAVA_INT, base + 4, d.srcOffset)
+        seg.set(ValueLayout.JAVA_INT, base + 8, d.srcLength)
+        d.nullValue.filter(_.nonEmpty) match {
+          case Some(sentinel) =>
+            val bytes = sentinel.getBytes("UTF-8")
+            val nvSeg = arena.allocate(bytes.length.toLong)
+            MemorySegment.copy(bytes, 0, nvSeg, ValueLayout.JAVA_BYTE, 0L, bytes.length)
+            seg.set(ValueLayout.JAVA_INT, base + 12, bytes.length)
+            seg.set(ValueLayout.ADDRESS, base + 16, nvSeg)
+          case None =>
+            seg.set(ValueLayout.JAVA_INT, base + 12, 0)
+            seg.set(ValueLayout.ADDRESS, base + 16, MemorySegment.NULL)
         }
+        seg.set(ValueLayout.JAVA_LONG, base + 24, 0L)
       }
-    })
-    readerThread.setName(s"fixate-reader-$filePath")
-    readerThread.setDaemon(true)
-    readerThread.start()
-  }
-
-  /**
-   * Pushes raw buffer chunks into Ring Buffer 1, applying backpressure 
-   * by parking the thread if the ring buffer runs out of capacity.
-   */
-  private def pushChunksToRingBuffer(tempBuffer: Array[Byte], bytesRead: Int): Unit = {
-    val rb1HeaderSize = Layouts.RingBuffer1HeaderLayout.byteSize()
-    val rb1DataSegment = rb1Addr.asSlice(rb1HeaderSize, rb1Capacity)
-    var bytesWritten = 0
-    while (bytesWritten < bytesRead && !destroyRequested) {
-      val writePtr = rb1Addr.get(ValueLayout.JAVA_LONG, 8)
-      val readPtr = rb1Addr.get(ValueLayout.JAVA_LONG, 16)
-      var space = rb1Capacity - (writePtr - readPtr)
-      
-      if (space == 0) {
-        val startTime = System.nanoTime()
-        val currentCount = rb1Addr.get(ValueLayout.JAVA_LONG, 32)
-        rb1Addr.set(ValueLayout.JAVA_LONG, 32, currentCount + 1)
-        
-        while (space == 0 && !destroyRequested) {
-          LockSupport.parkNanos(100000) // 100 microseconds
-          val w = rb1Addr.get(ValueLayout.JAVA_LONG, 8)
-          val r = rb1Addr.get(ValueLayout.JAVA_LONG, 16)
-          space = rb1Capacity - (w - r)
-        }
-        
-        val duration = System.nanoTime() - startTime
-        val currentTime = rb1Addr.get(ValueLayout.JAVA_LONG, 40)
-        rb1Addr.set(ValueLayout.JAVA_LONG, 40, currentTime + duration)
-      }
-      
-      if (space > 0 && !destroyRequested) {
-        val toWrite = Math.min(space, bytesRead - bytesWritten).toInt
-        val writeIdx = (writePtr % rb1Capacity).toInt
-        val firstPart = Math.min(toWrite, rb1Capacity.toInt - writeIdx)
-
-        MemorySegment.copy(
-          MemorySegment.ofArray(tempBuffer), bytesWritten,
-          rb1DataSegment, writeIdx, firstPart
-        )
-        if (toWrite > firstPart) {
-          MemorySegment.copy(
-            MemorySegment.ofArray(tempBuffer), bytesWritten + firstPart,
-            rb1DataSegment, 0, toWrite - firstPart
-          )
-        }
-        
-        rb1Addr.set(ValueLayout.JAVA_LONG, 8, writePtr + toWrite)
-        VarHandle.fullFence()
-        bytesWritten += toWrite
-        
-        NativeLibLoader.fixate_notify_pushed.invoke(engineHandle)
-      }
+      NativeLibLoader.fixate_set_aggregates.invoke(engineHandle, JInteger.valueOf(n), seg)
     }
   }
 
   /**
-   * Sends the end-of-file notification to the native engine.
+   * Spawns the background input reader.
    */
-  private def signalEofToNative(): Unit = {
+  private def startBackgroundReader(): Unit = {
+    backgroundReader = new FixateBackgroundReader(
+      filePath, serializableConf, config, TaskContext.get(), engineHandle,
+      rb1Addr, rb1Capacity, writePtrHandle, readPtrHandle
+    )
+    backgroundReader.start()
+  }
+
+  /**
+   * Advances the reader iterator to the next row.
+   *
+   * @return True if a row was parsed and is ready, false on EOF.
+   */
+  override def next(): Boolean = {
+    if (batchIdx >= batchSize) {
+      // Flush accumulated FS bytes-read once per batch refill rather than per row,
+      // avoiding cross-thread synchronization on the hot row path.
+      updateFileSystemBytesRead()
+      var loaded = false
+      while (!loaded) {
+        val res = NativeLibLoader.fixate_next_rows.invoke(
+          engineHandle, maxBatch, rowPtrsSegment, rowSizesSegment
+        ).asInstanceOf[Int]
+        if (res > 0) {
+          batchSize = res
+          batchIdx = 0
+          loaded = true
+        } else if (res == 0) {
+          return false // EOF
+        } else if (res == -2) {
+          // Stalled, wait for data
+          NativeLibLoader.fixate_wait_for_data.invoke(engineHandle)
+        } else {
+          throw new SparkException("Fixate native parsing error: FAILFAST mode triggered.")
+        }
+      }
+    }
+    
+    val rowAddr = rowPtrsSegment.get(ValueLayout.JAVA_LONG, batchIdx * 8)
+    val rowSize = rowSizesSegment.get(ValueLayout.JAVA_INT, batchIdx * 4)
+    
+    reusableRow.pointTo(null, rowAddr, rowSize)
+    currentInternalRow = reusableRow
+    recordsEmitted += 1
+    batchIdx += 1
+    true
+  }
+
+  /**
+   * Fails fast when the declared `compression` option contradicts the file's actual
+   * content, instead of silently emitting garbage rows (treating gzip as plaintext) or
+   * hitting a cryptic inflate error. Detection is by leading magic bytes. The native
+   * engine only understands gzip/zlib; other recognized compressed formats (zstd, xz,
+   * bzip2, lz4, snappy) are reported as unsupported with a clear message.
+   */
+  private def validateCompression(): Unit = {
+    val pathObj = new org.apache.hadoop.fs.Path(filePath)
+    val magic = new Array[Byte](8)
+    var n = 0
     try {
-      NativeLibLoader.fixate_signal_eof.invoke(engineHandle)
+      val in = pathObj.getFileSystem(serializableConf.value).open(pathObj)
+      try {
+        var r = 0
+        while (n < magic.length && r != -1) {
+          r = in.read(magic, n, magic.length - n)
+          if (r != -1) n += r
+        }
+      } finally {
+        in.close()
+      }
+    } catch {
+      // Let the background reader surface the real I/O failure (missing file, perms, ...).
+      case _: java.io.IOException => return
+    }
+
+    if (n <= 0) return // empty file: nothing to mis-decode either way
+
+    // Strong, non-textual signatures only (safe in both directions). The 2-byte zlib
+    // header is a weak heuristic that collides with numeric plaintext (e.g. "80..."),
+    // so it is consulted only when the caller already asked for decompression.
+    val detected = FixatePartitionReader.detectCompression(magic, n)
+    val magicStr = (0 until math.min(n, 4)).map(i => f"0x${magic(i) & 0xff}%02x").mkString(" ")
+
+    if (config.compressed) {
+      detected match {
+        case Some("gzip") => // engine inflates gzip directly
+        case Some(other) =>
+          throw new IllegalArgumentException(
+            s"compression='gzip' was requested, but '$filePath' looks like '$other'-compressed data " +
+            s"(leading bytes $magicStr). Fixate only supports gzip/zlib; recompress as gzip or use the appropriate reader."
+          )
+        case None =>
+          if (!FixatePartitionReader.looksLikeZlib(magic, n)) {
+            throw new IllegalArgumentException(
+              s"compression='gzip' was requested, but '$filePath' does not look compressed " +
+              s"(leading bytes $magicStr). Set compression='none' for plaintext."
+            )
+          } // else: a raw zlib stream, which the engine's inflate path handles.
+      }
+    } else {
+      detected match {
+        case Some("gzip") =>
+          throw new IllegalArgumentException(
+            s"'$filePath' is gzip-compressed (magic $magicStr) but compression='none' (the default). " +
+            s"""Set .option("compression", "gzip") to decompress it."""
+          )
+        case Some(other) =>
+          throw new IllegalArgumentException(
+            s"'$filePath' looks like '$other'-compressed data (leading bytes $magicStr) but compression='none' " +
+            s"(the default). Fixate only supports gzip/zlib, so '$other' input cannot be read directly."
+          )
+        case None => // plaintext, as declared (weak zlib heuristic intentionally ignored here)
+      }
+    }
+  }
+
+  private def initializeFileSystemStatistics(): Unit = {
+    try {
+      val pathObj = new org.apache.hadoop.fs.Path(filePath)
+      val hadoopConf = serializableConf.value
+      val fs = pathObj.getFileSystem(hadoopConf)
+      fsStats = org.apache.hadoop.fs.FileSystem.getStatistics(pathObj.toUri.getScheme, fs.getClass)
     } catch {
       case _: Exception =>
     }
   }
 
-  /**
-   * Advances the reader to the next row, if available.
-   * Performs a single synchronous downcall to native code.
-   */
-  override def next(): Boolean = {
-    InputFileBlockHolderAccessor.set(filePath, 0L, -1L)
-    
-    val rowPtr = NativeLibLoader.fixate_next_row.invoke(engineHandle, outSizeSegment).asInstanceOf[MemorySegment]
-    val rowSize = outSizeSegment.get(ValueLayout.JAVA_INT, 0L)
-    
-    if (rowSize < 0) {
-      throw new SparkException("Fixate native parsing error: FAILFAST mode triggered.")
-    } else if (rowSize == 0 || rowPtr == null || rowPtr.address() == 0) {
-      false
-    } else {
-      val bytes = new Array[Byte](rowSize)
-      val srcSeg = rowPtr.reinterpret(rowSize)
-      MemorySegment.copy(srcSeg, ValueLayout.JAVA_BYTE, 0L, bytes, 0, rowSize)
-      
-      val sparkRow = new UnsafeRow(fieldCount)
-      sparkRow.pointTo(bytes, rowSize)
-      currentInternalRow = sparkRow
-      recordsEmitted += 1
-      true
+  private def updateFileSystemBytesRead(): Unit = {
+    if (fsStats != null && backgroundReader != null) {
+      val delta = backgroundReader.getAndResetBytesRead()
+      if (delta > 0) {
+        fsStats.incrementBytesRead(delta)
+      }
     }
   }
 
+  /**
+   * Returns the current row.
+   *
+   * @return The current Catalyst InternalRow.
+   */
   override def get(): InternalRow = {
     currentInternalRow
   }
 
+  /**
+   * Gathers and returns the custom task metric telemetry values.
+   *
+   * @return An array of CustomTaskMetric.
+   */
   override def currentMetricsValues(): Array[CustomTaskMetric] = {
-    val (rb1FullStalls, rb1FullStallTimeNs, rb2FullStalls, rb2FullStallTimeNs, rb2EmptyStalls, rb2EmptyStallTimeNs) =
-      if (engineHandle != null && engineHandle.address() != 0) {
-        try {
-          NativeLibLoader.fixate_get_metrics.invoke(engineHandle, metricsSegment)
-          (
-            metricsSegment.get(ValueLayout.JAVA_LONG, 0),
-            metricsSegment.get(ValueLayout.JAVA_LONG, 8),
-            metricsSegment.get(ValueLayout.JAVA_LONG, 16),
-            metricsSegment.get(ValueLayout.JAVA_LONG, 24),
-            metricsSegment.get(ValueLayout.JAVA_LONG, 32),
-            metricsSegment.get(ValueLayout.JAVA_LONG, 40)
-          )
-        } catch {
-          case _: Throwable => (0L, 0L, 0L, 0L, 0L, 0L)
-        }
-      } else {
-        (
-          finalRb1FullStalls,
-          finalRb1FullStallTimeNs,
-          finalRb2FullStalls,
-          finalRb2FullStallTimeNs,
-          finalRb2EmptyStalls,
-          finalRb2EmptyStallTimeNs
-        )
-      }
+    val counters = telemetryLogger.getTelemetryCounters
     Array(
-      FixateTaskMetric("rb1_full_stalls_count", rb1FullStalls),
-      FixateTaskMetric("rb1_full_stalls_time_ms", rb1FullStallTimeNs / 1000000L),
-      FixateTaskMetric("rb2_full_stalls_count", rb2FullStalls),
-      FixateTaskMetric("rb2_full_stalls_time_ms", rb2FullStallTimeNs / 1000000L),
-      FixateTaskMetric("rb2_empty_stalls_count", rb2EmptyStalls),
-      FixateTaskMetric("rb2_empty_stalls_time_ms", rb2EmptyStallTimeNs / 1000000L)
+      FixateTaskMetric("rb1_full_stalls_count", counters._1),
+      FixateTaskMetric("rb1_full_stalls_time_ms", counters._2 / 1000000L),
+      FixateTaskMetric("rb2_full_stalls_count", counters._3),
+      FixateTaskMetric("rb2_full_stalls_time_ms", counters._4 / 1000000L),
+      FixateTaskMetric("rb2_empty_stalls_count", counters._5),
+      FixateTaskMetric("rb2_empty_stalls_time_ms", counters._6 / 1000000L),
+      FixateTaskMetric("splits_count", 1L),
+      FixateTaskMetric("size_of_files", fileSize),
+      FixateTaskMetric("file_index", fileIndex.toLong)
     )
   }
 
   /**
-   * Frees all off-heap memory, interrupts background reading, and destroys the native engine.
-   * This method is thread-safe and idempotent.
+   * Closes the partition reader, joins background threads, and releases off-heap memory.
    */
   override def close(): Unit = synchronized {
     if (isClosed) return
     isClosed = true
 
-    // Retrieve and print telemetry counters before closing the arena/engine
-    if (engineHandle != null && engineHandle.address() != 0) {
-      try {
-        NativeLibLoader.fixate_get_metrics.invoke(engineHandle, metricsSegment)
-        finalRb1FullStalls = metricsSegment.get(ValueLayout.JAVA_LONG, 0)
-        finalRb1FullStallTimeNs = metricsSegment.get(ValueLayout.JAVA_LONG, 8)
-        finalRb2FullStalls = metricsSegment.get(ValueLayout.JAVA_LONG, 16)
-        finalRb2FullStallTimeNs = metricsSegment.get(ValueLayout.JAVA_LONG, 24)
-        finalRb2EmptyStalls = metricsSegment.get(ValueLayout.JAVA_LONG, 32)
-        finalRb2EmptyStallTimeNs = metricsSegment.get(ValueLayout.JAVA_LONG, 40)
-      } catch {
-        case _: Throwable =>
-      }
-      
-      val rb1StallMs = finalRb1FullStallTimeNs / 1000000.0
-      val rb2StallMs = finalRb2FullStallTimeNs / 1000000.0
-      val rb2EmptyMs = finalRb2EmptyStallTimeNs / 1000000.0
-      
-      val rb1AvgStallMs = if (finalRb1FullStalls > 0) rb1StallMs / finalRb1FullStalls else 0.0
-      val rb2AvgStallMs = if (finalRb2FullStalls > 0) rb2StallMs / finalRb2FullStalls else 0.0
-      val rb2EmptyAvgMs = if (finalRb2EmptyStalls > 0) rb2EmptyMs / finalRb2EmptyStalls else 0.0
-      
-      val totalCompressedBytes = rb1Addr.get(ValueLayout.JAVA_LONG, 8)
-      val totalEmittedRecords = recordsEmitted
-      
-      println(f"[Fixate Telemetry] Path: $filePath")
-      println(f"  -> Total compressed bytes read               : $totalCompressedBytes")
-      println(f"  -> Total records parsed and emitted           : $totalEmittedRecords")
-      println(f"  -> Thread 1 (Scala Reader) RB1 Full Stalls   : $finalRb1FullStalls stalls, total stalled time = $rb1StallMs%.3f ms, avg stall time = $rb1AvgStallMs%.3f ms")
-      println(f"  -> Thread 2 (Odin Parser) RB2 Full Stalls    : $finalRb2FullStalls stalls, total stalled time = $rb2StallMs%.3f ms, avg stall time = $rb2AvgStallMs%.3f ms")
-      println(f"  -> Spark Executor Thread RB2 Empty Stalls    : $finalRb2EmptyStalls stalls, total stalled time = $rb2EmptyMs%.3f ms, avg stall time = $rb2EmptyAvgMs%.3f ms")
-
-      if (colCyclesSegment != null) {
-        try {
-          NativeLibLoader.fixate_get_column_cycles.invoke(engineHandle, colCyclesSegment)
-          val cycles = (0 until fieldCount).map { i =>
-            val c = colCyclesSegment.get(ValueLayout.JAVA_LONG, i * 8L)
-            (schema.fieldNames(i), c)
-          }
-          val parsedCycles = cycles.filter(_._2 > 0)
-          if (parsedCycles.nonEmpty) {
-            val totalCycles = parsedCycles.map(_._2).sum.toDouble
-            val avgCycles = if (totalEmittedRecords > 0) totalCycles / totalEmittedRecords else 0.0
-            
-            println(f"  -> Column Performance Profiling Summary:")
-            println(f"     [Average parse cycles: ${avgCycles.toLong}%,d cycles per row]")
-            
-            val sorted = parsedCycles.sortBy(-_._2) // Slowest first
-            
-            println(f"     - Worst 5 performing columns (Slowest):")
-            sorted.take(5).foreach { case (name, colCycles) =>
-              val colPct = (colCycles / totalCycles) * 100.0
-              val colAvg = if (totalEmittedRecords > 0) colCycles.toDouble / totalEmittedRecords else 0.0
-              println(f"       * $name%-20s: avg ${colAvg.toLong}%7d cycles ($colPct%5.2f%%)")
-            }
-            
-            println(f"     - Top 5 performing columns (Fastest):")
-            sorted.reverse.take(5).foreach { case (name, colCycles) =>
-              val colPct = (colCycles / totalCycles) * 100.0
-              val colAvg = if (totalEmittedRecords > 0) colCycles.toDouble / totalEmittedRecords else 0.0
-              println(f"       * $name%-20s: avg ${colAvg.toLong}%7d cycles ($colPct%5.2f%%)")
-            }
-          }
-        } catch {
-          case _: Throwable =>
-        }
-      }
-    }
-
+    telemetryLogger.logTelemetry(recordsEmitted)
     InputFileBlockHolderAccessor.unset()
-    destroyRequested = true
-    if (readerThread != null) {
-      readerThread.interrupt()
-      try {
-        readerThread.join(2000)
-      } catch {
-        case _: Exception =>
-      }
+    if (backgroundReader != null) {
+      backgroundReader.stop()
     }
+    destroyNativeEngine()
+    arena.close()
+  }
+
+  /**
+   * Signals the native library to destroy the engine instance and free C-heap allocations.
+   */
+  private def destroyNativeEngine(): Unit = {
     if (engineHandle != null && engineHandle.address() != 0) {
       try {
         NativeLibLoader.fixate_destroy.invoke(engineHandle)
@@ -796,11 +513,43 @@ class FixatePartitionReader(
       }
       engineHandle = MemorySegment.NULL
     }
-    arena.close()
   }
 }
 
-case class FixateTaskMetric(metricName: String, metricValue: Long) extends CustomTaskMetric {
-  override def name(): String = metricName
-  override def value(): Long = metricValue
+object FixatePartitionReader {
+
+  /**
+   * Identifies common compressed-container formats from their leading magic bytes, used to
+   * fail fast on a `compression` option that contradicts the file content. Only formats
+   * with strong, non-textual signatures are reported here (so it never false-positives on
+   * plaintext); the weak 2-byte zlib header is handled separately by [[looksLikeZlib]].
+   *
+   * @param magic Buffer holding the file's leading bytes.
+   * @param n     Number of valid bytes in `magic` (the file may be shorter than requested).
+   * @return The detected format name (e.g. "gzip", "zstd", "xz", "bzip2", "lz4", "snappy"),
+   *         or None when the bytes do not match a known compressed container.
+   */
+  def detectCompression(magic: Array[Byte], n: Int): Option[String] = {
+    def b(i: Int): Int = if (i < n) magic(i) & 0xff else -1
+    if (b(0) == 0x1f && b(1) == 0x8b) Some("gzip")                                   // gzip
+    else if (b(0) == 0x28 && b(1) == 0xb5 && b(2) == 0x2f && b(3) == 0xfd) Some("zstd") // zstandard frame
+    else if (b(0) == 0x37 && b(1) == 0xa4 && b(2) == 0x30 && b(3) == 0xec) Some("zstd") // zstd dictionary
+    else if (b(0) == 0xfd && b(1) == 0x37 && b(2) == 0x7a && b(3) == 0x58 && b(4) == 0x5a && b(5) == 0x00) Some("xz") // xz
+    else if (b(0) == 0x42 && b(1) == 0x5a && b(2) == 0x68) Some("bzip2")             // bzip2 "BZh"
+    else if (b(0) == 0x04 && b(1) == 0x22 && b(2) == 0x4d && b(3) == 0x18) Some("lz4") // lz4 frame
+    else if (b(0) == 0xff && b(1) == 0x06 && b(2) == 0x00 && b(3) == 0x00) Some("snappy") // snappy framed stream id
+    else None
+  }
+
+  /**
+   * Heuristic for a raw zlib (RFC 1950) stream: deflate compression method with a header
+   * whose 16-bit big-endian value is a multiple of 31. This collides with some numeric
+   * plaintext, so callers must only use it when decompression was explicitly requested.
+   */
+  def looksLikeZlib(magic: Array[Byte], n: Int): Boolean = {
+    if (n < 2) return false
+    val b0 = magic(0) & 0xff
+    val b1 = magic(1) & 0xff
+    (b0 & 0x0f) == 0x08 && (((b0 << 8) | b1) % 31) == 0
+  }
 }

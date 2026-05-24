@@ -1,36 +1,49 @@
 package io.codeberg.hectormiguel.spark.fixate
 
 import java.io.File
+import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.functions.col
+import org.apache.spark.sql.functions.{col, sum, count, lit}
+import io.codeberg.hectormiguel.spark.fixate.jni._
+import BenchmarkPhaseRunner.PhaseResult
 
 /** Main entry point for running Fixate fixed-width schema performance
   * benchmarks.
   *
   * Compares Fixate Panama (Native off-heap parsing) against a Naive Substring
   * slice-and-parse JVM baseline.
-  *
-  * ===Configuration System Properties===
-  *   - Dbenchmark.size.gb: File size target in GB per file (default: 3)
-  *   - Dbenchmark.run.baseline: Toggle substring baseline (default: true)
-  *
-  * ===Benchmarking Methodology===
-  * The performance benchmark executes 4 distinct query execution phases to
-  * evaluate parsing overhead, column projection, pipeline saturation, and query
-  * evaluation speeds:
-  *   1. Full Schema Count: Materializes and projects all 200 columns (heavy JVM
-  *      heap alloc).
-  *   2. Column Pruning: Materializes only 11 columns (selective field
-  *      extraction).
-  *   3. Limit Query: Early termination after reading 100,000 rows (minimal IO,
-  *      early exit).
-  *   4. Predicate Pushdown: Employs fast pushdown filtering inside Odin to
-  *      avoid row generation.
   */
 object PerformanceBenchmark {
 
+  private case class BenchmarkContext(
+      spark: SparkSession,
+      listener: BenchmarkMetricListener,
+      runBaseline: Boolean,
+      runBaseline2: Boolean,
+      numFiles: Int,
+      typeDir: File,
+      flat: Boolean
+  )
+
   def main(args: Array[String]): Unit = {
-    // Pre-load Hadoop ShutdownHookManager classes to prevent NoClassDefFoundError during JVM shutdown
+    preloadHadoopClasses()
+
+    println("==================================================")
+    println("          FIXATE PERFORMANCE BENCHMARK            ")
+    println("==================================================")
+
+    val spark = buildSparkSession()
+    val listener = new BenchmarkMetricListener()
+    spark.sparkContext.addSparkListener(listener)
+
+    try {
+      runBenchmark(spark, listener)
+    } finally {
+      spark.stop()
+    }
+  }
+
+  private def preloadHadoopClasses(): Unit = {
     try {
       Class.forName("org.apache.hadoop.util.ShutdownHookManager")
       Class.forName("org.apache.hadoop.util.ShutdownHookManager$1")
@@ -41,255 +54,269 @@ object PerformanceBenchmark {
       Class.forName("org.apache.hadoop.security.UserGroupInformation")
       Class.forName("org.apache.hadoop.security.UserGroupInformation$RealUser")
     } catch {
-      case _: Throwable => // Safe fallback to ignore any class loading / access linkage errors
+      case _: Throwable =>
     }
+  }
 
-    println("==================================================")
-    println("          FIXATE PERFORMANCE BENCHMARK            ")
-    println("==================================================")
-
-    val spark = SparkSession
+  private def buildSparkSession(): SparkSession = {
+    SparkSession
       .builder()
       .appName("FixatePerformanceBenchmark")
       .master("local[*]")
-      .config("spark.task.cpus", "2") // Utilize 2 threads per task
+      .config("spark.task.cpus", "1")
       .config("spark.hadoop.fs.automatic.close", "false")
+      // Strip background machinery so wall-clock reflects scan+parse, not Spark overhead.
+      .config(
+        "spark.ui.enabled",
+        "false"
+      ) // no Jetty web UI / SQLAppStatusListener
+      .config(
+        "spark.ui.showConsoleProgress",
+        "false"
+      ) // no stderr progress bars
+      .config("spark.eventLog.enabled", "false") // no event-log writes
+      .config(
+        "spark.sql.adaptive.enabled",
+        "false"
+      ) // no AQE planning hooks (no shuffles here)
+      .config(
+        "spark.dynamicAllocation.enabled",
+        "false"
+      ) // irrelevant in local mode
+      .config("spark.driver.host", "localhost") // skip hostname/DNS resolution
+      .config("spark.driver.bindAddress", "127.0.0.1")
+      .config(
+        "spark.sql.shuffle.partitions",
+        "1"
+      ) // count/foreach do no shuffle
       .getOrCreate()
+  }
 
-    try {
-      val benchmarkDir = new File("../benchmark_data")
-      if (!benchmarkDir.exists()) {
-        benchmarkDir.mkdirs()
-      }
-
-      val numFiles = 5
-      val sizeGB = System.getProperty("benchmark.size.gb", "3").toDouble
-      val targetSize = (sizeGB * 1024.0 * 1024.0 * 1024.0).toLong
-      val runBaseline =
-        System.getProperty("benchmark.run.baseline", "true").toBoolean
-
-      println(
-        s"Benchmark Target: $numFiles files, each >= $sizeGB GB, Schema: 200 Columns, Run Baseline: $runBaseline"
-      )
-      println(s"Benchmark Data Directory: ${benchmarkDir.getAbsolutePath}")
-
-      val wideSchema = BenchmarkSchema.wideSchema
-
-      // Generate wide records data if missing
-      BenchmarkDataGenerator.generateFilesIfMissing(
-        benchmarkDir,
-        numFiles,
-        sizeGB,
-        targetSize
-      )
-
-      // Run Benchmark
-      println("\n--- Starting Wide Schema Benchmark ---")
-
-      // Estimate optimal memory and buffer configurations based on data shape (1,781 uncompressed row size)
-      val recommendation = FixateMemoryEstimator.estimate(
-        schema = wideSchema,
-        avgUncompressedRecordLength = 1781,
-        avgCompressionRatio = 0.35,
-        targetGcPauseMs = 10,
-        throughputRowsPerSec = 10_500_000
-      )
-
-      println(
-        "\n--- Dynamic Buffer Configuration via FixateMemoryEstimator ---"
-      )
-      FixateMemoryEstimator.printReport(
-        schema = wideSchema,
-        avgUncompressedRecordLength = 1781,
-        avgCompressionRatio = 0.35,
-        targetGcPauseMs = 10,
-        throughputRowsPerSec = 10_500_000
-      )
-
-      val dfs = (1 to numFiles).map { fileIdx =>
-        val path =
-          new File(benchmarkDir, s"benchmark_wide_$fileIdx.gz").getAbsolutePath
-        spark.read
-          .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
-          .schema(wideSchema)
-          .option("io_buffer_size", (2 * 1024 * 1024).toString)
-          .load(path)
-      }
-      val readDf = dfs.reduce(_.union(_))
-
-      // Show sample
-      println("=== SAMPLE DATAFRAME ===")
-      readDf.show(5, truncate = false)
-      readDf.printSchema()
-
-      val prunedColumns = Seq(
-        "str_1",
-        "str_2",
-        "str_3",
-        "str_4",
-        "str_5",
-        "int_1",
-        "int_2",
-        "int_3",
-        "int_4",
-        "int_5",
-        "struct_1"
-      )
-      val fixatePrunedDf = readDf.select(prunedColumns.map(col): _*)
-
-      val limitRows = 100000
-      val fixateLimitDf = readDf.limit(limitRows)
-      val fixateFilteredDf = readDf.filter("str_1 = 's_100_1'")
-
-      // Configure baseline mapping if enabled
-      val baselineDfOpt = if (runBaseline) {
-        val df = BenchmarkBaseline.buildBaseline(
-          spark,
-          wideSchema,
-          numFiles,
-          benchmarkDir
-        )
-        Some(df)
-      } else {
-        None
-      }
-
-      val numRuns = 3
-
-      // Phase 1: Full Schema Count
-      val resFull = BenchmarkPhaseRunner.runPhase(
-        "PHASE 1: FULL SCHEMA BENCHMARK",
-        readDf,
-        baselineDfOpt,
-        numRuns
-      )
-
-      // Phase 2: Column Pruning
-      val resPruned = BenchmarkPhaseRunner.runPhase(
-        "PHASE 2: COLUMN PRUNING BENCHMARK",
-        fixatePrunedDf,
-        baselineDfOpt.map(_.select(prunedColumns.map(col): _*)),
-        numRuns
-      )
-
-      // Phase 3: Limit Query
-      val resLimit = BenchmarkPhaseRunner.runPhase(
-        "PHASE 3: LIMIT QUERY BENCHMARK",
-        fixateLimitDf,
-        baselineDfOpt.map(_.limit(limitRows)),
-        numRuns
-      )
-
-      // Phase 4: Predicate Pushdown
-      val resFiltered = BenchmarkPhaseRunner.runPhase(
-        "PHASE 4: PREDICATE PUSHDOWN BENCHMARK",
-        fixateFilteredDf,
-        baselineDfOpt.map(_.filter("str_1 = 's_100_1'")),
-        numRuns
-      )
-
-      val exactBytes = (1 to numFiles)
-        .map(i => new File(benchmarkDir, s"benchmark_wide_$i.gz").length())
-        .sum
-
-      println(
-        f"\n================================================================="
-      )
-      println(
-        f"              COMPREHENSIVE PERFORMANCE RESULTS                  "
-      )
-      println(
-        f"================================================================="
-      )
-      println(
-        f"Compressed File Footprint on Disk: ${exactBytes.toDouble / (1024 * 1024 * 1024)}%.3f GB"
-      )
-      println(
-        f"-----------------------------------------------------------------"
-      )
-      println(f"PHASE 1: FULL SCHEMA COUNT (200 COLUMNS)")
-      if (runBaseline) {
-        println(
-          f"  - Naive Substring Baseline: ${resFull.avgBaselineSec}%.3f seconds"
-        )
-        println(
-          f"  - Fixate Panama (Native):   ${resFull.avgFixateSec}%.3f seconds"
-        )
-        println(
-          f"  - Speedup Factor:           ${resFull.avgBaselineSec / resFull.avgFixateSec}%.2f x faster!"
-        )
-      } else {
-        println(f"  - Naive Substring Baseline: DISABLED")
-        println(
-          f"  - Fixate Panama (Native):   ${resFull.avgFixateSec}%.3f seconds"
-        )
-      }
-      println(
-        f"-----------------------------------------------------------------"
-      )
-      println(f"PHASE 2: COLUMN PRUNING (11 COLUMNS SELECT)")
-      if (runBaseline) {
-        println(
-          f"  - Naive Substring Baseline: ${resPruned.avgBaselineSec}%.3f seconds"
-        )
-        println(
-          f"  - Fixate Panama (Native):   ${resPruned.avgFixateSec}%.3f seconds"
-        )
-        println(
-          f"  - Speedup Factor:           ${resPruned.avgBaselineSec / resPruned.avgFixateSec}%.2f x faster!"
-        )
-      } else {
-        println(f"  - Naive Substring Baseline: DISABLED")
-        println(
-          f"  - Fixate Panama (Native):   ${resPruned.avgFixateSec}%.3f seconds"
-        )
-      }
-      println(
-        f"-----------------------------------------------------------------"
-      )
-      println(f"PHASE 3: LIMIT QUERY ($limitRows%,d ROWS)")
-      if (runBaseline) {
-        println(
-          f"  - Naive Substring Baseline: ${resLimit.avgBaselineSec}%.3f seconds"
-        )
-        println(
-          f"  - Fixate Panama (Native):   ${resLimit.avgFixateSec}%.3f seconds"
-        )
-        println(
-          f"  - Speedup Factor:           ${resLimit.avgBaselineSec / resLimit.avgFixateSec}%.2f x faster!"
-        )
-      } else {
-        println(f"  - Naive Substring Baseline: DISABLED")
-        println(
-          f"  - Fixate Panama (Native):   ${resLimit.avgFixateSec}%.3f seconds"
-        )
-      }
-      println(
-        f"-----------------------------------------------------------------"
-      )
-      println(f"PHASE 4: PREDICATE PUSHDOWN (str_1 = 'str_100_1')")
-      if (runBaseline) {
-        println(
-          f"  - Naive Substring Baseline: ${resFiltered.avgBaselineSec}%.3f seconds"
-        )
-        println(
-          f"  - Fixate Panama (Native):   ${resFiltered.avgFixateSec}%.3f seconds"
-        )
-        println(
-          f"  - Speedup Factor:           ${resFiltered.avgBaselineSec / resFiltered.avgFixateSec}%.2f x faster!"
-        )
-      } else {
-        println(f"  - Naive Substring Baseline: DISABLED")
-        println(
-          f"  - Fixate Panama (Native):   ${resFiltered.avgFixateSec}%.3f seconds"
-        )
-      }
-      println(
-        f"================================================================="
-      )
-
-    } finally {
-      spark.stop()
+  private def runBenchmark(
+      spark: SparkSession,
+      listener: BenchmarkMetricListener
+  ): Unit = {
+    val benchmarkDir = new File("../benchmark_data")
+    if (!benchmarkDir.exists()) {
+      benchmarkDir.mkdirs()
     }
+
+    val sizeGB = System.getProperty("benchmark.size.gb", "0.5").toDouble
+    val targetSize = (sizeGB * 1024.0 * 1024.0 * 1024.0).toLong
+    // Baseline 1 (naive substring .map) and Baseline 2 (optimized JVM parser) are toggled
+    // independently, so a run can compare Fixate against either, both, or neither.
+    val runBaseline =
+      System.getProperty("benchmark.run.baseline", "true").toBoolean
+    val runBaseline2 =
+      System.getProperty("benchmark.run.baseline2", "false").toBoolean
+    val numFiles = System.getProperty("benchmark.num.files", "5").toInt
+
+    // Layout selects the record shape: "flat" (110 scalar columns) or "nested"
+    // (flat + 30 struct/array/array-of-struct columns). Files live under
+    // <benchmarkDir>/<layout>/ so the two layouts coexist.
+    val layout = System.getProperty("benchmark.layout", "nested").toLowerCase
+    val flat = layout == "flat"
+    val schema =
+      if (flat) BenchmarkSchema.flatSchema else BenchmarkSchema.wideSchema
+    val recordLen = if (flat) 1151 else 1391
+    val typeDir = new File(benchmarkDir, layout)
+
+    println(
+      s"Benchmark Target: $numFiles files, each >= $sizeGB GB, Layout: $layout (${schema.fields.length} columns), " +
+        s"Baseline1 (naive): $runBaseline, Baseline2 (optimized JVM): $runBaseline2"
+    )
+    BenchmarkOdinGenerator.generateFilesIfMissing(
+      benchmarkDir,
+      layout,
+      flat,
+      numFiles,
+      sizeGB,
+      targetSize
+    )
+
+    println(s"\n--- Starting $layout Schema Benchmark ---")
+    FixateMemoryEstimator.printReport(schema, recordLen, 0.35, 10, 10500000)
+
+    val readDf = loadFixateDataframes(spark, typeDir, schema)
+    val baselineDfOpt = if (runBaseline) {
+      Some(BenchmarkBaseline.buildBaseline(spark, schema, typeDir, flat))
+    } else {
+      None
+    }
+    val baseline2DfOpt = if (runBaseline2) {
+      Some(BenchmarkBaseline2.buildBaseline(spark, schema, typeDir, flat))
+    } else {
+      None
+    }
+
+    executeBenchmark(
+      readDf,
+      baselineDfOpt,
+      baseline2DfOpt,
+      BenchmarkContext(spark, listener, runBaseline, runBaseline2, numFiles, typeDir, flat)
+    )
+  }
+
+  private def loadFixateDataframes(
+      spark: SparkSession,
+      typeDir: File,
+      schema: org.apache.spark.sql.types.StructType
+  ): DataFrame = {
+    val path = new File(typeDir, "benchmark_*.gz").getAbsolutePath
+    val readDf = spark.read
+      .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
+      .schema(schema)
+      .option("io_buffer_size", (2 * 1024 * 1024).toString)
+      .load(path)
+    println("=== SAMPLE DATAFRAME ===")
+    readDf.show(5, truncate = false)
+    readDf.printSchema()
+    readDf
+  }
+
+  private def executeBenchmark(
+      readDf: DataFrame,
+      baselineDfOpt: Option[DataFrame],
+      baseline2DfOpt: Option[DataFrame],
+      ctx: BenchmarkContext
+  ): Unit = {
+    // 11 columns; the wide layout swaps in a nested struct column, the flat layout
+    // uses an extra scalar so both exercise an 11-column projection.
+    val prunedColumns = Seq(
+      "str_1",
+      "str_2",
+      "str_3",
+      "str_4",
+      "str_5",
+      "int_1",
+      "int_2",
+      "int_3",
+      "int_4",
+      "int_5",
+      if (ctx.flat) "long_1" else "struct_1"
+    )
+    // count(*) references no columns -> the scan prunes to an empty required schema,
+    // isolating pure row-iteration cost from field parsing.
+    val countAgg = Seq(count(lit(1)))
+    // sum over a mix of int/long/decimal columns -> column-pruned numeric parse + hash aggregate.
+    val sumCols =
+      Seq("int_1", "int_2", "int_3", "long_1", "long_2", "dec_1", "dec_2")
+    val sumExprs = sumCols.map(c => sum(col(c)))
+    val colCount = readDf.schema.fields.length
+
+    // (id, label, op). Each phase is a single query op applied identically to the Fixate
+    // source and to whichever baselines are enabled. DataFrames are rebuilt per run via
+    // thunks (see runPhase: defeats shuffle-output reuse for the aggregate phases). The
+    // baselines parse the full record once into a DataFrame (as a typical pipeline does)
+    // and run each query on it — no per-query hand-tuned column pruning, the realistic
+    // real-world comparison.
+    val phases: Seq[(Int, String, DataFrame => DataFrame)] =
+      Seq(
+        (1, s"PHASE 1: FULL SCHEMA ($colCount COLUMNS)", (df: DataFrame) => df),
+        (2, "PHASE 2: COLUMN PRUNING (11 COLUMNS SELECT)",
+          (df: DataFrame) => df.select(prunedColumns.map(col): _*)),
+        (3, "PHASE 3: LIMIT QUERY (100,000 ROWS)",
+          (df: DataFrame) => df.limit(100000)),
+        (4, "PHASE 4: PREDICATE PUSHDOWN (str_1 = 'str_val')",
+          (df: DataFrame) => df.filter("str_1 = 'str_val'")),
+        (5, "PHASE 5: COUNT(*) AGGREGATE",
+          (df: DataFrame) => df.agg(countAgg.head, countAgg.tail: _*)),
+        (6, "PHASE 6: SUM AGGREGATE (7 NUMERIC COLUMNS)",
+          (df: DataFrame) => df.agg(sumExprs.head, sumExprs.tail: _*)),
+        // int_1 = rowIdx+1 (ascending, unique per row) -> int_1 < 500000 is selective.
+        (7, "PHASE 7: PROJECTION + PREDICATE (4 cols, int_1 < 500000)",
+          (df: DataFrame) => df.select("str_1", "str_2", "int_1", "int_2").filter(col("int_1") < 500000)),
+        (8, "PHASE 8: FILTER + SUM AGGREGATE (sum(int_2) where int_1 < 500000)",
+          (df: DataFrame) => df.filter(col("int_1") < 500000).agg(sum(col("int_2")))),
+        (9, "PHASE 9: SELECTIVE PREDICATE (int_1 < 500000)",
+          (df: DataFrame) => df.filter(col("int_1") < 500000)),
+        (10, "PHASE 10: FILTER ON PRUNED COLUMN (select str_1,str_2 where int_1 < 500000)",
+          (df: DataFrame) => df.select("str_1", "str_2").filter(col("int_1") < 500000))
+      )
+
+    // -Dbenchmark.phases=5,6 runs a subset (e.g. to perf-profile the aggregate
+    // phases in isolation). Default: all phases.
+    val selected = System
+      .getProperty("benchmark.phases", "1,2,3,4,5,6,7,8,9,10")
+      .split(",")
+      .map(_.trim)
+      .filter(_.nonEmpty)
+      .map(_.toInt)
+      .toSet
+
+    val results = phases.filter(p => selected.contains(p._1)).map {
+      case (_, label, op) =>
+        (
+          label,
+          BenchmarkPhaseRunner.runPhase(
+            label,
+            () => op(readDf),
+            () => baselineDfOpt.map(op),
+            () => baseline2DfOpt.map(op),
+            3,
+            ctx.spark,
+            ctx.listener
+          )
+        )
+    }
+
+    val exactBytes = (1 to ctx.numFiles)
+      .map(i => new File(ctx.typeDir, s"benchmark_$i.gz").length())
+      .sum
+    printComprehensiveResults(exactBytes, ctx.runBaseline, ctx.runBaseline2, results)
+  }
+
+  private def printComprehensiveResults(
+      exactBytes: Long,
+      runBaseline: Boolean,
+      runBaseline2: Boolean,
+      results: Seq[(String, PhaseResult)]
+  ): Unit = {
+    val sizeGB = exactBytes.toDouble / (1024 * 1024 * 1024)
+    println(
+      f"\n================================================================="
+    )
+    println(
+      f"              COMPREHENSIVE PERFORMANCE RESULTS                  "
+    )
+    println(
+      f"================================================================="
+    )
+    println(f"Compressed File Footprint on Disk: $sizeGB%.3f GB")
+    println(
+      f"-----------------------------------------------------------------"
+    )
+    results.foreach { case (label, res) =>
+      printPhaseReport(label, runBaseline, runBaseline2, res)
+    }
+    println(
+      f"================================================================="
+    )
+  }
+
+  private def printPhaseReport(
+      phaseName: String,
+      runBaseline: Boolean,
+      runBaseline2: Boolean,
+      res: PhaseResult
+  ): Unit = {
+    println(phaseName)
+    if (runBaseline) {
+      println(f"  - Baseline 1 (Naive Substring):  ${res.avgBaselineSec}%.3f seconds")
+    }
+    if (runBaseline2) {
+      println(f"  - Baseline 2 (Optimized JVM):    ${res.avgBaseline2Sec}%.3f seconds")
+    }
+    println(f"  - Fixate Panama (Native):        ${res.avgFixateSec}%.3f seconds")
+    if (runBaseline) {
+      println(f"  - Speedup vs Baseline 1:         ${res.avgBaselineSec / res.avgFixateSec}%.2f x faster!")
+    }
+    if (runBaseline2) {
+      println(f"  - Speedup vs Baseline 2:         ${res.avgBaseline2Sec / res.avgFixateSec}%.2f x faster!")
+    }
+    println(
+      f"-----------------------------------------------------------------"
+    )
   }
 }

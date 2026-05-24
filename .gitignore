@@ -8,4 +8,11 @@ fixate-spark/.bloop/
 fixate-spark/project/project/
 fixate-spark/project/target/
 out/
-bin/
+
+*.so
+*.dll
+*.dylib
+*.o
+*.obj
+fixate-core/zlib-ng/
+fixate-spark/src/main/resources/natives/

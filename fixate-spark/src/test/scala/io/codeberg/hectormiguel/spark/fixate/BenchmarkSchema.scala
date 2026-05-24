@@ -37,117 +37,110 @@ import org.apache.spark.sql.types._
  */
 object BenchmarkSchema {
 
+  // The 110 scalar columns shared by both layouts (str/int/long/dec/bool/dbl/flt/
+  // sht/byt/date/ts, 10 each). Returns the built struct and the byte offset that
+  // follows it (where nested columns begin in the wide layout).
+  private def buildFlat(): (StructType, Long) = {
+    val s0 = new StructType()
+    val (s1, o1) = addCols(s0, "str", StringType, 10, 10, 0L)
+    val (s2, o2) = addCols(s1, "int", IntegerType, 10, 8, o1)
+    val (s3, o3) = addCols(s2, "long", LongType, 10, 12, o2)
+    val (s4, o4) = addCols(s3, "dec", DecimalType(15, 4), 10, 15, o3)
+    val (s5, o5) = addCols(s4, "bool", BooleanType, 10, 5, o4)
+    // Real scalar/temporal types (the generator already writes compatible bytes:
+    // %.6f floats, small ints, and date/timestamp strings).
+    val (s6, o6) = addCols(s5, "dbl", DoubleType, 10, 12, o5)
+    val (s7, o7) = addCols(s6, "flt", FloatType, 10, 10, o6)
+    val (s8, o8) = addCols(s7, "sht", ShortType, 10, 6, o7)
+    val (s9, o9) = addCols(s8, "byt", ByteType, 10, 4, o8)
+    val (s10, o10) = addCols(s9, "date", DateType, 10, 10, o9, "yyyy-MM-dd")
+    addCols(s10, "ts", TimestampType, 10, 23, o10, "yyyy-MM-dd HH:mm:ss.SSS")
+  }
+
+  /** Flat layout: 110 scalar columns, no nested struct/array fields. */
+  val flatSchema: StructType = buildFlat()._1
+
+  /** Wide layout: flat columns plus 30 nested struct/array/array-of-struct columns. */
   val wideSchema: StructType = {
-    var struct = new StructType()
-    var currentOffset = 0L
+    val (s11, o11) = buildFlat()
+    val (s12, o12) = addStructCols(s11, o11)
+    val (s13, o13) = addArrayCols(s12, o12)
+    val (s14, _) = addArrayStructCols(s13, o13)
+    s14
+  }
 
-    // 1. 90 String columns (10 chars each)
-    for (i <- 1 to 90) {
-      struct = struct.add(
-        s"str_$i",
-        StringType,
-        false,
-        new MetadataBuilder()
-          .putLong("offset", currentOffset)
-          .putLong("length", 10)
-          .build()
-      )
-      currentOffset += 10
+  private def addCols(
+      struct: StructType,
+      prefix: String,
+      dataType: DataType,
+      count: Int,
+      len: Int,
+      offset: Long,
+      format: String = null
+  ): (StructType, Long) = {
+    var s = struct
+    var off = offset
+    for (i <- 1 to count) {
+      val mb = new MetadataBuilder().putLong("offset", off).putLong("length", len)
+      if (format != null) mb.putString("format", format)
+      s = s.add(s"${prefix}_$i", dataType, false, mb.build())
+      off += len
     }
+    (s, off)
+  }
 
-    // 2. 90 Integer columns (8 chars each)
-    for (i <- 1 to 90) {
-      struct = struct.add(
-        s"int_$i",
-        IntegerType,
-        false,
-        new MetadataBuilder()
-          .putLong("offset", currentOffset)
-          .putLong("length", 8)
-          .build()
-      )
-      currentOffset += 8
-    }
-
-    // Struct element layout: 5 chars name, 3 chars age (total 8 chars)
-    val nestedStructSchema = new StructType()
-      .add(
-        "name",
-        StringType,
-        false,
-        new MetadataBuilder().putLong("length", 5).build()
-      )
-      .add(
-        "age",
-        IntegerType,
-        false,
-        new MetadataBuilder().putLong("length", 3).build()
-      )
-
-    // 3. 5 Struct columns (8 chars each)
-    for (i <- 1 to 5) {
-      struct = struct.add(
+  private def addStructCols(struct: StructType, offset: Long): (StructType, Long) = {
+    val nested = new StructType()
+      .add("name", StringType, false, new MetadataBuilder().putLong("length", 5).build())
+      .add("age", IntegerType, false, new MetadataBuilder().putLong("length", 3).build())
+    var s = struct
+    var off = offset
+    for (i <- 1 to 10) {
+      s = s.add(
         s"struct_$i",
-        nestedStructSchema,
+        nested,
         false,
-        new MetadataBuilder()
-          .putLong("offset", currentOffset)
-          .putLong("length", 8)
-          .build()
+        new MetadataBuilder().putLong("offset", off).putLong("length", 8).build()
       )
-      currentOffset += 8
+      off += 8
     }
+    (s, off)
+  }
 
-    // Array element layout: 4 elements of 2 chars each (total 8 chars)
+  private def addArrayCols(struct: StructType, offset: Long): (StructType, Long) = {
     val nestedArraySchema = ArrayType(IntegerType, false)
-
-    // 4. 5 Array columns (8 chars each)
-    for (i <- 1 to 5) {
-      val nestedArrayMetadata = new MetadataBuilder()
-        .putLong("offset", currentOffset)
+    var s = struct
+    var off = offset
+    for (i <- 1 to 10) {
+      val meta = new MetadataBuilder()
+        .putLong("offset", off)
         .putLong("length", 8)
         .putLong("array_count", 4)
         .putLong("element_length", 2)
         .build()
-      struct =
-        struct.add(s"array_$i", nestedArraySchema, false, nestedArrayMetadata)
-      currentOffset += 8
+      s = s.add(s"array_$i", nestedArraySchema, false, meta)
+      off += 8
     }
+    (s, off)
+  }
 
-    // Array of Struct element layout: 2 elements of Struct (total 8 chars)
-    // Each nested struct element: val (2 chars), code (2 chars)
+  private def addArrayStructCols(struct: StructType, offset: Long): (StructType, Long) = {
     val elemStructSchema = new StructType()
-      .add(
-        "val",
-        IntegerType,
-        false,
-        new MetadataBuilder().putLong("length", 2).build()
-      )
-      .add(
-        "code",
-        StringType,
-        false,
-        new MetadataBuilder().putLong("length", 2).build()
-      )
+      .add("val", IntegerType, false, new MetadataBuilder().putLong("length", 2).build())
+      .add("code", StringType, false, new MetadataBuilder().putLong("length", 2).build())
     val arrayStructSchema = ArrayType(elemStructSchema, false)
-
-    // 5. 10 Array-of-Structs columns (8 chars each)
+    var s = struct
+    var off = offset
     for (i <- 1 to 10) {
-      val arrayStructMetadata = new MetadataBuilder()
-        .putLong("offset", currentOffset)
+      val meta = new MetadataBuilder()
+        .putLong("offset", off)
         .putLong("length", 8)
         .putLong("array_count", 2)
         .putLong("element_length", 4)
         .build()
-      struct = struct.add(
-        s"array_struct_$i",
-        arrayStructSchema,
-        false,
-        arrayStructMetadata
-      )
-      currentOffset += 8
+      s = s.add(s"array_struct_$i", arrayStructSchema, false, meta)
+      off += 8
     }
-
-    struct
+    (s, off)
   }
 }

@@ -1,0 +1,526 @@
+package parser
+
+import "core:mem"
+@(require) import "core:time"
+
+import bp "../blueprint"
+import "../engine"
+import "../writer"
+import ag "../aggregate"
+
+// Compile-time gate for per-column parse-cycle profiling (rdtsc in the hot loop).
+// Enable with `-define:FIXATE_PROFILE=true`. Off by default: the two rdtsc reads
+// per field per row serialize the CPU pipeline and dominate full-schema throughput.
+PROFILE_COLUMNS :: #config(FIXATE_PROFILE, false)
+
+// RecordType classifies a raw record as a data, header, or trailer line, which selects the
+// row-building path taken for it.
+RecordType :: enum {
+    Data,
+    Header,
+    Trailer,
+}
+
+// Classifies a record as Data, Header, or Trailer. When a record-type column is configured,
+// it reads that column's leading byte and matches it against the header/trailer/data
+// indicators; otherwise the first skip_header_lines records are treated as headers.
+//
+// Parameters:
+//   engine: The active engine.
+//   record: The raw record bytes.
+//
+// Returns:
+//   The record's RecordType.
+//
+// Allocator behavior:
+//   This procedure does not allocate dynamic memory.
+determine_record_type :: proc(engine: ^engine.EngineInstance, record: []u8) -> RecordType {
+    if engine.config.record_type_col_idx >= 0 {
+        col_idx := int(engine.config.record_type_col_idx)
+        child := &engine.blueprint.nested_fields[col_idx]
+        start := int(child.offset)
+        length := int(child.length)
+        if start + length <= len(record) {
+            field_val := record[start : start + length]
+            trimmed := writer.trim_space_bytes(field_val)
+            if len(trimmed) > 0 {
+                char := trimmed[0]
+                if char == engine.config.header_indicator do return .Header
+                if char == engine.config.trailer_indicator do return .Trailer
+                if char == engine.config.data_indicator do return .Data
+            }
+        }
+    }
+    if engine.lines_parsed < int(engine.config.skip_header_lines) {
+        return .Header
+    }
+    return .Data
+}
+
+// Extracts and parses the next delimiter-terminated record from the decode buffer, using
+// the SIMD char-search to find the delimiter and stripping a trailing CR. Advances the
+// read cursor past the delimiter.
+//
+// Parameters:
+//   engine: The active engine.
+//
+// Returns:
+//   True if a complete record was found and parsed; false if no delimiter is buffered yet.
+//
+// Allocator behavior:
+//   This procedure does not itself allocate; downstream row writes may grow the row buffer.
+parse_next_record_delimited :: proc(engine: ^engine.EngineInstance) -> bool {
+    delim_pos := -1
+    bytes_to_scan := engine.local_write_offset - engine.local_read_offset
+    if bytes_to_scan > 0 {
+        slice_to_scan := engine.local_buf[engine.local_read_offset : engine.local_write_offset]
+        idx := engine.char_search_fn(raw_data(slice_to_scan), engine.delimiter, len(slice_to_scan))
+        if idx >= 0 {
+            delim_pos = engine.local_read_offset + idx
+        }
+    }
+    if delim_pos == -1 do return false
+    
+    record_slice := engine.local_buf[engine.local_read_offset : delim_pos]
+    if len(record_slice) > 0 && record_slice[len(record_slice) - 1] == '\r' {
+        record_slice = record_slice[:len(record_slice) - 1]
+    }
+    parse_single_record(engine, record_slice)
+    engine.local_read_offset = delim_pos + 1
+    return true
+}
+
+// Extracts and parses the next fixed-length record from the decode buffer when at least
+// record_length bytes are buffered, advancing the read cursor by record_length.
+//
+// Parameters:
+//   engine: The active engine.
+//
+// Returns:
+//   True if a full record was available and parsed; false if not enough bytes are buffered.
+//
+// Allocator behavior:
+//   This procedure does not itself allocate; downstream row writes may grow the row buffer.
+parse_next_record_fixed :: proc(engine: ^engine.EngineInstance) -> bool {
+    record_len := engine.config.record_length
+    if engine.local_write_offset - engine.local_read_offset >= record_len {
+        record_slice := engine.local_buf[engine.local_read_offset : engine.local_read_offset + record_len]
+        parse_single_record(engine, record_slice)
+        engine.local_read_offset += record_len
+        return true
+    }
+    return false
+}
+
+// Parses the next record from the decode buffer, dispatching to the fixed-width path when
+// record_length > 0 and the delimited path otherwise.
+//
+// Parameters:
+//   engine: The active engine.
+//
+// Returns:
+//   True if a record was parsed, false if no complete record is buffered yet.
+//
+// Allocator behavior:
+//   This procedure does not itself allocate; downstream row writes may grow the row buffer.
+parse_next_record :: proc(engine: ^engine.EngineInstance) -> bool {
+    if engine.config.record_length == 0 {
+        return parse_next_record_delimited(engine)
+    }
+    return parse_next_record_fixed(engine)
+}
+
+// Checks that a record is well-formed enough to parse: in fixed-width mode the length must
+// equal record_length (and when fixed_bounds_safe the per-field loop is skipped), and every
+// scalar field's offset+length must fit within the record (skipping the special
+// corrupt/header/trailer columns).
+//
+// Parameters:
+//   engine: The active engine.
+//   record: The raw record bytes.
+//
+// Returns:
+//   ok: True if the record passes bounds validation.
+//
+// Allocator behavior:
+//   This procedure does not allocate dynamic memory.
+validate_record_bounds :: proc(engine: ^engine.EngineInstance, record: []u8) -> (ok: bool) {
+    if engine.config.record_length > 0 {
+        if len(record) != engine.config.record_length do return false
+        // All field offsets pre-validated against record_length at init; the
+        // per-field loop below would be redundant.
+        if engine.fixed_bounds_safe do return true
+    }
+
+    for i in 0..<engine.blueprint.field_count {
+        if i32(i) == engine.config.corrupt_field_idx || i32(i) == engine.config.header_field_idx || i32(i) == engine.config.trailer_field_idx {
+            continue
+        }
+        child := &engine.blueprint.nested_fields[i]
+        if child.type_code != .Struct && child.type_code != .Array {
+            start := int(child.offset)
+            length := int(child.length)
+            if start + length > len(record) do return false
+        }
+    }
+    return true
+}
+
+// Evaluates a String pushed-down filter by lexicographically comparing the trimmed field
+// bytes against the filter's comparison string per the filter's operator.
+//
+// Parameters:
+//   trimmed: The trimmed field bytes.
+//   filter: The filter definition.
+//
+// Returns:
+//   True if the field satisfies the filter (the record is kept).
+//
+// Allocator behavior:
+//   This procedure does not allocate dynamic memory.
+check_string_filter :: proc(trimmed: []u8, filter: ^bp.FilterDefinition) -> bool {
+    filter_str_slice := filter.val_str_ptr[:filter.val_str_len]
+    cmp := mem.compare(trimmed, filter_str_slice)
+    #partial switch filter.op {
+    case .EqualTo:
+        return cmp == 0
+    case .LessThan:
+        return cmp < 0
+    case .LessThanOrEqual:
+        return cmp <= 0
+    case .GreaterThan:
+        return cmp > 0
+    case .GreaterThanOrEqual:
+        return cmp >= 0
+    }
+    return true
+}
+
+// Evaluates an Int pushed-down filter: parses the field as an integer and compares against
+// the filter's int value per its operator. A parse failure, or a zero treated as null,
+// excludes the record.
+//
+// Parameters:
+//   trimmed: The trimmed field bytes.
+//   filter: The filter definition.
+//   zero_as_null: When true, a parsed 0 is treated as null and fails the filter.
+//
+// Returns:
+//   True if the field satisfies the filter (the record is kept).
+//
+// Allocator behavior:
+//   This procedure does not allocate dynamic memory.
+check_int_filter :: proc(trimmed: []u8, filter: ^bp.FilterDefinition, zero_as_null: bool) -> bool {
+    val, parse_ok := writer.parse_long_fast(trimmed)
+    if !parse_ok do return false
+    if val == 0 && zero_as_null do return false
+    
+    #partial switch filter.op {
+    case .EqualTo:
+        return i32(val) == filter.val_int
+    case .LessThan:
+        return i32(val) < filter.val_int
+    case .LessThanOrEqual:
+        return i32(val) <= filter.val_int
+    case .GreaterThan:
+        return i32(val) > filter.val_int
+    case .GreaterThanOrEqual:
+        return i32(val) >= filter.val_int
+    }
+    return true
+}
+
+// Evaluates a Long pushed-down filter: parses the field as a 64-bit integer and compares
+// against the filter's long value per its operator. A parse failure, or a zero treated as
+// null, excludes the record.
+//
+// Parameters:
+//   trimmed: The trimmed field bytes.
+//   filter: The filter definition.
+//   zero_as_null: When true, a parsed 0 is treated as null and fails the filter.
+//
+// Returns:
+//   True if the field satisfies the filter (the record is kept).
+//
+// Allocator behavior:
+//   This procedure does not allocate dynamic memory.
+check_long_filter :: proc(trimmed: []u8, filter: ^bp.FilterDefinition, zero_as_null: bool) -> bool {
+    val, parse_ok := writer.parse_long_fast(trimmed)
+    if !parse_ok do return false
+    if val == 0 && zero_as_null do return false
+    
+    #partial switch filter.op {
+    case .EqualTo:
+        return val == filter.val_long
+    case .LessThan:
+        return val < filter.val_long
+    case .LessThanOrEqual:
+        return val <= filter.val_long
+    case .GreaterThan:
+        return val > filter.val_long
+    case .GreaterThanOrEqual:
+        return val >= filter.val_long
+    }
+    return true
+}
+
+// Evaluates one pushed-down filter against a record. Reads the field from the filter's
+// self-described src_offset/src_length, treats a null/out-of-bounds field as failing, then
+// dispatches to the type-specific comparison. Unsupported filter types pass through (kept).
+//
+// Parameters:
+//   engine: The active engine.
+//   record: The raw record bytes.
+//   filter: The filter definition.
+//
+// Returns:
+//   True if the record satisfies the filter (kept), false to exclude it.
+//
+// Allocator behavior:
+//   This procedure does not allocate dynamic memory.
+check_single_filter :: proc(engine: ^engine.EngineInstance, record: []u8, filter: ^bp.FilterDefinition) -> bool {
+    // Read the field by its self-described source location (resolved from the original
+    // schema), NOT via the blueprint — the filter column may be pruned from the output.
+    start := int(filter.src_offset)
+    length := int(filter.src_length)
+    if start + length > len(record) do return false
+    
+    trimmed := writer.trim_space_bytes(record[start : start + length])
+    if writer.is_field_null(engine, trimmed) do return false
+    
+    #partial switch filter.type_code {
+    case .String:
+        return check_string_filter(trimmed, filter)
+    case .Int:
+        return check_int_filter(trimmed, filter, engine.config.zero_numerics_as_null)
+    case .Long:
+        return check_long_filter(trimmed, filter, engine.config.zero_numerics_as_null)
+    }
+    return true
+}
+
+// Evaluates all pushed-down filters against a record with AND semantics, short-circuiting
+// on the first failure.
+//
+// Parameters:
+//   engine: The active engine.
+//   record: The raw record bytes.
+//
+// Returns:
+//   True if the record passes every filter, false if any filter excludes it.
+//
+// Allocator behavior:
+//   This procedure does not allocate dynamic memory.
+evaluate_early_filters :: proc(engine: ^engine.EngineInstance, record: []u8) -> bool {
+    for i in 0..<engine.filter_count {
+        if !check_single_filter(engine, record, &engine.filters[i]) do return false
+    }
+    return true
+}
+
+// Parses every top-level field of a data record into the row writer via the flat schedule.
+// The corrupt/header/trailer columns (when configured) are skipped or nulled. A field that
+// fails to parse marks the record corrupt and, in FailFast mode, flags an engine error and
+// returns immediately; otherwise the field is written null and parsing continues.
+//
+// Parameters:
+//   engine: The active engine.
+//   record: The raw record bytes.
+//   wr: The row writer for the output row.
+//
+// Returns:
+//   corrupt: True if any field failed to parse.
+//
+// Allocator behavior:
+//   This procedure does not itself allocate; variable-width writes may grow the row buffer.
+parse_normal_fields :: proc(engine: ^engine.EngineInstance, record: []u8, wr: ^writer.UnsafeRowWriter) -> (corrupt: bool) {
+    // The corrupt/header/trailer columns are special-cased only when configured.
+    // In the common case all three indices are -1, so a single hoisted branch lets
+    // the loop skip three per-field comparisons.
+    has_special := engine.config.corrupt_field_idx >= 0 ||
+                   engine.config.header_field_idx >= 0 ||
+                   engine.config.trailer_field_idx >= 0
+
+    for i in 0..<engine.schedule.top_level_count {
+        if has_special {
+            if i32(i) == engine.config.corrupt_field_idx do continue
+            if i32(i) == engine.config.header_field_idx || i32(i) == engine.config.trailer_field_idx {
+                writer.row_writer_write_null(wr, u32(i))
+                continue
+            }
+        }
+
+        inst := &engine.schedule.instructions[i]
+        success: bool
+        when PROFILE_COLUMNS {
+            start_cycles := time.read_cycle_counter()
+            success = writer.parse_field_flat(engine, record, inst, wr, engine.schedule.instructions)
+            end_cycles := time.read_cycle_counter()
+            engine.col_parse_cycles[i] += end_cycles - start_cycles
+        } else {
+            success = writer.parse_field_flat(engine, record, inst, wr, engine.schedule.instructions)
+        }
+
+        if !success {
+            corrupt = true
+            if engine.config.mode == .FailFast {
+                engine.error_flagged = true
+                return true
+            }
+            writer.row_writer_write_null(wr, u32(i))
+        }
+    }
+    return corrupt
+}
+
+// Processes one DATA record. In aggregate mode it applies pushed filters then folds the
+// record into the aggregate accumulators (no output row). Otherwise it enforces the row
+// limit, validates bounds (routing malformed records per parse mode), applies filters,
+// builds the output UnsafeRow, handles the corrupt-record column, and commits the row.
+//
+// Parameters:
+//   engine: The active engine.
+//   record: The raw data record bytes.
+//
+// Allocator behavior:
+//   This procedure does not itself allocate; variable-width writes may grow the row buffer.
+parse_normal_record :: proc(engine: ^engine.EngineInstance, record: []u8) {
+    // In aggregate mode, accumulate into the agg accumulators instead of building an
+    // output row. Pushed filters are applied first (filters are self-describing via
+    // src_offset/len, so they work without the column being in the output blueprint),
+    // then the surviving record is folded into the aggregates.
+    if engine.agg_mode {
+        if engine.filter_count > 0 && !evaluate_early_filters(engine, record) do return
+        ag.agg_update_record(engine, record)
+        return
+    }
+
+    if engine.limit > 0 && engine.emitted_count >= engine.limit {
+        engine.destroy_requested = true
+        return
+    }
+    if !validate_record_bounds(engine, record) {
+        handle_malformed_record(engine, record)
+        return
+    }
+    if !evaluate_early_filters(engine, record) do return
+
+    row_buf := writer.get_row_buffer(engine)
+    wr: writer.UnsafeRowWriter
+    writer.row_writer_init(&wr, row_buf, engine.blueprint.field_count, engine)
+
+    record_corrupt := parse_normal_fields(engine, record, &wr)
+    if engine.error_flagged do return
+
+    if !writer.handle_corrupt_record_fields(engine, record, record_corrupt, &wr) do return
+
+    writer.commit_output_slot(engine, row_buf, &wr)
+    engine.emitted_count += 1
+    if engine.limit > 0 && engine.emitted_count >= engine.limit {
+        engine.destroy_requested = true
+    }
+}
+
+// Maintains a sliding window of the last T data records so the final T records can be
+// emitted as trailer rows at EOF. While the pool has room the record is copied in; once
+// full, the oldest buffered record is parsed as a normal data record and the window slides
+// to make room for the new one.
+//
+// Parameters:
+//   engine: The active engine.
+//   record: The raw data record bytes.
+//   T: The trailer window size (skip_trailer_lines).
+//
+// Allocator behavior:
+//   This procedure does not allocate dynamic memory; it copies into the preallocated pool.
+buffer_pending_record :: proc(engine: ^engine.EngineInstance, record: []u8, T: int) {
+    if engine.pending_count < T {
+        idx := engine.pending_count
+        len_to_copy := min(len(record), len(engine.pending_raw_pool[idx]))
+        mem.copy(raw_data(engine.pending_raw_pool[idx]), raw_data(record), len_to_copy)
+        engine.pending_raw_lens[idx] = len_to_copy
+        engine.pending_count += 1
+    } else {
+        oldest := engine.pending_raw_pool[0][:engine.pending_raw_lens[0]]
+        parse_normal_record(engine, oldest)
+        
+        for i in 0..<T - 1 {
+            mem.copy(raw_data(engine.pending_raw_pool[i]), raw_data(engine.pending_raw_pool[i + 1]), engine.pending_raw_lens[i + 1])
+            engine.pending_raw_lens[i] = engine.pending_raw_lens[i + 1]
+        }
+        
+        idx := T - 1
+        len_to_copy := min(len(record), len(engine.pending_raw_pool[idx]))
+        mem.copy(raw_data(engine.pending_raw_pool[idx]), raw_data(record), len_to_copy)
+        engine.pending_raw_lens[idx] = len_to_copy
+    }
+}
+
+// Routes one raw record by its determined type: header records to write_header_row,
+// trailer records to write_trailer_row, and data records either straight to
+// parse_normal_record or into the trailer sliding window when skip_trailer_lines > 0.
+// Increments the parsed-line counter.
+//
+// Parameters:
+//   engine: The active engine.
+//   record: The raw record bytes.
+//
+// Allocator behavior:
+//   This procedure does not itself allocate; variable-width writes may grow the row buffer.
+parse_single_record :: proc(engine: ^engine.EngineInstance, record: []u8) {
+    rec_type := determine_record_type(engine, record)
+    engine.lines_parsed += 1
+    
+    if rec_type == .Header {
+        if engine.config.header_field_idx >= 0 {
+            writer.write_header_row(engine, record)
+        }
+        return
+    }
+    if rec_type == .Trailer {
+        if engine.config.trailer_field_idx >= 0 {
+            writer.write_trailer_row(engine, record)
+        }
+        return
+    }
+    
+    T := int(engine.config.skip_trailer_lines)
+    if T == 0 {
+        parse_normal_record(engine, record)
+    } else {
+        buffer_pending_record(engine, record, T)
+    }
+}
+
+// Parses a final unterminated buffer tail (delimited mode at EOF) as one record, if any
+// bytes remain.
+//
+// Parameters:
+//   engine: The active engine.
+//   record: The remaining tail bytes.
+//
+// Allocator behavior:
+//   This procedure does not itself allocate; variable-width writes may grow the row buffer.
+parse_remaining_as_record :: proc(engine: ^engine.EngineInstance, record: []u8) {
+    if len(record) > 0 {
+        parse_single_record(engine, record)
+    }
+}
+
+// Handles a record that failed bounds validation according to the parse mode: FailFast
+// flags an engine error, Permissive emits a corrupt row, and DropMalformed silently drops it.
+//
+// Parameters:
+//   engine: The active engine.
+//   record: The raw malformed record bytes.
+//
+// Allocator behavior:
+//   This procedure does not itself allocate; the Permissive path's row write may grow the
+//   row buffer.
+handle_malformed_record :: proc(engine: ^engine.EngineInstance, record: []u8) {
+    if engine.config.mode == .FailFast {
+        engine.error_flagged = true
+    } else if engine.config.mode == .Permissive {
+        writer.write_corrupt_row(engine, record)
+    }
+}

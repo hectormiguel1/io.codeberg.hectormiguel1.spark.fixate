@@ -1,239 +1,394 @@
-# Fixate: API Layers & Pipelined Architecture Design
+# Fixate: C-ABI FFI Interface Reference
 
-This document defines the interface boundary, shared memory structures, and pipelined execution model for **Fixate**, a hyper-performance fixed-width/delimited parser bridging Apache Spark (Scala/JVM) and a bare-metal parsing engine (Odin).
+This document specifies the C-ABI interface exported by `libfixate_core.so` / `libfixate_core.dylib` / `fixate_core.dll` and consumed by the Scala connector via Java Project Panama downcall handles.
+
+All symbols are exported with `@(export)` and declared `proc "c"` (standard C calling convention). The Scala side binds each symbol using `Linker.nativeLinker().downcallHandle(...)` inside `NativeLibLoader.scala`.
 
 ---
 
-## 1. High-Level Architecture & Spark Integration
+## 1. Shared Data Structures
 
-Fixate integrates directly into the **Spark DataSource V2** API to provide compile-time optimizations, column pruning, and filter pushdown.
+### 1.1 FieldDefinition (96 bytes)
 
 ```mermaid
-graph TD
-    subgraph JVM ["Spark Executor Task JVM"]
-        A["DataSourceReader (DSv2)"] -->|"1. Project / Filter"| B["Compile Schema & Config"]
-        B -->|"2. Zero-Copy Pass"| C["Odin Engine Context"]
-        D["Thread 1: Scala Reader"] -->|"3. Read Hadoop FS"| E["Ring Buffer 1: Raw Chunks"]
-        F["WSCG Task Iterator"] -->|"6. Poll & Clone Row"| G["Ring Buffer 2: Output Rows"]
-    end
-
-    subgraph Odin ["Native Odin Space - Thread 2"]
-        E -->|"4. zlib-ng Decompress (Local)"| H["Local Buffer"]
-        H -->|"5. Line Identify, Slice & Write"| G
-    end
-
-    style D fill:#243a21,stroke:#4e9a43,stroke-width:2px
-    style F fill:#243a21,stroke:#4e9a43,stroke-width:2px
-    style C fill:#3e2d21,stroke:#d27b19,stroke-width:2px
-    style G fill:#212e3e,stroke:#4a76a8,stroke-width:2px
-    style E fill:#212e3e,stroke:#4a76a8,stroke-width:2px
+%%{init: {'theme':'dark'}}%%
+packet-beta
+    0-0:   "type_code (u8) — 0=String 1=Int 2=Long 3=Struct 4=Array 5=Decimal 6=Bool 7=Double 8=Float 9=Short 10=Byte 11=Date 12=Timestamp"
+    1-1:   "precision (u8) — Decimal only"
+    2-2:   "scale (u8) — Decimal only"
+    3-3:   "_padding (u8)"
+    4-7:   "offset (u32) — byte offset in parent record"
+    8-11:  "length (u32) — byte length in parent record"
+    12-15: "_padding"
+    16-23: "nested_fields ptr — ^FieldDefinition (Struct)"
+    24-27: "field_count (u32) — child count (Struct)"
+    28-31: "_padding"
+    32-39: "array_element ptr — ^FieldDefinition (Array)"
+    40-43: "array_count (u32) — fixed element count (Array)"
+    44-47: "_padding"
+    48-55: "true_value_ptr — ^u8 (Boolean)"
+    56-59: "true_value_len (u32) — custom true-string length (Boolean)"
+    60-63: "_padding"
+    64-71: "null_value_ptr — ^u8 (per-column null sentinel)"
+    72-75: "null_value_len (u32)"
+    76-79: "_padding"
+    80-87: "format_ptr — ^u8 (Date/Timestamp parse pattern)"
+    88-91: "format_len (u32)"
+    92-95: "_padding"
 ```
 
-### 1.1 DataSource V2 Execution Lifecycle
-1. **Schema Specifications & Options:** The client defines the file scan schema via `spark.read.format("com.fixate").schema(userSchema).options(configs).load(path)`.
-2. **Column Pruning & Filter Pushdown:** The DataSource implementation extends `SupportsPushDownRequiredColumns` and `SupportsPushDownFilters`. Before code generation, Spark resolves the final set of columns actually referenced by downstream operators.
-3. **Schema Compilation:** Scala compiles this final pruned schema into a flat, binary blueprint layout, writing it directly to a Project Panama `MemorySegment` to pass to Odin.
-4. **Task Execution:** Spark executors invoke the DataSource partition reader, which spawns the reading and parsing pipeline.
+The recursive schema description passed from Scala during initialization. `FixateSchemaCompiler` builds a tree of these structs in the Panama Arena, walking the Spark `DataType` hierarchy recursively. The Scala `Layouts.FieldDefinitionLayout` Panama struct layout mirrors this exactly, and the Odin side enforces the size with `#assert(size_of(FieldDefinition) == 96)`.
 
----
-
-## 2. Pipelined Thread & Ring Buffer Model
-
-To maximize throughput and prevent JVM garbage collection pauses, Fixate uses a lock-free, 2-stage pipelined architecture over shared off-heap memory.
-
-### 2.1 The Two Ring Buffers
-
-| Buffer | Producer | Consumer | Buffer Data Type | Description |
-| :--- | :--- | :--- | :--- | :--- |
-| **Ring Buffer 1 (Raw Chunks)** | Scala Thread 1 | Odin Thread 2 (Parser) | Raw compressed bytes | Receives compressed chunks directly from Hadoop filesystem streams. |
-| **Ring Buffer 2 (Output Rows)** | Odin Thread 2 | Spark WSCG Thread | `OutputRowSlot` descriptors | Contains raw pointers and sizes of parsed Spark-format `UnsafeRow`s. |
-
-### 2.2 Thread Management
-* **Thread 1 (Scala Reader):**
-  Spawns in Scala (or runs as a background task). It reads raw byte chunks using the Hadoop FileSystem API and writes them directly into Ring Buffer 1. It updates Ring Buffer 1's `write_ptr`. If Ring Buffer 1 is full, Thread 1 blocks/waits synchronously until Thread 2 consumes data and frees space. Once data is written, it calls the native notify function to signal the Odin Parser Thread if it was waiting.
-* **Thread 2 (Odin Parser):**
-  Spawns in native Odin during initialization. It runs in a loop, draining compressed chunks from Ring Buffer 1 (blocking if empty), decompressing them locally using **zlib-ng** into a thread-local buffer, scanning for line boundaries, slicing fixed-width records, and writing them into a pre-allocated pool of `UnsafeRow` structs. If Ring Buffer 2 is full (i.e. `write_ptr - read_ptr == capacity`), Thread 2 blocks/waits synchronously until Spark consumes rows and advances `read_ptr`. It then enqueues the row descriptors into Ring Buffer 2 and increments `write_ptr` (the parser index).
-* **Spark Task Thread (Consumer):**
-  The standard Spark executor thread executing WSCG. It blocks synchronously by polling Ring Buffer 2 in a yield/park loop until a row is available (i.e. `write_ptr > read_ptr`) or the `eof` flag is set. When a row is available, it reads the slot descriptor, clones the bytes to a JVM-managed off-heap memory slice, wraps it in Spark's `InternalRow` class, and directly updates `read_ptr` in the Panama memory region to advance it.
-
----
-
-## 3. Shared Memory Layout & Zero-Downcall Interaction
-
-To minimize Panama downcall transition overhead in the hot path, all ring buffer control pointers are exposed directly in the shared memory region.
-
-### 3.1 Ring Buffer Control Header Layout
-
-All ring buffers share a standard control header:
-
-```
-+---------------------------+---------------------------+---------------------------+-----------------------+
-| capacity (i64) - Offset 0 | write_ptr (i64) - Offset 8| read_ptr (i64) - Offset 16| eof (i32) - Offset 24 |
-+---------------------------+---------------------------+---------------------------+-----------------------+
-```
-* **Zero-Copy Off-Heap Control Pointers:** All pointers reside in the shared Panama memory region:
-  - `write_ptr` (Offset 8): The parser index for the next unsafe row in the ring buffer. Written and advanced by the native Odin parser.
-  - `read_ptr` (Offset 16): The last pointer read by Spark. Updated and advanced directly by the Scala code after copying the row's bytes.
-  - `eof` (Offset 24): Set to `1` by Odin when all records are fully parsed and no more rows will ever be written.
-
-### 3.2 Output Row Ring Buffer Slot Layout
-
-Each slot in Ring Buffer 2 is a 16-byte descriptor representing a ready `UnsafeRow`:
-
-```
-+------------------------------------+------------------+------------------+
-| address (uintptr/u64) - Offset 0   | size (i32) - 8   | padding (i32) -12|
-+------------------------------------+------------------+------------------+
-```
-
-### 3.3 Zero-Downcall Consumption Flow (Scala Hot Path)
-Because the headers and slots are in shared off-heap memory, Scala can consume rows without JNI/downcall overhead:
+### 1.2 EngineConfig (64 bytes)
 
 ```mermaid
+%%{init: {'theme':'dark'}}%%
+packet-beta
+    0-0:   "mode (u8) — 0=FailFast 1=Permissive 2=DropMalformed"
+    1-1:   "blank_as_null (bool)"
+    2-2:   "zero_numerics_as_null (bool)"
+    3-3:   "encoding (u8) — 0=UTF-8 1=US-ASCII 2=Latin-1"
+    4-4:   "decimal_rounding_mode (u8) — 0=HalfUp 1=HalfEven 2=Down"
+    5-5:   "pre_touch_arena (bool)"
+    6-6:   "compressed (bool) — false=plaintext (default), true=gzip/zlib inflate"
+    7-7:   "_padding (1 byte)"
+    8-15:  "null_guard ptr — ^u8 (nil if disabled)"
+    16-23: "null_guard_len (int) — 0 if disabled"
+    24-27: "corrupt_field_idx (i32) — schema index, -1 if absent"
+    28-31: "_padding"
+    32-39: "record_length (int) — 0 = delimited"
+    40-43: "skip_header_lines (i32)"
+    44-47: "skip_trailer_lines (i32)"
+    48-51: "header_field_idx (i32)"
+    52-55: "trailer_field_idx (i32)"
+    56-59: "record_type_col_idx (i32)"
+    60-60: "header_indicator (u8)"
+    61-61: "trailer_indicator (u8)"
+    62-62: "data_indicator (u8)"
+    63-63: "_padding"
+```
+
+`compressed` reuses what was formerly a padding byte (offset 6); the struct stays 64 bytes. When
+`false` (the default) the engine reads the input as plaintext and copies bytes verbatim through
+`io_thread_copy_chunk`; the zlib-ng decompressor is not even initialized. When `true` the input is
+treated as a gzip/zlib stream and inflated via `io_thread_decompress_chunk`. The Scala caller sets
+this from the `compression` reader option (`gzip` → true, `none` → false) and fails fast in
+`validateCompression()` when the declared value contradicts the file's leading magic bytes.
+
+### 1.3 FilterDefinition (48 bytes)
+
+```mermaid
+%%{init: {'theme':'dark'}}%%
+packet-beta
+    0-3:   "field_idx (i32) — index in pruned schema"
+    4-4:   "type_code (u8) — 0=String 1=Int 2=Long"
+    5-5:   "op (u8) — 0=EQ 1=LT 2=LTE 3=GT 4=GTE"
+    6-7:   "_padding"
+    8-11:  "val_int (i32) — integer filter value"
+    12-15: "_padding"
+    16-23: "val_long (i64) — long filter value"
+    24-31: "val_str_ptr (^u8) — string filter bytes"
+    32-35: "val_str_len (i32) — string byte count"
+    36-39: "src_offset (u32) — byte offset in raw record (original schema)"
+    40-43: "src_length (u32) — byte length in raw record (original schema)"
+    44-47: "_padding"
+```
+
+The `src_offset` / `src_length` fields make each filter self-describing against the **original** schema, so a filter on a column that was pruned from the output blueprint can still locate its bytes in the raw record. The Odin side enforces the size with `#assert(size_of(FilterDefinition) == 48)`.
+
+### 1.4 FixateAggDef (32 bytes, #packed)
+
+```mermaid
+%%{init: {'theme':'dark'}}%%
+packet-beta
+    0-0:  "op (u8) — 0=COUNT★ 1=SUM 2=MIN 3=MAX 4=COUNT(col)"
+    1-1:  "type_code (u8) — source column FieldType"
+    2-2:  "precision (u8) — source decimal precision"
+    3-3:  "scale (u8) — source decimal scale"
+    4-7:  "src_offset (u32) — byte offset in raw record"
+    8-11: "src_length (u32) — byte length in raw record"
+    12-15:"null_value_len (u32) — per-column null sentinel length (0 = none)"
+    16-23:"null_value_ptr (^u8) — per-column null sentinel bytes (nil if none)"
+    24-31:"_padding (u64) — reserved, must be zero"
+```
+
+`null_value_ptr` / `null_value_len` carry the per-column `null_value` sentinel so a pushed
+aggregate applies the **same null definition as the full-parse path** — see
+[`fixate_set_aggregates`](#fixate_set_aggregates) and the aggregate null-semantics table. The
+Odin side enforces the size with `#assert(size_of(FixateAggDef) == 32)`.
+
+### 1.5 Ring Buffer 1 Header
+
+```mermaid
+%%{init: {'theme':'dark'}}%%
+packet-beta
+    0-7:    "capacity (i64) — initialized once"
+    8-15:   "write_ptr (i64) — monotonic, Thread 1 (Scala)"
+    16-63:  "_pad1 (48 bytes) — cache-line fill"
+    64-71:  "read_ptr (i64) — monotonic, Odin engine"
+    72-127: "_pad2 (56 bytes) — cache-line fill"
+    128-131:"eof (i32) — set by fixate_signal_eof"
+    132-135:"_padding"
+    136-143:"full_stalls_count (i64) — Thread 1"
+    144-151:"full_stalls_time_ns (i64) — Thread 1"
+```
+
+`write_ptr` and `read_ptr` are separated by cache-line padding to prevent false sharing. Space available: `capacity - (write_ptr - read_ptr)`. Ring index: `ptr % capacity`.
+
+---
+
+## 2. Exported Functions
+
+```mermaid
+%%{init: {'theme':'dark'}}%%
 sequenceDiagram
-    autonumber
-    participant Spark as "Spark Executor Thread"
-    participant Scala as "Scala DSv2 Connector"
-    participant RB2 as "Output Row Ring Buffer (Off-Heap)"
-    
-    Spark->>Scala: next() (Check if row available)
-    activate Scala
-    loop Read pointer checks
-        Scala->>RB2: Read read_ptr and write_ptr from Header
-        alt read_ptr == write_ptr (Empty)
-            Scala->>RB2: Read eof from Header
-            alt eof == 1
-                Scala-->>Spark: return false (EOF reached)
-            else eof == 0
-                Scala->>Scala: Thread.yield() or LockSupport.parkNanos(1000)
-            end
-        else read_ptr < write_ptr (Row Ready)
-            Scala->>RB2: Read Slot at (read_ptr % capacity)
-            RB2-->>Scala: return address, size
-            Scala->>Scala: Clone bytes from address into JVM segment
-            Scala->>Scala: Wrap clone in Spark's UnsafeRow
-            Scala->>RB2: Volatile write read_ptr = read_ptr + 1
-            Scala-->>Spark: return true (Row returned)
+    participant Scala
+    participant Native as Odin Engine
+
+    Scala->>Native: fixate_get_required_memory_size(blueprint, config, ...)
+    Native-->>Scala: required bytes (int)
+    Scala->>Scala: Arena.allocate(bytes, 64)
+    Scala->>Native: fixate_initialize(blueprint, config, arena, ...)
+    Native-->>Scala: engine handle (rawptr)
+    Scala->>Native: fixate_get_raw_buffer_address(engine)
+    Native-->>Scala: RB1 address (uintptr)
+    Scala->>Native: fixate_set_aggregates(engine, count, defs) [optional]
+
+    loop I/O daemon
+        Scala->>Native: fixate_notify_pushed(engine)
+    end
+
+    loop batch pull
+        Scala->>Native: fixate_next_rows(engine, max, ptrs, sizes)
+        alt stalled
+            Scala->>Native: fixate_wait_for_data(engine)
         end
     end
-    deactivate Scala
+
+    Scala->>Native: fixate_signal_eof(engine)
+    Scala->>Native: fixate_get_metrics(engine, out)
+    Scala->>Native: fixate_get_column_cycles(engine, out)
+    Scala->>Native: fixate_destroy(engine)
 ```
 
----
+### `fixate_get_required_memory_size`
 
-## 4. C-ABI Interface Specification
+Computes the total off-heap memory required for one engine instance. Call before `fixate_initialize` to size the arena allocation.
 
-The interop interface is exposed via the standard C calling convention (`proc "c"` and `@(export)`):
-
-### 4.1 Data Structures
-
-#### FieldDefinition
-A recursive struct defining the schema coordinates. It aligns to exactly 48 bytes by storing decimal precision and scale within compiler padding:
-```odin
-FieldDefinition :: struct {
-    type_code:      u8,                 // 0=String, 1=Int, 2=Long, 3=Struct, 4=Array, 5=Decimal
-    precision:      u8,                 // Decimal precision (only for type_code = 5)
-    scale:          u8,                 // Decimal scale (only for type_code = 5)
-    _padding:       u8,                 // Remaining padding byte
-    offset:         u32,                // Offset of this field in the parent record
-    length:         u32,                // Length of this field in the parent record
-    nested_fields:  [^]FieldDefinition, // Pointer to child fields for Struct types
-    field_count:    u32,                // Number of child fields for Struct types
-    array_element:  ^FieldDefinition,   // Element definition for Array types
-    array_count:    u32,                // Fixed size of the array for Array types
-}
+```
+fixate_get_required_memory_size(
+    blueprint:         ^FieldDefinition,    -- Pruned data schema
+    header_blueprint:  ^FieldDefinition,    -- Header schema (nil if none)
+    trailer_blueprint: ^FieldDefinition,    -- Trailer schema (nil if none)
+    config:            ^EngineConfig,
+    pool_capacity:     i32,                 -- Unused (reserved)
+    rb1_size:          int,                 -- Ring Buffer 1 size in bytes
+    rb2_slots:         int,                 -- Output slot count (passed but not used as RB2)
+    limit:             i32,                 -- Row limit (-1 = unlimited)
+    filter_count:      i32,
+    filters:           ^FilterDefinition    -- nil if filter_count == 0
+) -> int
 ```
 
-#### EngineConfig
-A configuration struct matching Spark options passed from the client:
-```odin
-EngineConfig :: struct {
-    mode:                  u8,     // 0 = FAILFAST, 1 = PERMISSIVE, 2 = DROPMALFORMED
-    blank_as_null:         bool,   // Parse space-only fields as null
-    zero_numerics_as_null: bool,   // Parse numeric 0 as null
-    encoding:              u8,     // 0 = UTF8, 1 = ASCII, 2 = LATIN1
-    null_guard:            rawptr, // Pointer to null guard sentinel string
-    null_guard_len:        i64,    // Length of null guard sentinel string (0 if none)
-    corrupt_field_idx:     i32,    // Index of corrupt record field in schema (-1 if none)
-    record_length:         i64,    // Total length for delimiter-less records (0 if delimited)
-    skip_header_lines:     i32,    // Number of header lines to skip
-    skip_trailer_lines:    i32,    // Number of trailer lines to skip
-    header_field_idx:      i32,    // Index of header column (-1 if none)
-    trailer_field_idx:     i32,    // Index of trailer column (-1 if none)
-    record_type_col_idx:   i32,    // Index of record type column (-1 if none)
-    header_indicator:      u8,     // Char matching header line
-    trailer_indicator:     u8,     // Char matching trailer line
-    data_indicator:        u8,     // Char matching data line
-}
+Memory accounted for (approximate): `EngineInstance`, `RingBuffer1Header + rb1_size`, `rb1_temp_buf (rb1_size)`, `local_buf (1 MB)`, `row_buffer (max_row_size + 64 KB)`, `batch_row_buffer (4 MB)`, `ParseSchedule`, `Filter definitions`, `Col cycles array`, `Trailer pool (if configured)`.
+
+### `fixate_initialize`
+
+Initializes the engine inside the caller-allocated arena. Returns an opaque pointer to the `EngineInstance` within the arena, which serves as the handle for all subsequent calls.
+
 ```
-
----
-
-### 4.2 Control Functions
-
-```odin
-// 1. Initialize the entire engine pipeline and spawn Thread 2
-fixate_initialize :: proc "c" (
-    blueprint: ^FieldDefinition,
-    header_blueprint: ^FieldDefinition,
+fixate_initialize(
+    blueprint:         ^FieldDefinition,
+    header_blueprint:  ^FieldDefinition,
     trailer_blueprint: ^FieldDefinition,
-    config: ^EngineConfig,
-    pool_capacity: i32,
-    rb1_size: int,
-    rb2_slots: int,
-    delimiter: u8,
-    arena_ptr: rawptr,
-    arena_size: int,
-    limit: i32,
-    filter_count: i32,
-    filters: ^FilterDefinition,
-) -> rawptr // Returns opaque engine handle
-
-// 2. Stop Thread 2 and free all allocated queues and row pools
-fixate_destroy :: proc "c" (engine: rawptr)
-
-// 3. Get the raw address of Ring Buffer 1 to write compressed data chunks
-fixate_get_raw_buffer_address :: proc "c" (engine: rawptr) -> uintptr
-
-// 4. Notify Odin that bytes have been written to Ring Buffer 1.
-// Wakes up Thread 2 to continue decompression and parsing.
-fixate_notify_pushed :: proc "c" (engine: rawptr)
-
-// 5. Signal Odin that the input source has reached EOF.
-// Thread 2 will process remaining data, then flag EOF in Ring Buffer 2.
-fixate_signal_eof :: proc "c" (engine: rawptr)
-
-// 6. Get the address of Ring Buffer 2 to poll and read parsed UnsafeRows
-fixate_get_output_buffer_address :: proc "c" (engine: rawptr) -> uintptr
+    config:            ^EngineConfig,
+    pool_capacity:     i32,
+    rb1_size:          int,
+    rb2_slots:         int,
+    delimiter:         u8,          -- Record delimiter byte (e.g. '\n')
+    arena_ptr:         rawptr,      -- Pre-allocated arena pointer
+    arena_size:        int,
+    limit:             i32,
+    filter_count:      i32,
+    filters:           ^FilterDefinition
+) -> rawptr                         -- Opaque engine handle (nil on failure)
 ```
 
+Sets up Ring Buffer 1, the parse schedule, the batch row buffer, and (if `pre_touch_arena` is set) pre-faults every memory page in the arena. The zlib-ng decompressor is initialized **only when `config.compressed` is `true`**; plaintext input (the default) skips decompressor setup entirely and copies raw bytes through `io_thread_copy_chunk`.
+
+### `fixate_destroy`
+
+Tears down resources created inside the engine (specifically the zlib-ng decompressor stream via `inflateEnd`). Does not free the arena; the caller's Panama `Arena.close()` handles that.
+
+```
+fixate_destroy(engine: rawptr)
+```
+
+### `fixate_get_raw_buffer_address`
+
+Returns the raw address of Ring Buffer 1 (header immediately followed by data). The Scala background reader maps this address to a `MemorySegment` and writes raw input bytes (plaintext or gzip) directly into the circular data region.
+
+```
+fixate_get_raw_buffer_address(engine: rawptr) -> uintptr
+```
+
+### `fixate_notify_pushed`
+
+Posts to the internal semaphore (`rb1_sem`) to wake the Odin engine if it is waiting for data. Called by Thread 1 after each write to Ring Buffer 1.
+
+```
+fixate_notify_pushed(engine: rawptr)
+```
+
+### `fixate_signal_eof`
+
+Marks the input stream as exhausted and posts the semaphore. The engine drains any remaining buffered bytes then stops. In aggregate mode, `agg_emit_partial` is called at this point.
+
+```
+fixate_signal_eof(engine: rawptr)
+```
+
+### `fixate_next_rows` (hot path, `isTrivial`)
+
+The primary row-fetch downcall. Annotated `Linker.Option.isTrivial()` in Scala — no GC safepoint transition, keeping the hot path free of JVM stop-the-world overhead.
+
+```
+fixate_next_rows(
+    engine:        rawptr,
+    max_rows:      i32,         -- Maximum rows per call (e.g. 2048)
+    out_row_ptrs:  [^]uintptr,  -- Output: UnsafeRow base addresses
+    out_row_sizes: [^]i32       -- Output: UnsafeRow byte sizes
+) -> i32
+```
+
+Return codes:
+
+| Value | Meaning | Caller action |
+|---|---|---|
+| `> 0` | N rows ready in `out_row_ptrs` / `out_row_sizes` | Consume rows |
+| `0` | EOF — no more rows | Return `false` from `next()` |
+| `-1` | Parse error (FailFast triggered) | Throw `SparkException` |
+| `-2` | Stalled — RB1 empty, EOF not yet signaled | Call `fixate_wait_for_data`, retry |
+
+### `fixate_wait_for_data`
+
+Blocks on `rb1_sem` until Thread 1 pushes more data or signals EOF. Call after `fixate_next_rows` returns `-2`.
+
+```
+fixate_wait_for_data(engine: rawptr)
+```
+
+### `fixate_wait_for_space`
+
+Blocks on `rb1_space_sem` until Ring Buffer 1 has write capacity. Provided for completeness; the Scala background reader implements its own spin-park loop rather than calling this.
+
+```
+fixate_wait_for_space(engine: rawptr)
+```
+
+### `fixate_get_metrics`
+
+Reads telemetry counters from the engine into a `MetricsStruct`.
+
+```
+fixate_get_metrics(engine: rawptr, out: ^MetricsStruct)
+
+MetricsStruct :: struct {
+    rb1_full_stalls_count:    i64,  -- Times Thread 1 waited for RB1 to drain
+    rb1_full_stalls_time_ns:  i64,  -- Total nanoseconds Thread 1 waited
+    rb2_full_stalls_count:    i64,  -- Always 0 (no Ring Buffer 2)
+    rb2_full_stalls_time_ns:  i64,  -- Always 0
+    rb2_empty_stalls_count:   i64,  -- Times Odin engine waited for RB1 data
+    rb2_empty_stalls_time_ns: i64,  -- Total nanoseconds Odin engine waited
+}
+```
+
+### `fixate_get_column_cycles`
+
+Reads per-column CPU cycle profiling counters into a caller-allocated `u64` array of length `field_count`. Used for per-column parse-time profiling in `FixateTelemetryLogger`.
+
+```
+fixate_get_column_cycles(engine: rawptr, out_cycles: ^u64)
+```
+
+### `fixate_set_aggregates`
+
+Configures aggregate-mode operation. Must be called after `fixate_initialize` and before the first `fixate_next_rows`. When `agg_count > 0`, the engine accumulates aggregate state for every DATA record instead of emitting individual rows. One partial-aggregate `UnsafeRow` is emitted at EOF. The defs are copied into a fixed-capacity inline array (`MAX_AGGS = 64`, part of the one-shot arena allocation), so the call performs no heap allocation; `agg_count` is clamped to `MAX_AGGS`.
+
+```
+fixate_set_aggregates(
+    engine:    rawptr,
+    agg_count: i32,
+    agg_defs:  rawptr   -- pointer to array of FixateAggDef (32 bytes each, #packed)
+)
+```
+
+**Aggregate null semantics** (these mirror the full-parse path exactly, so a pushed aggregate
+produces the same value Spark would compute over the parsed rows):
+
+| Op | Counts / accumulates | Null behaviour |
+|---|---|---|
+| `COUNT(*)` | every DATA record | counts all rows, including all-null rows; never null |
+| `COUNT(col)` | non-null values of the column | nulls are ignored; result never null (0 if none) |
+| `SUM` / `MIN` / `MAX` | non-null values of the column | nulls ignored; returns **NULL** (not 0) when zero non-null values were seen |
+
+A value is considered null for the aggregate when **any** of the same three conditions the
+full-parse path applies hold: (1) the global `blank_as_null` / `null_guard` matches the trimmed
+field, (2) the per-column `null_value` sentinel (`FixateAggDef.null_value_ptr/_len`) matches, or
+(3) `zero_numerics_as_null` is set and the parsed numeric value is 0. Because
+`supportCompletePushDown` is `false`, each partition emits one partial row and Spark performs the
+final cross-partition merge.
+
 ---
 
-## 5. Parsing Modes & Malformed Record Handling
+## 3. Panama Layout Mapping
 
-Fixate mirrors Apache Spark's JSON parser execution logic for error tolerance:
+The Scala `Layouts` object defines Panama `StructLayout` instances that exactly mirror the Odin structs. Any mismatch causes silent memory corruption; the sizes listed below are enforced by compile-time `#assert` in the Odin source.
 
-* **FAILFAST Mode (`mode = 0`):**
-  If a record fails to match the expected record length (or contains invalid characters for Int/Long conversions), Odin flags an error state on the instance and sets `eof = 1` immediately, halting the parser. The Scala reader throws a `SparkException` upon seeing this state.
-* **PERMISSIVE Mode (`mode = 1`):**
-  Fields that fail to cast, or records with incorrect lengths, are set to `null` in the Output Row. If a corrupt record field index is configured (`corrupt_field_idx >= 0`), the raw record bytes are written directly to that field as a UTF-8 string.
-* **DROPMALFORMED Mode (`mode = 2`):**
-  If a record fails validation, it is discarded by Odin and never pushed to Ring Buffer 2.
+| Odin struct | Scala constant | Size |
+|---|---|---|
+| `FieldDefinition` | `Layouts.FieldDefinitionLayout` | 96 bytes |
+| `EngineConfig` | `Layouts.EngineConfigLayout` | 64 bytes |
+| `RingBuffer1Header` | `Layouts.RingBuffer1HeaderLayout` | 152 bytes |
+| `RingBuffer2Header` | `Layouts.RingBuffer2HeaderLayout` | 64 bytes (legacy) |
+| `FilterDefinition` | `Layouts.FilterDefinitionLayout` | 48 bytes |
+| `FixateAggDef` | _(serialized inline in Java loop, 32-byte stride)_ | 32 bytes |
 
 ---
 
-## 6. Memory Management & Safety Rules
+## 4. Native Library Loading
 
-> [!IMPORTANT]
-> **Row Cloning Requirement:**
-> Because the native `UnsafeRow` instances are kept in a fixed-size ring pool managed by Odin, slots in the pool are recycled and overwritten as soon as Scala advances the `read_ptr` of Ring Buffer 2. Scala **must** clone the row bytes into its own off-heap memory segment before advancing the pointer.
+`NativeLibLoader` is a Scala singleton object. It initializes at JVM class load time:
 
-> [!WARNING]
-> **Buffer Sizing & Backpressure:**
-> * If Ring Buffer 1 is full, the Scala reader thread must block/wait before pushing more data from Hadoop streams.
-> * If Ring Buffer 2 is full, Thread 2 blocks until the Spark task thread reads and releases rows.
+```mermaid
+%%{init: {'theme':'dark'}}%%
+flowchart TD
+    Load["Class initialization"]:::green
+    Platform["Detect os.name + os.arch\n→ platformDir + libName"]:::green
+    Extract["getResourceAsStream\n/natives/platformDir/libName"]:::green
+    TempFile["Files.createTempFile\nFiles.copy stream → temp"]:::green
+    SysLoad["System.load(tempFile)"]:::green
+    SymLookup["SymbolLookup.libraryLookup(tempFile, Arena.global())"]:::green
+    Handles["linker.downcallHandle()\nfor each exported symbol"]:::green
+    Error["UnsatisfiedLinkError\nat class init time"]:::green
 
-> [!TIP]
-> **Decompression & Build Optimization:**
-> * **Static Linking:** `zlib-ng` is compiled from source statically during the native build and linked directly into `libfixate_core.so` for simplified cluster deployment.
-> * **Automatic Header Detection:** The decompressor in Odin is initialized with a window size of `47` (`15 + 32` for zlib/gzip auto-detection), allowing it to automatically parse both standard GZIP and raw zlib/deflate formats.
+    Load --> Platform --> Extract --> TempFile --> SysLoad --> SymLookup --> Handles
+    Extract -->|not found| Error
+    SysLoad -->|symbol missing| Error
+
+    classDef green fill:#3b1f4f,stroke:#c084fc,stroke-width:2px,color:#f1f5f9
+```
+
+**Platform detection:**
+
+| `os.name` | `os.arch` | `platformDir` | `libName` |
+|---|---|---|---|
+| linux | x86_64 (amd64) | `linux_x64` | `libfixate_core.so` |
+| linux | arm / aarch64 | `linux_arm64` | `libfixate_core.so` |
+| mac / darwin | x86_64 | `osx_x64` | `libfixate_core.dylib` |
+| mac / darwin | arm / aarch64 | `osx_arm64` | `libfixate_core.dylib` |
+| windows | any | `windows_x64` | `fixate_core.dll` |
+
+All `MethodHandle` instances are eagerly bound. Any missing symbol in the loaded library causes `UnsatisfiedLinkError` during class initialization, not on the first call.
+
+`fixate_next_rows` is bound with `Linker.Option.isTrivial()`, which tells the JVM runtime that the native call is short-lived and does not require a GC safepoint transition. This is critical for the hot-path batch pull loop to avoid JVM stop-the-world pauses.
