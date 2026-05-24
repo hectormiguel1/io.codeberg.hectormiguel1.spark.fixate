@@ -309,11 +309,11 @@ test_char_search :: proc(t: ^testing.T) {
     testing.expect(t, sh.char_search_dispatch(raw_data(buf), 'c', 10) == -1, "Expected -1 when searching short prefix")
     testing.expect(t, sh.char_search_dispatch(raw_data(buf), 'c', 20) == 18, "Expected 18 when searching prefix containing index 18")
     
-    testing.expect(t, sh.char_search_avx2(raw_data(buf), 'd', 100) == 45, "AVX2: Expected 45")
+    when ODIN_ARCH == .amd64 do testing.expect(t, sh.char_search_avx2(raw_data(buf), 'd', 100) == 45, "AVX2: Expected 45")
     testing.expect(t, sh.char_search_simd128(raw_data(buf), 'd', 100) == 45, "SIMD128: Expected 45")
     testing.expect(t, sh.char_search_scalar(raw_data(buf), 'd', 100) == 45, "Scalar: Expected 45")
-    
-    testing.expect(t, sh.char_search_avx2(raw_data(buf), 'z', 100) == -1, "AVX2: Expected -1")
+
+    when ODIN_ARCH == .amd64 do testing.expect(t, sh.char_search_avx2(raw_data(buf), 'z', 100) == -1, "AVX2: Expected -1")
     testing.expect(t, sh.char_search_simd128(raw_data(buf), 'z', 100) == -1, "SIMD128: Expected -1")
     testing.expect(t, sh.char_search_scalar(raw_data(buf), 'z', 100) == -1, "Scalar: Expected -1")
 

@@ -23,6 +23,10 @@ CharSearchProc :: #type proc(s: ^byte, c: u8, n: int) -> int
 //
 // Allocator behavior:
 //   This procedure does not allocate dynamic memory.
+// The AVX2 and AVX-512 paths exist only on amd64 (their @(enable_target_feature) procs are
+// invalid for other build targets, e.g. the arm64 cross-compile).
+when ODIN_ARCH == .amd64 {
+
 @(enable_target_feature = "avx2")
 char_search_avx2 :: proc(s: ^byte, c: u8, n: int) -> int {
     i := 0
@@ -90,6 +94,8 @@ char_search_avx512 :: proc(s: ^byte, c: u8, n: int) -> int {
     }
     return -1
 }
+
+} // when ODIN_ARCH == .amd64 (char_search_avx2 / char_search_avx512)
 
 // 128-bit SIMD implementation of the byte search: scans 16 bytes per iteration with a vector
 // compare and trailing-zero scan, falling back to a scalar tail. Used on SSE2 (x86) and arm64.
@@ -191,12 +197,13 @@ char_search_select :: proc() -> CharSearchProc {
 // Allocator behavior:
 //   This procedure does not allocate dynamic memory.
 char_search_dispatch :: proc(s: ^byte, c: u8, n: int) -> int {
-    features := info.cpu_features()
-    if .avx512f in features && .avx512bw in features && .avx512vl in features {
-        return char_search_avx512(s, c, n)
-    } else if .avx2 in features {
-        return char_search_avx2(s, c, n)
-    } else {
-        return char_search_simd128(s, c, n)
+    when ODIN_ARCH == .amd64 {
+        features := info.cpu_features()
+        if .avx512f in features && .avx512bw in features && .avx512vl in features {
+            return char_search_avx512(s, c, n)
+        } else if .avx2 in features {
+            return char_search_avx2(s, c, n)
+        }
     }
+    return char_search_simd128(s, c, n)
 }
