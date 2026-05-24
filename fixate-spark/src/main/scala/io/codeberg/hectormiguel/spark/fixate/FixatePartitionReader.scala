@@ -58,6 +58,11 @@ class FixatePartitionReader(
   private val maxBatch: Int = FixateConstants.MAX_BATCH_SIZE
   private var rowPtrsSegment: MemorySegment = _
   private var rowSizesSegment: MemorySegment = _
+  // The off-heap ptr/size arrays are bulk-copied into these reused JVM arrays once per
+  // batch, so the per-row hot path indexes plain Java arrays (JIT-friendly, no Panama
+  // scope/bounds checks) instead of a MemorySegment.get per field.
+  private val rowAddrs: Array[Long] = new Array[Long](maxBatch)
+  private val rowSizesArr: Array[Int] = new Array[Int](maxBatch)
   private var batchIdx: Int = 0
   private var batchSize: Int = 0
   private var metricsSegment: MemorySegment = _
@@ -356,6 +361,9 @@ class FixatePartitionReader(
         if (res > 0) {
           batchSize = res
           batchIdx = 0
+          // Bulk-copy the off-heap pointer/size arrays into the reused JVM arrays once.
+          MemorySegment.copy(rowPtrsSegment, ValueLayout.JAVA_LONG, 0L, rowAddrs, 0, res)
+          MemorySegment.copy(rowSizesSegment, ValueLayout.JAVA_INT, 0L, rowSizesArr, 0, res)
           loaded = true
         } else if (res == 0) {
           return false // EOF
@@ -368,9 +376,9 @@ class FixatePartitionReader(
       }
     }
     
-    val rowAddr = rowPtrsSegment.get(ValueLayout.JAVA_LONG, batchIdx * 8)
-    val rowSize = rowSizesSegment.get(ValueLayout.JAVA_INT, batchIdx * 4)
-    
+    val rowAddr = rowAddrs(batchIdx)
+    val rowSize = rowSizesArr(batchIdx)
+
     reusableRow.pointTo(null, rowAddr, rowSize)
     currentInternalRow = reusableRow
     recordsEmitted += 1
