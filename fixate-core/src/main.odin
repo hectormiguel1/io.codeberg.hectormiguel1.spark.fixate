@@ -176,7 +176,7 @@ init_buffers_and_dec :: proc(engine_inst: ^eng.EngineInstance, blueprint: ^bp.Fi
     engine_inst.dispatch = eng.Dispatch{
         char_search   = sh.char_search_select(),
         parse_long    = wr.parse_long_fast,
-        parse_f64     = wr.parse_f64_default,
+        parse_f64     = wr.parse_f64_fast,
         parse_decimal = dec.parse_decimal_fast,
     }
 

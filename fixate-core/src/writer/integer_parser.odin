@@ -4,9 +4,69 @@ import "base:intrinsics"
 import "core:strconv"
 
 // parse_f64_default is the scalar f64 kernel: a thin []u8 wrapper over core:strconv's
-// correctly-rounded float parser. It is the default implementation stored behind
-// engine.Dispatch.parse_f64 (a faster SWAR/SIMD float kernel can replace it there).
+// correctly-rounded float parser. It is the fallback implementation; parse_f64_fast is
+// the default stored behind engine.Dispatch.parse_f64.
 parse_f64_default :: proc(s: []u8) -> (val: f64, ok: bool) {
+    return strconv.parse_f64(string(s))
+}
+
+// Exactly-representable f64 powers of ten (10^0..10^22). Beyond 10^22, 10^k is no longer
+// exact in f64, which would break the correctly-rounded fast path below.
+@(rodata)
+POW10_F64 := [23]f64{
+    1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,  1e8,  1e9,  1e10, 1e11,
+    1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+}
+
+// parse_f64_fast parses a plain fixed-point decimal (optional sign, digits, optional '.',
+// digits) via the Clinger fast path: accumulate the significant digits into a u64 mantissa
+// and divide by 10^scale. When the mantissa fits in 2^53 (<=15 digits) and scale <= 22,
+// both f64(mantissa) and POW10_F64[scale] are exact and the single division is
+// correctly rounded — i.e. bit-identical to a correct strconv. Anything outside that
+// envelope (exponent form, too many digits, large scale, leading/trailing junk) falls
+// back to strconv.parse_f64, so the result always matches the scalar parser exactly.
+parse_f64_fast :: proc(s: []u8) -> (val: f64, ok: bool) {
+    n := len(s)
+    if n == 0 do return 0, false
+    i := 0
+    neg := false
+    if s[0] == '-' {
+        neg = true
+        i = 1
+    } else if s[0] == '+' {
+        i = 1
+    }
+
+    mantissa: u64 = 0
+    digits := 0     // count of digits folded into the mantissa
+    scale := 0      // fractional digit count
+    seen_dot := false
+
+    #no_bounds_check {
+        for i < n {
+            c := s[i]
+            if c >= '0' && c <= '9' {
+                mantissa = mantissa * 10 + u64(c - '0')
+                digits += 1
+                if seen_dot do scale += 1
+                i += 1
+            } else if c == '.' && !seen_dot {
+                seen_dot = true
+                i += 1
+            } else {
+                // Exponent form or unexpected byte: defer to the correct scalar parser.
+                return strconv.parse_f64(string(s))
+            }
+        }
+    }
+
+    if digits == 0 do return 0, false
+    if digits <= 15 && scale <= 22 {
+        f := f64(mantissa)
+        if scale > 0 do f = f / POW10_F64[scale]
+        return neg ? -f : f, true
+    }
+    // Outside the exact envelope: fall back for a correctly-rounded result.
     return strconv.parse_f64(string(s))
 }
 

@@ -5,6 +5,7 @@ import "core:fmt"
 import "core:mem"
 import "core:time"
 import "core:sys/info"
+import "core:strconv"
 
 import bp "./blueprint"
 import rb "./ring_buffer"
@@ -252,6 +253,38 @@ test_parse_long_fast_swar :: proc(t: ^testing.T) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Test: parse_f64_fast must be bit-identical to strconv.parse_f64 (the fallback)
+// — the Clinger fast path is correctly rounded, and everything else defers to strconv.
+// ---------------------------------------------------------------------------
+@test
+test_parse_f64_fast :: proc(t: ^testing.T) {
+    check :: proc(t: ^testing.T, s: string) {
+        fast, ok1 := wr.parse_f64_fast(transmute([]u8)s)
+        ref, ok2 := strconv.parse_f64(s)
+        testing.expect(t, ok1 == ok2, fmt.tprintf("parse_f64_fast(%q): ok=%v want %v", s, ok1, ok2))
+        if ok2 {
+            testing.expect(t, transmute(u64)fast == transmute(u64)ref,
+                fmt.tprintf("parse_f64_fast(%q)=%v want %v (bit mismatch)", s, fast, ref))
+        }
+    }
+    fixed := []string{
+        "0", "0.0", "5", "5.0", "-5", "123.456789", "-123.456789", "12.345678",
+        "+1.5", "0.000001", "999999999999999", "12345.6789", ".5", "100.0", "0.50",
+        // Fast-path envelope edges + fallback cases (>15 digits, exponent, huge scale):
+        "1.5e3", "1E10", "1000000000000000.5", "1234567890123456789", "0.00000000000000000001",
+    }
+    for s in fixed do check(t, s)
+
+    // Sweep exact decimal strings (the string is exact, so this validates parity for
+    // whatever value it denotes regardless of magnitude).
+    for a in 0 ..= 499 {
+        for b in 0 ..= 9 {
+            check(t, fmt.tprintf("%d.%06d", a * 13 + b, b * 111111))
+        }
+    }
+}
+
 @test
 test_char_search :: proc(t: ^testing.T) {
     buf := make([]u8, 100)
@@ -370,7 +403,7 @@ make_agg_engine :: proc(defs: []eng.FixateAggDef) -> (engine_inst: ^eng.EngineIn
     engine_inst.dispatch = eng.Dispatch{
         char_search   = sh.char_search_select(),
         parse_long    = wr.parse_long_fast,
-        parse_f64     = wr.parse_f64_default,
+        parse_f64     = wr.parse_f64_fast,
         parse_decimal = dec.parse_decimal_fast,
     }
 
