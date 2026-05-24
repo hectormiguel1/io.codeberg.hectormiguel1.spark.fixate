@@ -1,0 +1,79 @@
+# Forgejo Actions workflow (Codeberg CI) — builds the native engine for the host
+# (linux/amd64) and packages the Scala connector JAR, then uploads it as an artifact.
+#
+# Prerequisites on Codeberg:
+#   - Enable Actions for the repo: Settings -> Units -> Actions.
+#   - Uses Codeberg's shared "docker" runners.
+#
+# NOTE: the build chain (Odin compiler + zlib-ng via CMake + JDK 21/Maven) is not present
+# in stock runner images, so every dependency is installed below. The Odin release asset is
+# resolved dynamically (Odin tags releases by date), so this should keep working as Odin
+# publishes new builds. If a first run fails, the likely spots are the Odin asset match or
+# the artifact-action version — both are easy to pin.
+name: build
+
+on:
+  push:
+    branches: [master, "feat/**"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-jar:
+    runs-on: docker
+    container:
+      image: eclipse-temurin:21-jdk-jammy
+    steps:
+      - name: Install toolchain (git, CMake, C toolchain + linker, Maven)
+        run: |
+          set -eux
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            git cmake make build-essential clang llvm curl unzip ca-certificates maven
+
+      - name: Checkout
+        uses: https://github.com/actions/checkout@v4
+
+      - name: Install Odin (latest prebuilt release)
+        run: |
+          set -eux
+          ODIN_URL=$(curl -fsSL https://api.github.com/repos/odin-lang/Odin/releases/latest \
+            | grep -oE 'https://[^"]*odin-(ubuntu|linux)-amd64[^"]*\.(zip|tar\.gz)' | head -n1)
+          test -n "$ODIN_URL"
+          mkdir -p /opt/odin && cd /tmp
+          curl -fsSL -o odin.pkg "$ODIN_URL"
+          case "$ODIN_URL" in
+            *.zip)    unzip -q odin.pkg -d /opt/odin ;;
+            *.tar.gz) tar -xzf odin.pkg -C /opt/odin ;;
+          esac
+          ODIN_BIN=$(find /opt/odin -maxdepth 4 -type f -name odin | head -n1)
+          chmod +x "$ODIN_BIN"
+          ODIN_DIR=$(dirname "$ODIN_BIN")
+          # Add Odin to PATH and set ODIN_ROOT so it locates its core/base/vendor libs.
+          echo "$ODIN_DIR" >> "$GITHUB_PATH"
+          echo "ODIN_ROOT=$ODIN_DIR" >> "$GITHUB_ENV"
+          "$ODIN_BIN" version
+
+      - name: Build native engine (libfixate_core.so + fixate_generator)
+        run: make -C fixate-core all
+
+      - name: Stage native library into JAR resources
+        run: |
+          set -eux
+          mkdir -p fixate-spark/src/main/resources/natives/linux_x64
+          cp fixate-core/libfixate_core.so \
+             fixate-spark/src/main/resources/natives/linux_x64/libfixate_core.so
+
+      - name: Package JAR (skip tests)
+        run: mvn -B -ntp -f fixate-spark/pom.xml -Dmaven.test.skip=true package
+
+      - name: Upload JAR artifact
+        uses: https://github.com/actions/upload-artifact@v3
+        with:
+          name: fixate-spark-jar
+          path: fixate-spark/target/*.jar
+          if-no-files-found: error

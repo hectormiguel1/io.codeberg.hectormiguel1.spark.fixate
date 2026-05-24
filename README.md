@@ -1,5 +1,6 @@
 # Fixate — High-Performance Fixed-Width Spark Reader
 
+[![build](https://codeberg.org/hectormiguel1/io.codeberg.hectormiguel1.spark.fixate/actions/workflows/build.yaml/badge.svg)](https://codeberg.org/hectormiguel1/io.codeberg.hectormiguel1.spark.fixate/actions)
 [![tests](https://img.shields.io/badge/tests-165%20passing-brightgreen)](#testing)
 [![license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 [![Java](https://img.shields.io/badge/Java-21-orange)](#build-instructions)
