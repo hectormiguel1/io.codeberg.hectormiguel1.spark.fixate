@@ -95,7 +95,7 @@ Implements all four pushdown interfaces. Key decisions:
 
 - **Column pruning**: the pruned schema is stored and later forwarded to both the schema compiler and the native engine. Only pruned columns are compiled into the blueprint.
 - **Limit**: `pushLimit` stores the value and returns `false` so Spark re-enforces the limit as a safety net.
-- **Filters**: `pushFilters` reports a filter as pushed **only if `FixateFilterCompiler.compileOne` actually builds it** — the compiler is the single source of truth, so a filter can never be removed from Spark's post-scan set unless it genuinely compiled (this avoids the prior drift bug where a supported-but-uncompilable filter was silently dropped from both sides, FIX-002). The compiler builds all five comparisons (`EqualTo`, `LessThan`, `LessThanOrEqual`, `GreaterThan`, `GreaterThanOrEqual`) on top-level `StringType`, `IntegerType`, `LongType`, `ShortType`, `ByteType`, and `DateType`, plus `EqualTo` on `BooleanType`. `TimestampType`, `FloatType`, `DoubleType`, `DecimalType`, nested columns, and any literal that fails to coerce (value-level `None`) are returned to Spark for post-scan evaluation.
+- **Filters**: `pushFilters` reports a filter as pushed **only if `FixateFilterCompiler.compileOne` actually builds it** — the compiler is the single source of truth, so a filter can never be removed from Spark's post-scan set unless it genuinely compiled (this avoids the prior drift bug where a supported-but-uncompilable filter was silently dropped from both sides, FIX-002). The compiler builds all five comparisons (`EqualTo`, `LessThan`, `LessThanOrEqual`, `GreaterThan`, `GreaterThanOrEqual`) on top-level `StringType`, `IntegerType`, `LongType`, `ShortType`, `ByteType`, `DateType`, `FloatType`, `DoubleType`, and `DecimalType`, plus `EqualTo` on `BooleanType`. Float/Double carry an f64 comparand in the `val_long` slot (Float compared at f32); Decimal carries the literal string plus the column `precision`/`scale` (offsets 6/7) so the native side parses field and literal to the same unscaled basis. `TimestampType`, nested columns, and any literal that fails to coerce (value-level `None`) are returned to Spark for post-scan evaluation.
 - **Aggregates**: delegates to `FixateAggregateCompiler.compile`. Composes with filter pushdown — the native aggregate accumulator path evaluates any pushed filters before accumulating, so a pushed filter and a pushed aggregate operate over the same matching-row set. Declines (returns `false`) only when the aggregation has a GROUP BY or an unsupported function.
 
 ### 1.4 FixateBatch
@@ -162,13 +162,13 @@ Translates the pushed `sources.Filter` array into `PushedFilter` case class inst
 
 | Spark filter | op code | Supported column types |
 |---|---|---|
-| `EqualTo` | 0 | String, Int, Long, Short, Byte, Date, **Boolean** |
-| `LessThan` | 1 | String, Int, Long, Short, Byte, Date |
-| `LessThanOrEqual` | 2 | String, Int, Long, Short, Byte, Date |
-| `GreaterThan` | 3 | String, Int, Long, Short, Byte, Date |
-| `GreaterThanOrEqual` | 4 | String, Int, Long, Short, Byte, Date |
+| `EqualTo` | 0 | String, Int, Long, Short, Byte, Date, Float, Double, Decimal, **Boolean** |
+| `LessThan` | 1 | String, Int, Long, Short, Byte, Date, Float, Double, Decimal |
+| `LessThanOrEqual` | 2 | String, Int, Long, Short, Byte, Date, Float, Double, Decimal |
+| `GreaterThan` | 3 | String, Int, Long, Short, Byte, Date, Float, Double, Decimal |
+| `GreaterThanOrEqual` | 4 | String, Int, Long, Short, Byte, Date, Float, Double, Decimal |
 
-`Short` / `Byte` reuse the integer comparison path (their values fit in `i32`). `Date` filters carry the epoch-day threshold in `val_int` and overload the `val_str` slot to hold the column's parse `format` (empty ⇒ integer epoch-day). `Boolean` is equality-only. `Timestamp`, `Float`, `Double`, and `Decimal` filters are **not** pushed and stay in Spark.
+`Short` / `Byte` reuse the integer comparison path (their values fit in `i32`). `Date` filters carry the epoch-day threshold in `val_int` and overload the `val_str` slot to hold the column's parse `format` (empty ⇒ integer epoch-day). `Float` / `Double` carry the comparand as an f64 in the `val_long` slot (Float compared at f32). `Decimal` carries the literal in `val_str` plus the column `precision`/`scale` (offsets 6/7) and compares field vs literal as unscaled integers. `Boolean` is equality-only. `Timestamp` and nested-column filters are **not** pushed and stay in Spark.
 
 ### 1.10 NativeLibLoader
 

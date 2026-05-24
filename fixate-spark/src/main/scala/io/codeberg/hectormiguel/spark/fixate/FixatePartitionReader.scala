@@ -170,9 +170,17 @@ class FixatePartitionReader(
       seg.set(ValueLayout.JAVA_INT, offset + 0, f.fieldIdx)
       seg.set(ValueLayout.JAVA_BYTE, offset + 4, f.typeCode)
       seg.set(ValueLayout.JAVA_BYTE, offset + 5, f.op)
+      // precision/scale (offsets 6,7) are used only by Decimal filters.
+      seg.set(ValueLayout.JAVA_BYTE, offset + 6, f.precision)
+      seg.set(ValueLayout.JAVA_BYTE, offset + 7, f.scale)
       seg.set(ValueLayout.JAVA_INT, offset + 8, f.valInt)
       seg.set(ValueLayout.JAVA_LONG, offset + 16, f.valLong)
-      
+      // Float/Double comparand overlays the val_long slot as an f64 (native reads it back as
+      // the f64 bit pattern); Decimal carries its literal in val_str (written below).
+      if (f.typeCode == FixateFieldType.Double || f.typeCode == FixateFieldType.Float) {
+        seg.set(ValueLayout.JAVA_DOUBLE, offset + 16, f.valDouble)
+      }
+
       if (f.valStr != null) {
         val bytes = f.valStr.getBytes("UTF-8")
         val strSeg = arena.allocate(ValueLayout.JAVA_BYTE.byteSize() * bytes.length, 1)

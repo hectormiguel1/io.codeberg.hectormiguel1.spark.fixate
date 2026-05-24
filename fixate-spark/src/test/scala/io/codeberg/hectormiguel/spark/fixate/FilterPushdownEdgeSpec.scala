@@ -8,7 +8,7 @@ import org.apache.spark.sql.types._
  *
  * TEST-004 (Date filter with no `format` metadata; FIX-002 regression for an
  * uncompilable Date value), and TEST-007 (op matrix on Int/Date plus assertions that
- * Timestamp/Float/Double/Decimal/nested-column filters are NOT pushed but still correct).
+ * Float/Double/Decimal filters ARE pushed; Timestamp/nested-column filters are not).
  */
 class FilterPushdownEdgeSpec extends FixateTestBase {
 
@@ -126,16 +126,15 @@ class FilterPushdownEdgeSpec extends FixateTestBase {
     planOf(read().filter(col("dt") > d1)) should include("PushedFilters")
   }
 
-  // ---- TEST-007: Timestamp/Float/Double/Decimal/nested are NOT pushed but still correct ----
+  // ---- TEST-007: Float/Double/Decimal filters ARE pushed; Timestamp/nested are not ----
 
-  test("TEST-007: Float/Double/Decimal/Timestamp filters are NOT pushed yet results are correct") {
-    // f(7) d(9) dec(8) -> the unsupported-for-pushdown numeric types.
-    // f: 1.5,2.5,3.5 | d: 2.5,4.5,6.5 | dec: 10.50,20.50,30.50
+  test("TEST-007: Float/Double/Decimal filters are pushed to native and correct") {
+    // f(7) d(9) dec(8). f: 1.5,2.5,3.5 | d: 2.5,4.5,6.5 | dec: 10.50,20.50,30.50
     val content =
       "001.500002.5000000010.50\n" +
       "002.500004.5000000020.50\n" +
       "003.500006.5000000030.50\n"
-    val path = writeGzipFile("unsupported_numeric.gz", content)
+    val path = writeGzipFile("numeric_pushdown.gz", content)
 
     val schema = new StructType()
       .add("f", FloatType, false, new MetadataBuilder().putLong("length", 7).build())
@@ -144,20 +143,27 @@ class FilterPushdownEdgeSpec extends FixateTestBase {
 
     def read() = spark.read.format(FORMAT).option("compression", "gzip").schema(schema).load(path)
 
-    // Float filter: not pushed (Float absent from supported set) but correct (2.5, 3.5).
+    // Float ordering (pushed): 2.5, 3.5 are > 2.0.
     val fdf = read().filter(col("f") > 2.0f)
-    planOf(fdf) should not include ("PushedFilters: [GreaterThan(f")
-    fdf.collect().length shouldBe 2
+    planOf(fdf) should include("PushedFilters")
+    fdf.collect().map(_.getFloat(0)).sorted.toSeq shouldBe Seq(2.5f, 3.5f)
 
-    // Double filter: not pushed, correct (2.5 and 4.5 are both < 5.0).
+    // Double ordering (pushed): 2.5 and 4.5 are < 5.0.
     val ddf = read().filter(col("d") < 5.0d)
-    planOf(ddf) should not include ("PushedFilters: [LessThan(d")
-    ddf.collect().length shouldBe 2
+    planOf(ddf) should include("PushedFilters")
+    ddf.collect().map(_.getDouble(1)).sorted.toSeq shouldBe Seq(2.5d, 4.5d)
 
-    // Decimal filter: not pushed, correct (20.50, 30.50).
+    // Double equality (pushed): exactly 4.5.
+    read().filter(col("d") === 4.5d).collect().map(_.getDouble(1)).toSeq shouldBe Seq(4.5d)
+
+    // Decimal ordering (pushed): 20.50, 30.50 are >= 20.50.
     val decdf = read().filter(col("dec") >= new java.math.BigDecimal("20.50"))
-    planOf(decdf) should not include ("PushedFilters: [GreaterThanOrEqual(dec")
-    decdf.collect().length shouldBe 2
+    planOf(decdf) should include("PushedFilters")
+    decdf.collect().map(_.getDecimal(2)).map(_.doubleValue).sorted.toSeq shouldBe Seq(20.50, 30.50)
+
+    // Decimal equality + strict less-than (pushed).
+    read().filter(col("dec") === new java.math.BigDecimal("20.50")).collect().length shouldBe 1
+    read().filter(col("dec") < new java.math.BigDecimal("20.50")).collect().map(_.getDecimal(2).doubleValue).toSeq shouldBe Seq(10.50)
   }
 
   test("TEST-007: Timestamp filter is NOT pushed yet results are correct") {

@@ -8,6 +8,7 @@ import "../engine"
 import "../writer"
 import ag "../aggregate"
 import dt "../datetime"
+import dec "../decimal"
 
 // Compile-time gate for per-column parse-cycle profiling (rdtsc in the hot loop).
 // Enable with `-define:FIXATE_PROFILE=true`. Off by default: the two rdtsc reads
@@ -297,10 +298,73 @@ check_single_filter :: proc(engine: ^engine.EngineInstance, record: []u8, filter
         return check_int_filter(engine, trimmed, filter)
     case .Long:
         return check_long_filter(engine, trimmed, filter)
+    case .Double, .Float:
+        return check_double_filter(engine, trimmed, filter)
+    case .Decimal:
+        return check_decimal_filter(engine, trimmed, filter)
     case .Boolean:
         return check_bool_filter(trimmed, filter)
     case .Date:
         return check_date_filter(engine, trimmed, filter)
+    }
+    return true
+}
+
+// check_double_filter evaluates a comparison predicate on a Float/Double column. The field
+// is parsed with the fast-float kernel; the comparand is carried as the f64 bit pattern in
+// val_long (the Scala side rounds it to f32 for Float columns, and a Float field is likewise
+// narrowed to f32 before comparing so both sides share f32 precision).
+check_double_filter :: proc(eng: ^engine.EngineInstance, trimmed: []u8, filter: ^bp.FilterDefinition) -> bool {
+    val, parse_ok := eng.dispatch.parse_f64(trimmed)
+    if !parse_ok do return false
+    if val == 0 && eng.config.zero_numerics_as_null do return false
+    if filter.type_code == .Float do val = f64(f32(val))
+    target := transmute(f64)filter.val_long
+
+    #partial switch filter.op {
+    case .EqualTo:
+        return val == target
+    case .LessThan:
+        return val < target
+    case .LessThanOrEqual:
+        return val <= target
+    case .GreaterThan:
+        return val > target
+    case .GreaterThanOrEqual:
+        return val >= target
+    }
+    return true
+}
+
+// check_decimal_filter evaluates a comparison predicate on a Decimal column. Both the field
+// and the literal (carried as a string in val_str) are parsed to unscaled integers at the
+// column's precision/scale (and the engine's rounding mode), so comparing the unscaled values
+// is exact and matches the full-parse representation.
+check_decimal_filter :: proc(eng: ^engine.EngineInstance, trimmed: []u8, filter: ^bp.FilterDefinition) -> bool {
+    prec := int(filter.precision)
+    scale := int(filter.scale)
+    rmode := int(eng.config.decimal_rounding_mode)
+
+    field_val, ok1 := dec.parse_decimal_fast(trimmed, prec, scale, rmode)
+    if !ok1 do return false
+    if field_val == 0 && eng.config.zero_numerics_as_null do return false
+
+    if filter.val_str_len <= 0 do return true
+    lit := filter.val_str_ptr[:int(filter.val_str_len)]
+    lit_val, ok2 := dec.parse_decimal_fast(lit, prec, scale, rmode)
+    if !ok2 do return true   // unparseable literal: do not exclude (defensive; should not happen)
+
+    #partial switch filter.op {
+    case .EqualTo:
+        return field_val == lit_val
+    case .LessThan:
+        return field_val < lit_val
+    case .LessThanOrEqual:
+        return field_val <= lit_val
+    case .GreaterThan:
+        return field_val > lit_val
+    case .GreaterThanOrEqual:
+        return field_val >= lit_val
     }
     return true
 }

@@ -34,6 +34,7 @@ Last reviewed: 2026-05-24 (multi-agent correctness + test-coverage review).
 | ENH-001 | — | native datetime | Generalize date/timestamp parsing to support **any valid pattern** (`yyyy`/`uuuu`/`yy`, `MM`/`M`, `dd`/`d`, `HH`/`H`, `mm`, `ss`, `SSS`, arbitrary separators + quoted literals, compact `yyyyMMdd`/`yyyyMM`/`uuuuMMdd`/`uuuuMM`, etc.) instead of a fixed allow-list. Missing day defaults to 1; missing time defaults to 00:00:00. | ✅ (datetime_test general-format procs; Scala `DateTimeFormatSpec`) |
 | ENH-002 | — | native datetime | Per-column `timezone` metadata + in-value offset tokens (`X`/`XX`/`XXX`) for `TimestampType`. Resolution: offset token in value (per-row, DST-correct) → fixed `timezone` metadata offset (conveyed via a `\x00TZ<secs>` suffix on the format bytes, no struct change) → UTC default. DST-bearing IANA zones in metadata are rejected with a clear error. | ✅ (datetime_test offset/suffix procs; Scala `DateTimeFormatSpec` TZ tests) |
 | ENH-003 | — | aggregate | `COUNT(col)` pushdown now also covers `StringType` (counts non-null), since the native CountCol path only needs null detection. | ✅ (`AggregatePushdownEdgeSpec` TEST-008) |
+| ENH-004 | — | filter | Filter pushdown extended to `FloatType` / `DoubleType` (f64 comparand in `val_long`, Float at f32) and `DecimalType` (field + literal parsed to the same unscaled precision/scale) for all five comparison ops — within the 48-byte `FilterDefinition` ABI (named the 6/7 padding `precision`/`scale`). Timestamp still post-scan (tz parity). | ✅ (`FilterPushdownEdgeSpec` TEST-007) |
 
 ---
 

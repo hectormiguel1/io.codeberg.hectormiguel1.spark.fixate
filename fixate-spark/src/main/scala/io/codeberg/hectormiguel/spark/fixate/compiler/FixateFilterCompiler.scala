@@ -22,7 +22,13 @@ case class PushedFilter(
     valLong: Long,
     valStr: String,
     srcOffset: Int,
-    srcLength: Int
+    srcLength: Int,
+    // Float/Double comparand (serialized into the val_long slot as an f64); Decimal carries
+    // the literal in valStr plus the column precision/scale so the native side parses both
+    // field and literal to the same unscaled basis.
+    valDouble: Double = 0.0,
+    precision: Byte = 0,
+    scale: Byte = 0
 )
 
 /**
@@ -110,6 +116,20 @@ object FixateFilterCompiler {
         buildIntVal(value).map(v => PushedFilter(fieldIdx, FixateFieldType.ByteType, op, v, 0L, null, off, len))
       case LongType =>
         buildLongVal(value).map(v => PushedFilter(fieldIdx, FixateFieldType.Long, op, 0, v, null, off, len))
+      case FloatType =>
+        // Compare at f32 precision: round the comparand to f32 (the native side narrows the
+        // parsed field to f32 too), so both sides share the column's stored precision.
+        buildDoubleVal(value).map(d =>
+          PushedFilter(fieldIdx, FixateFieldType.Float, op, 0, 0L, null, off, len, valDouble = d.toFloat.toDouble))
+      case DoubleType =>
+        buildDoubleVal(value).map(d =>
+          PushedFilter(fieldIdx, FixateFieldType.Double, op, 0, 0L, null, off, len, valDouble = d))
+      case dt: DecimalType =>
+        // Carry the literal as a plain (non-scientific) string; the native side parses it and
+        // the field to the same precision/scale and compares the unscaled integers.
+        buildDecimalStr(value).map(s =>
+          PushedFilter(fieldIdx, FixateFieldType.Decimal, op, 0, 0L, s, off, len,
+            precision = dt.precision.toByte, scale = dt.scale.toByte))
       case BooleanType if op == 0 => // only EqualTo is pushed for booleans
         val b = value match {
           case bv: java.lang.Boolean => bv.booleanValue()
@@ -176,5 +196,24 @@ object FixateFilterCompiler {
     case n: Number => Some(n.longValue())
     case s: String => try Some(s.trim.toLong) catch { case _: NumberFormatException => None }
     case _         => None
+  }
+
+  /** Coerces a Float/Double filter value to a Double comparand; None (not pushed) on
+   * null/unparseable, so Spark evaluates it post-scan. */
+  private def buildDoubleVal(value: Any): Option[Double] = value match {
+    case n: Number => Some(n.doubleValue())
+    case s: String => try Some(s.trim.toDouble) catch { case _: NumberFormatException => None }
+    case _         => None
+  }
+
+  /** Coerces a Decimal filter value to a plain (non-scientific) decimal string the native
+   * decimal parser accepts; None (not pushed) on null/unsupported forms. */
+  private def buildDecimalStr(value: Any): Option[String] = value match {
+    case bd: java.math.BigDecimal              => Some(bd.toPlainString)
+    case d: org.apache.spark.sql.types.Decimal => Some(d.toJavaBigDecimal.toPlainString)
+    case bd: BigDecimal                        => Some(bd.bigDecimal.toPlainString)
+    case n: Number                             => Some(BigDecimal(n.toString).bigDecimal.toPlainString)
+    case s: String => try Some(BigDecimal(s.trim).bigDecimal.toPlainString) catch { case _: NumberFormatException => None }
+    case _                                     => None
   }
 }

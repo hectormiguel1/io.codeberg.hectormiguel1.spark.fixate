@@ -83,13 +83,14 @@ this from the `compression` reader option (`gzip` → true, `none` → false) an
 %%{init: {'theme':'dark'}}%%
 packet-beta
     0-3:   "field_idx (i32) — index in pruned schema"
-    4-4:   "type_code (u8) — 1=Int 2=Long 6=Bool 9=Short 10=Byte 11=Date 0=String"
+    4-4:   "type_code (u8) — 0=String 1=Int 2=Long 5=Decimal 6=Bool 7=Double 8=Float 9=Short 10=Byte 11=Date"
     5-5:   "op (u8) — 0=EQ 1=LT 2=LTE 3=GT 4=GTE (Bool: EQ only)"
-    6-7:   "_padding"
-    8-11:  "val_int (i32) — integer filter value"
+    6-6:   "precision (u8) — Decimal filters only"
+    7-7:   "scale (u8) — Decimal filters only"
+    8-11:  "val_int (i32) — integer/Date filter value"
     12-15: "_padding"
-    16-23: "val_long (i64) — long filter value"
-    24-31: "val_str_ptr (^u8) — string filter bytes"
+    16-23: "val_long (i64) — long value, OR f64 comparand for Float/Double"
+    24-31: "val_str_ptr (^u8) — String bytes / Date format / Decimal literal"
     32-35: "val_str_len (i32) — string byte count"
     36-39: "src_offset (u32) — byte offset in raw record (original schema)"
     40-43: "src_length (u32) — byte length in raw record (original schema)"
@@ -98,7 +99,7 @@ packet-beta
 
 The `src_offset` / `src_length` fields make each filter self-describing against the **original** schema, so a filter on a column that was pruned from the output blueprint can still locate its bytes in the raw record. The Odin side enforces the size with `#assert(size_of(FilterDefinition) == 48)`.
 
-Pushable types: `String`, `Int`, `Long`, `Short`, `Byte`, `Date` accept all five ops; `Boolean` accepts `EQ` only. `Short` / `Byte` reuse the integer comparison path (their values fit in `i32`, carried in `val_int`). For `Date` filters, `val_int` carries the epoch-day threshold and the **`val_str` slot is overloaded to carry the column's parse `format`** (empty ⇒ the field is an integer epoch-day); the native `check_date_filter` parses the field with that format and compares as epoch days. `Timestamp`, `Float`, `Double`, and `Decimal` filters are **not** pushed (they stay in Spark), so they never produce a `FilterDefinition`.
+Pushable types: `String`, `Int`, `Long`, `Short`, `Byte`, `Date`, `Float`, `Double`, `Decimal` accept all five ops; `Boolean` accepts `EQ` only. `Short` / `Byte` reuse the integer comparison path (their values fit in `i32`, carried in `val_int`). For `Date` filters, `val_int` carries the epoch-day threshold and the **`val_str` slot is overloaded to carry the column's parse `format`** (empty ⇒ integer epoch-day); `check_date_filter` parses the field with that format and compares as epoch days. For `Float` / `Double`, the **`val_long` slot carries the f64 comparand** (Float compared at f32); `check_double_filter` parses the field with the fast-float kernel. For `Decimal`, `precision`/`scale` (offsets 6/7) plus the **literal string in `val_str`** let `check_decimal_filter` parse field and literal to the same unscaled integer and compare exactly. `Timestamp` and nested-column filters are **not** pushed (they stay in Spark), so they never produce a `FilterDefinition`.
 
 ### 1.4 FixateAggDef (48 bytes, #packed)
 

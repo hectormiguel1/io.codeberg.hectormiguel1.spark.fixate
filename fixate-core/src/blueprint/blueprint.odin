@@ -218,6 +218,11 @@ FilterDefinition :: struct {
     field_idx:      i32,
     type_code:      FieldType,
     op:             FilterType,
+    // precision/scale are meaningful only for Decimal filters (fill what was padding at
+    // offsets 6-7). For Float/Double filters the comparand is stored in val_long as the
+    // f64 bit pattern; for Decimal the literal is carried as a string in val_str.
+    precision:      u8,
+    scale:          u8,
     val_int:        i32,
     val_long:       i64,
     val_str_ptr:    [^]u8,

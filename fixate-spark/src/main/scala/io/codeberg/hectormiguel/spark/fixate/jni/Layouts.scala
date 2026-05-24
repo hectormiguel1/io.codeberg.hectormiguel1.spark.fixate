@@ -124,7 +124,8 @@ object Layouts {
     ValueLayout.JAVA_INT.withName("field_idx"),
     ValueLayout.JAVA_BYTE.withName("type_code"),
     ValueLayout.JAVA_BYTE.withName("op"),
-    MemoryLayout.paddingLayout(2),
+    ValueLayout.JAVA_BYTE.withName("precision"), // Decimal filters only
+    ValueLayout.JAVA_BYTE.withName("scale"),     // Decimal filters only
     ValueLayout.JAVA_INT.withName("val_int"),
     MemoryLayout.paddingLayout(4),
     ValueLayout.JAVA_LONG.withName("val_long"),

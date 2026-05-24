@@ -394,8 +394,8 @@ flowchart TD
     Prune["pruneColumns()\nOnly requested columns\ncompiled into blueprint"]:::green
     LimitQ{"LIMIT\npushed?"}:::green
     Limit["pushLimit(n)\nEngine stops after n records\nSpark re-checks as safety net"]:::green
-    FilterQ{"Filter on top-level\nString / Int / Long / Short / Byte / Date\n(all 5 ops) or Boolean (= only)?"}:::green
-    Filter["pushFilters()\nEqualTo (all types), LessThan/LTE/GT/GTE\n(ordered types only)\npassed to native FilterDefinition\nTimestamp / Float / Double / Decimal → Spark"]:::green
+    FilterQ{"Filter on top-level\nString / Int / Long / Short / Byte / Date / Float / Double / Decimal\n(all 5 ops) or Boolean (= only)?"}:::green
+    Filter["pushFilters()\nEqualTo + LessThan/LTE/GT/GTE\n(Boolean: = only)\npassed to native FilterDefinition\nTimestamp / nested → Spark"]:::green
     FilterFB["Unsupported filters\nreturned to Spark"]:::green
     AggQ{"Global aggregate\nno GROUP BY?"}:::green
     Agg["pushAggregation()\nCOUNT★, COUNT(col), SUM, MIN, MAX\nApplies any pushed filters, then accumulates\none partial row/partition; Spark merges"]:::green
@@ -427,7 +427,7 @@ flowchart TD
 |---|---|
 | `SupportsPushDownRequiredColumns` | Only columns referenced by the query are compiled into the native blueprint and parsed. |
 | `SupportsPushDownLimit` | The limit value is forwarded to the native engine. `pushLimit` returns `false` so Spark re-enforces the limit as a safety net. |
-| `SupportsPushDownFilters` | `EqualTo`, `LessThan`, `LessThanOrEqual`, `GreaterThan`, `GreaterThanOrEqual` on top-level `StringType`, `IntegerType`, `LongType`, `ShortType`, `ByteType`, and `DateType` columns; `EqualTo` only on `BooleanType`. All other predicates (including any on `TimestampType`, `FloatType`, `DoubleType`, `DecimalType`, or nested columns) are returned to Spark for post-scan evaluation. |
+| `SupportsPushDownFilters` | `EqualTo`, `LessThan`, `LessThanOrEqual`, `GreaterThan`, `GreaterThanOrEqual` on top-level `StringType`, `IntegerType`, `LongType`, `ShortType`, `ByteType`, `DateType`, `FloatType`, `DoubleType`, and `DecimalType` columns; `EqualTo` only on `BooleanType`. Predicates on `TimestampType` or nested columns (and any literal that fails to coerce) are returned to Spark for post-scan evaluation. |
 | `SupportsPushDownAggregates` | Global COUNT(\*), COUNT(col), SUM, MIN, MAX with no GROUP BY. Aggregate pushdown **composes with filter pushdown** — the native accumulator path applies any pushed filters before accumulating, so only matching rows are counted/summed. Each partition emits one partial-aggregate row; Spark performs the final merge. `supportCompletePushDown` returns `false`. **Declined under `mode=DROPMALFORMED`** — the accumulator fast-path treats a malformed field as null and never drops a record, so it cannot reproduce DROPMALFORMED's row-drop; Spark does the full parse + drop + aggregate instead (FAILFAST/PERMISSIVE push normally). |
 
 ### Filter-pushdown type coverage
@@ -443,8 +443,9 @@ A filter on a top-level column is pushed to the native engine only for the types
 | `ByteType` | ✅ | ✅ | shares the native integer path |
 | `DateType` | ✅ | ✅ | format-aware; compared as epoch days |
 | `BooleanType` | ✅ | ❌ | equality only (no ordering predicates) |
+| `FloatType` / `DoubleType` | ✅ | ✅ | parsed via the fast-float kernel; compared at the column's precision (Float at f32) |
+| `DecimalType(p,s)` | ✅ | ✅ | field and literal parsed to the same unscaled `p`/`s` and compared exactly |
 | `TimestampType` | ❌ | ❌ | **not pushed** → post-scan in Spark (literal timezone-parity needs verification) |
-| `FloatType` / `DoubleType` / `DecimalType` | ❌ | ❌ | **not pushed** → post-scan in Spark |
 | nested `StructType` / `ArrayType` | ❌ | ❌ | only top-level columns are pushable |
 
 ### Aggregate-pushdown type coverage
@@ -714,7 +715,7 @@ Benchmark data files are stored under `benchmark_data/<layout>/benchmark_N.gz` a
 ## Known Limitations
 
 - **`DateType` / `TimestampType` parse a general `format` pattern** (see *Date & timestamp parsing*) with full calendar/leap-year validation. With no `format`, the field is read as an integer epoch value (epoch-days for Date, epoch-micros for Timestamp). Timestamp timezone is taken from an offset token in the value, else the `timezone` metadata, else UTC; **DST-bearing IANA zones in `timezone` metadata are rejected** (a fixed column offset can't represent DST — use an offset token in the `format` instead).
-- **Filter pushdown is limited to top-level scalar columns.** Pushable types are `StringType`, `IntegerType`, `LongType`, `ShortType`, `ByteType`, and `DateType` (all five comparison ops), plus `BooleanType` (equality only). Filters on nested `StructType` / `ArrayType` columns, or on `TimestampType`, `DecimalType`, or float/double columns, are not pushed to the native engine and are evaluated by Spark. (Timestamp filters are deliberately left to Spark pending timezone-parity verification of the literal.)
+- **Filter pushdown is limited to top-level scalar columns.** Pushable types are `StringType`, `IntegerType`, `LongType`, `ShortType`, `ByteType`, `DateType`, `FloatType`, `DoubleType`, and `DecimalType` (all five comparison ops), plus `BooleanType` (equality only). Filters on nested `StructType` / `ArrayType` columns, or on `TimestampType`, are not pushed and are evaluated by Spark. (Timestamp filters are deliberately left to Spark pending timezone-parity verification of the literal.)
 - **Aggregate pushdown is partial only.** Each partition emits one partial-aggregate row and Spark performs the final cross-partition merge; `supportCompletePushDown` returns `false`. (Pushed filters and a pushed aggregate do compose — filtered rows are excluded from the accumulation.)
 - **No schema inference.** A schema must be supplied via `.schema(...)`.
 - **One partition per file.** Each matched file maps to exactly one `InputPartition`. There is no intra-file splitting.
