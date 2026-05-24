@@ -163,11 +163,17 @@ object PerformanceBenchmark {
       schema: org.apache.spark.sql.types.StructType
   ): DataFrame = {
     val path = new File(typeDir, "benchmark_*.gz").getAbsolutePath
+    // RB1 (compressed-input ring) and the reader's IO chunk are tunable for the benchmark.
+    // Default RB1 = 16 MB (8x the IO chunk) — keeps the inflate consumer fed and cuts the
+    // wrap-around copy / producer-stall frequency. io_buffer_size default 4 MB.
+    val rb1Size = System.getProperty("benchmark.rb1.size", (16 * 1024 * 1024).toString)
+    val ioBufSize = System.getProperty("benchmark.io.buffer", (4 * 1024 * 1024).toString)
     val readDf = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
       .option("compression", "gzip")
       .schema(schema)
-      .option("io_buffer_size", (2 * 1024 * 1024).toString)
+      .option("io_buffer_size", ioBufSize)
+      .option("rb1_size", rb1Size)
       .load(path)
     println("=== SAMPLE DATAFRAME ===")
     readDf.show(5, truncate = false)

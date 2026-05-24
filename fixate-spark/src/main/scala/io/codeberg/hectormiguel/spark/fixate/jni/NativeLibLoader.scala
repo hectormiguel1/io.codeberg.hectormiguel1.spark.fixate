@@ -64,12 +64,11 @@ object NativeLibLoader {
       ValueLayout.ADDRESS,
       ValueLayout.ADDRESS,
       ValueLayout.ADDRESS,
-      ValueLayout.JAVA_INT,
-      ValueLayout.JAVA_LONG,
       ValueLayout.JAVA_LONG,
       ValueLayout.JAVA_INT,
       ValueLayout.JAVA_INT,
-      ValueLayout.ADDRESS
+      ValueLayout.ADDRESS,
+      ValueLayout.JAVA_LONG
     )
   )
 
@@ -82,15 +81,14 @@ object NativeLibLoader {
       ValueLayout.ADDRESS,
       ValueLayout.ADDRESS,
       ValueLayout.ADDRESS,
-      ValueLayout.JAVA_INT,
-      ValueLayout.JAVA_LONG,
       ValueLayout.JAVA_LONG,
       ValueLayout.JAVA_BYTE,
       ValueLayout.ADDRESS,
       ValueLayout.JAVA_LONG,
       ValueLayout.JAVA_INT,
       ValueLayout.JAVA_INT,
-      ValueLayout.ADDRESS
+      ValueLayout.ADDRESS,
+      ValueLayout.JAVA_LONG
     )
   )
 

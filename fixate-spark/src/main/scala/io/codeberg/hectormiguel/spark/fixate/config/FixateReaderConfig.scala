@@ -24,7 +24,6 @@ import org.apache.spark.sql.types.StructType
  * @param trailerIndicator Character indicator for trailer records.
  * @param dataIndicator Character indicator for data records.
  * @param ioBufferSize Buffered I/O stream reader size.
- * @param rb2Slots Output queue slots capacity.
  * @param rb1Size Decompression ring buffer size.
  * @param lineDelimiter Byte representation of the line delimiter.
  * @param compressed If true the input is gzip and is inflated natively; if false (default) it is read as plaintext.
@@ -48,7 +47,6 @@ case class FixateReaderConfig(
     trailerIndicator: Byte,
     dataIndicator: Byte,
     ioBufferSize: Int,
-    rb2Slots: Int,
     rb1Size: Long,
     lineDelimiter: Byte,
     compressed: Boolean
@@ -71,17 +69,6 @@ object FixateReaderConfig {
     val indicator = parseIndicatorConfigs(options)
     val layout = parseLayoutConfigs(options, schema)
     
-    val rb2Slots = try {
-      val v = options.getOrDefault("rb2_slots", "1024").toInt
-      if (v <= 0) {
-        throw new IllegalArgumentException("Invalid 'rb2_slots' configuration: must be positive")
-      }
-      v
-    } catch {
-      case e: NumberFormatException =>
-        throw new IllegalArgumentException("Invalid 'rb2_slots' configuration: " + e.getMessage, e)
-    }
-
     val rb1Size = try {
       val v = options.getOrDefault("rb1_size", "1048576").toLong
       if (v <= 0) {
@@ -126,7 +113,6 @@ object FixateReaderConfig {
       trailerIndicator = indicator._2,
       dataIndicator = indicator._3,
       ioBufferSize = basic._8,
-      rb2Slots = rb2Slots,
       rb1Size = rb1Size,
       lineDelimiter = lineDelimiter,
       compressed = compressed

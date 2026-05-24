@@ -56,6 +56,11 @@ class FixatePartitionReader(
   private var rb1Addr: MemorySegment = MemorySegment.NULL
   private var rb1Capacity: Long = 0
   private val maxBatch: Int = FixateConstants.MAX_BATCH_SIZE
+  // Decode (local_buf) size: the buffer inflate decompresses into and the parser consumes
+  // from. A small fixed size (decoupled from io_buffer_size) so it stays L2-resident — see
+  // FixateConstants.DECODE_BUFFER_SIZE for the perf rationale (bigger only adds inflate cache
+  // misses).
+  private val decodeBufferSize: Long = FixateConstants.DECODE_BUFFER_SIZE
   private var rowPtrsSegment: MemorySegment = _
   private var rowSizesSegment: MemorySegment = _
   // The off-heap ptr/size arrays are bulk-copied into these reused JVM arrays once per
@@ -201,7 +206,7 @@ class FixatePartitionReader(
       throw new IllegalArgumentException(
         s"Required off-heap memory for ring buffers ($requiredMemorySize bytes) " +
         s"exceeds the executor memory size ($executorMemory bytes). " +
-        s"Please reduce 'rb1_size' or 'rb2_slots', or increase 'spark.executor.memory'."
+        s"Please reduce 'rb1_size', or increase 'spark.executor.memory'."
       )
     }
   }
@@ -228,8 +233,9 @@ class FixatePartitionReader(
   private def getRequiredMemory(filterCount: Int, filtersSegment: MemorySegment): Long = {
     NativeLibLoader.fixate_get_required_memory_size.invoke(
       blueprintSegment, headerBlueprintSegment, trailerBlueprintSegment, configSegment,
-      JInteger.valueOf(config.rb2Slots), JLong.valueOf(config.rb1Size), JLong.valueOf(config.rb2Slots.toLong),
-      JInteger.valueOf(limit), JInteger.valueOf(filterCount), filtersSegment
+      JLong.valueOf(config.rb1Size),
+      JInteger.valueOf(limit), JInteger.valueOf(filterCount), filtersSegment,
+      JLong.valueOf(decodeBufferSize)
     ).asInstanceOf[Long]
   }
 
@@ -245,9 +251,10 @@ class FixatePartitionReader(
   private def callFixateInitialize(filterCount: Int, filtersSegment: MemorySegment, nativeArenaSegment: MemorySegment, requiredMemorySize: Long): MemorySegment = {
     NativeLibLoader.fixate_initialize.invoke(
       blueprintSegment, headerBlueprintSegment, trailerBlueprintSegment, configSegment,
-      JInteger.valueOf(config.rb2Slots), JLong.valueOf(config.rb1Size), JLong.valueOf(config.rb2Slots.toLong),
+      JLong.valueOf(config.rb1Size),
       JByte.valueOf(config.lineDelimiter), nativeArenaSegment, JLong.valueOf(requiredMemorySize),
-      JInteger.valueOf(limit), JInteger.valueOf(filterCount), filtersSegment
+      JInteger.valueOf(limit), JInteger.valueOf(filterCount), filtersSegment,
+      JLong.valueOf(decodeBufferSize)
     ).asInstanceOf[MemorySegment]
   }
 
@@ -493,10 +500,9 @@ class FixatePartitionReader(
     Array(
       FixateTaskMetric("rb1_full_stalls_count", counters._1),
       FixateTaskMetric("rb1_full_stalls_time_ms", counters._2 / 1000000L),
-      FixateTaskMetric("rb2_full_stalls_count", counters._3),
-      FixateTaskMetric("rb2_full_stalls_time_ms", counters._4 / 1000000L),
-      FixateTaskMetric("rb2_empty_stalls_count", counters._5),
-      FixateTaskMetric("rb2_empty_stalls_time_ms", counters._6 / 1000000L),
+      FixateTaskMetric("empty_stalls_count", counters._3),
+      FixateTaskMetric("empty_stalls_time_ms", counters._4 / 1000000L),
+      FixateTaskMetric("uncompressed_bytes_read", counters._5),
       FixateTaskMetric("splits_count", 1L),
       FixateTaskMetric("size_of_files", fileSize),
       FixateTaskMetric("file_index", fileIndex.toLong)

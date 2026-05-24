@@ -149,12 +149,10 @@ EngineInstance :: struct {
     null_guard_slice:   []u8,
     
     rb1_header:         ^rb.RingBuffer1Header,
-    rb1_data:           []u8,
     rb1_data_ptr:       rawptr,
     rb1_sem:            sync.Sema,
     rb1_space_sem:      sync.Sema,
-    rb1_temp_buf:       []u8,
-    
+
     local_buf:          []u8,
     local_read_offset:  int,
     local_write_offset: int,
@@ -179,6 +177,10 @@ EngineInstance :: struct {
     
     empty_stalls_count:   i64,
     empty_stalls_time_ns: i64,
+    // Running total of uncompressed (decompressed, or verbatim for plaintext) bytes the
+    // consumer has produced into local_buf. A single i64 add per inflate/copy step — cheap
+    // — surfaced per task via fixate_get_metrics as the uncompressed_bytes_read metric.
+    uncompressed_bytes:   i64,
     col_parse_cycles:     []u64,
     
     pending_raw_pool:   [][]u8,
@@ -210,15 +212,14 @@ EngineInstance :: struct {
 }
 
 // MetricsStruct is the FFI output struct filled by fixate_get_metrics with stall counters
-// reported back to the Scala telemetry logger. (RB2 fields are retained for ABI stability;
-// the engine no longer uses a second ring buffer, so the RB2 "full" fields read as zero.)
+// reported back to the Scala telemetry logger: RB1 full stalls and the parser input-wait
+// (empty) stalls.
 MetricsStruct :: struct {
     rb1_full_stalls_count:   i64,
     rb1_full_stalls_time_ns: i64,
-    rb2_full_stalls_count:   i64,
-    rb2_full_stalls_time_ns: i64,
-    rb2_empty_stalls_count:   i64,
-    rb2_empty_stalls_time_ns: i64,
+    empty_stalls_count:      i64,
+    empty_stalls_time_ns:    i64,
+    uncompressed_bytes:      i64,
 }
 
 // Stores the caller-provided blueprints on the engine and compiles the main blueprint
@@ -294,10 +295,7 @@ engine_queues_init :: proc(engine: ^EngineInstance, rb1_size: int) {
     engine.rb1_header.full_stalls_count = 0
     engine.rb1_header.full_stalls_time_ns = 0
     
-    engine.rb1_data = rb1_mem[size_of(rb.RingBuffer1Header):]
-    engine.rb1_data_ptr = raw_data(engine.rb1_data)
-    
-    engine.rb1_temp_buf, _ = mem.alloc_bytes(rb1_size, 8, engine.allocator)
+    engine.rb1_data_ptr = raw_data(rb1_mem[size_of(rb.RingBuffer1Header):])
 }
 
 // Allocates the output buffers: the single-row row_buffer (max row size plus 64 KiB

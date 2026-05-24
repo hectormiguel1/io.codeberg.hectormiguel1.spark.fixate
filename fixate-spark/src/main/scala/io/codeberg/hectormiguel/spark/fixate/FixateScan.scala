@@ -74,10 +74,9 @@ class FixateScan(
     Array(
       new RingBuffer1FullStallsCountMetric(),
       new RingBuffer1FullStallsTimeMetric(),
-      new RingBuffer2FullStallsCountMetric(),
-      new RingBuffer2FullStallsTimeMetric(),
-      new RingBuffer2EmptyStallsCountMetric(),
-      new RingBuffer2EmptyStallsTimeMetric(),
+      new EmptyStallsCountMetric(),
+      new EmptyStallsTimeMetric(),
+      new UncompressedBytesReadMetric(),
       new SplitsCountMetric(),
       new SizeOfFilesMetric(),
       new FileIndexMetric()

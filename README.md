@@ -36,7 +36,7 @@ flowchart TD
     NativeEngine["Native Odin Engine\nruns on Spark task thread\nvia fixate_next_rows downcall"]:::orange
     ZLIB["zlib-ng (if compression=gzip)\nstatically linked, built with AVX-512\nauto GZIP/zlib detection\nelse verbatim copy"]:::orange
     SIMD["SIMD Delimiter Scanner\nAVX-512 (64B) → AVX2 (32B) → SSE2 (16B) → scalar\nchosen at init by CPUID"]:::orange
-    Parser["Field Parser\nzero-trim int/long\ndecimal i64/i128 fast path\nUnsafeRow serialization"]:::orange
+    Parser["Field Parser\nSWAR int/long + fast-float\ndecimal i64/i128 fast path\nUnsafeRow serialization"]:::orange
     BatchBuf["4 MB Batch Row Buffer\noff-heap UnsafeRow bytes"]:::blue
     SparkTask["Spark Task Thread\nFixatePartitionReader.next()\nreusableRow.pointTo — zero copy"]:::green
     Catalyst["Catalyst Execution Engine\nWhole-Stage Code Generation"]:::green
@@ -61,9 +61,14 @@ flowchart TD
 - **Single off-heap arena.** The entire memory footprint for one partition reader — the ring buffer, decompressor scratch, row buffers, blueprint trees, and filter tables — lives in one Panama `Arena.allocate(size, 64)` call. The native engine never calls `malloc`/`free` during parsing.
 - **Batch pull API.** The Spark task thread calls `fixate_next_rows(engine, 2048, ptrArray, sizeArray)` and receives up to `MAX_BATCH_SIZE` (2048) UnsafeRow pointers per downcall. The downcall is annotated `Linker.Option.isTrivial()` — no GC safepoint transition, no stop-the-world overhead.
 - **SIMD delimiter scanning.** At initialization the Odin engine resolves the fastest byte-search routine for the host CPU by CPUID: AVX-512 (64B) → AVX2 (32B) → SSE2 (16B) → scalar. The AVX-512 path (`simd.u8x64` compare with a 64-bit lane mask) is chosen only when `avx512f` + `avx512bw` + `avx512vl` are all present at runtime (`avx512vl` is required because the 64-lane compare legalizes through 256-bit masked compares); otherwise it falls back to AVX2 → SSE2 → scalar. Selection is purely runtime — the shared library still builds for baseline x86-64 and only executes the AVX-512 instructions on capable CPUs. A scalar tail handles the remaining bytes.
-- **Zero-trim numeric parsing.** Integer and long parsers skip leading spaces and accumulate digits in one pass, avoiding an explicit whitespace-strip phase for well-formed numeric fields.
+- **Kernel dispatch table.** The byte-scan and numeric-parse kernels (`char_search`, `parse_long`, `parse_f64`, `parse_decimal`) are resolved once at engine init by CPUID and bundled into a single `Dispatch` struct on the `EngineInstance` (populated in `fixate_initialize`). The per-field hot loops call straight through `eng.dispatch.<kernel>` — no per-call CPU-feature query or type-keyed re-selection — so a faster kernel can be slotted in behind the pointer without touching the loops. (This replaced the old single `char_search_fn` field.)
+- **SWAR integer parsing.** `parse_long_fast` parses **8 ASCII digits per 64-bit word** — mask the low nibble and fold adjacent digit groups with three multiply/shift steps, after `swar_all_digits` validates the word is all digits (little-endian gated; a non-digit word falls back to the scalar loop). It also takes a width-aware fast path: ≤18-digit inputs skip the per-digit overflow-guard divide (10^18 − 1 cannot overflow i64), keeping the precise guard only for 19+ digit inputs.
+- **Fast-float kernel.** `parse_f64_fast` takes the Clinger fast path: accumulate the significant digits into a u64 mantissa and divide by 10^scale via an exact `POW10_F64` table when digits ≤ 15 and scale ≤ 22 (both operands are exact in f64, so the single division is correctly rounded and bit-identical to `strconv.parse_f64`). Exponent form, too many digits, or any junk byte falls back to `strconv.parse_f64`. It is the default behind `eng.dispatch.parse_f64`.
+- **Bulk ptr/size array read.** Per batch refill, `FixatePartitionReader.next()` bulk-copies the engine's off-heap row pointer/size arrays into reused JVM `long[]`/`int[]` once (`MemorySegment.copy`). The per-row hot path then indexes the plain Java arrays instead of issuing a `MemorySegment.get` per row, removing the per-row Panama scope/bounds checks while the emitted `UnsafeRow` stays a zero-copy view into native memory.
 - **zlib-ng decompression.** Statically linked, compiled with AVX-512. zlib-ng runtime-dispatches AVX-512 variants relevant to the inflate/decompression path on capable CPUs — `inflate_fast_avx512`, `chunkmemset_safe_avx512`, and `crc32_vpclmulqdq_avx512` (gzip's CRC32 over decompressed bytes), plus `adler32_avx512` for zlib streams — gated by its own CPUID dispatch (nothing needs enabling). Initialized with `windowBits = 47` (= 15 + 32) for automatic GZIP/zlib/deflate header detection. **Only initialized when the input is gzip** (`compression=gzip`).
 - **Plaintext fast path.** The default `compression=none` reads uncompressed input: bytes drained from Ring Buffer 1 are copied verbatim into the decode buffer (`io_thread_copy_chunk`) with no inflate step, and the decompressor is never set up.
+- **Zero-copy inflate feed (no copy amplification).** `io_thread_setup_stream_inputs` (`fixate-core/src/parser/io_thread.odin`) hands zlib-ng a direct pointer into Ring Buffer 1's contiguous span up to the ring boundary — it never stages the unread bytes through a temporary buffer. When the unread span wraps the ring, the wrapped tail is consumed on the next call once the read index wraps to `0`. (The old path copied the *entire* unread RB1 span — up to `rb1_size` — into a `rb1_temp_buf` on every inflate step, while inflate only consumed enough input to fill its output buffer; that produced a hundreds-fold memcpy amplification that scaled with `rb1_size`. The `rb1_temp_buf` allocation has been removed entirely.) This change dropped a full-parse pass on a 12 × 1.2 GB gzip benchmark from ~410–440 s to ~138 s (~3×), and a `perf` profile showed libc `memcpy` fall from 44.3% to 0.3% of CPU — the workload is now genuinely parse-bound (~50% parsing, ~12% JVM, ~1% inflate).
+- **Configurable decode buffer.** The native decode/inflate-output buffer (`local_buf`) is sized as `max(1 MB, 4 × io_buffer_size)` — 16 MB at the default 4 MB `io_buffer_size`. The sizing constants live in `FixateConstants` (`DECODE_BUFFER_IO_MULTIPLIER`, `MIN_DECODE_BUFFER_SIZE`) and the value is threaded to the native engine as the `decode_buf_size` parameter on `fixate_initialize` / `fixate_get_required_memory_size`. A larger decode buffer lets the parser run longer stretches between inflate refills, improving instruction-cache and branch-predictor reuse on the parse hot path (decompression and parsing run serially on the same Spark task thread).
 
 ---
 
@@ -168,8 +173,7 @@ block-beta
     blueprint["FieldDefinition tree\n(blueprint)"]:1
     rb1hdr["RB1 Control Header\n(capacity/write_ptr/read_ptr/eof/stalls)"]:1
     rb1data["Ring Buffer 1 Data\nrb1_size bytes\n(compressed input)"]:1
-    rb1tmp["RB1 Temp Buffer\nrb1_size bytes\n(wrap-around contiguous read)"]:1
-    localbuf["Local Decomp Buffer\n1 MB"]:1
+    localbuf["Local Decode Buffer\nmax(1 MB, 4 × io_buffer_size)\n(16 MB default)"]:1
     rowbuf["Row Buffer\nmax_row_size + 64 KB\n(single-row scratch)"]:1
     batchbuf["Batch Row Buffer\n4 MB\n(UnsafeRow bytes)"]:1
     sched["ParseSchedule\nflat instruction array"]:1
@@ -232,7 +236,7 @@ classDiagram
     class FixateScan:::green {
         +readSchema() pruned or agg partial
         +toBatch() FixateBatch
-        +supportedCustomMetrics() 9 metrics
+        +supportedCustomMetrics() custom metrics
     }
 
     class FixateBatch:::green {
@@ -297,8 +301,8 @@ classDiagram
 | `ArrayType` | 4 | UnsafeArrayData bytes | Fixed element count; `array_count` metadata required |
 | `DecimalType(p,s)` | 5 | p ≤ 18: inline `i64`; p > 18: BigInteger bytes (var-len) | See decimal fast-path below |
 | `BooleanType` | 6 | inline `i32` (0 or 1) | Custom `true_value` via field metadata |
-| `DoubleType` | 7 | inline `f64` | `strconv.parse_f64` |
-| `FloatType` | 8 | inline `f32` | `strconv.parse_f64`, cast to f32 |
+| `DoubleType` | 7 | inline `f64` | `parse_f64_fast` (Clinger fast path; falls back to `strconv.parse_f64`) |
+| `FloatType` | 8 | inline `f32` | `parse_f64_fast`, cast to f32 |
 | `ShortType` | 9 | inline `i16` | Bounds-checked integer |
 | `ByteType` | 10 | inline `u8` | Bounds-checked integer |
 | `DateType` | 11 | inline `i32` (epoch-days) | Parsed via `format` metadata (`yyyy-MM-dd`, `yyyyMMdd`, `MM/dd/yyyy`); falls back to integer epoch-days when no format is given |
@@ -465,18 +469,17 @@ All option names support both snake_case (canonical) and camelCase (legacy, depr
 | `data_indicator` | `D` | First byte identifying a data record. |
 | `record_type_column` | `record_type` | Schema column used to route header/trailer/data records. |
 | `rb1_size` | `1048576` (1 MB) | Ring Buffer 1 size in bytes. Increase to 2–8 MB when I/O is faster than decompression. |
-| `rb2_slots` | `1024` | Legacy slot parameter (passed to native but not used as a second ring buffer). |
-| `io_buffer_size` | `4194304` (4 MB) | JVM-side Hadoop read buffer size in bytes. |
+| `io_buffer_size` | `4194304` (4 MB) | JVM-side Hadoop read buffer size in bytes. Also scales the native decode buffer (`local_buf = max(1 MB, 4 × io_buffer_size)`). |
 
 ### Pipeline tuning using Spark UI metrics
 
-Nine custom metrics are exposed per partition in the Spark UI:
+Custom metrics are exposed per partition in the Spark UI:
 
 | Metric | High value indicates |
 |---|---|
 | `rb1_full_stalls_count` / `rb1_full_stalls_time_ms` | Odin cannot consume compressed data fast enough; increase `rb1_size` or simplify the schema. |
-| `rb2_empty_stalls_count` / `rb2_empty_stalls_time_ms` | Hadoop I/O is the bottleneck; increase `io_buffer_size` or `rb1_size`. |
-| `rb2_full_stalls_count` / `rb2_full_stalls_time_ms` | Legacy metric; currently always 0. |
+| `empty_stalls_count` / `empty_stalls_time_ms` | The parser is starved for input (Hadoop I/O is the bottleneck); increase `io_buffer_size` or `rb1_size`. (These measure the parser's input-wait stalls — they always have, despite the former `rb2_`-prefixed names; there is no second ring buffer.) |
+| `uncompressed_bytes_read` | Total uncompressed (decompressed, or verbatim for plaintext) bytes processed by the task, summed in the Spark SQL UI. A cheap running counter incremented by inflate's produced bytes per step. |
 
 For best CPU utilization, set `spark.task.cpus = 2` so the Scala I/O daemon and the Spark task thread do not compete for a single core.
 
@@ -637,6 +640,14 @@ make benchmark BENCHMARK_SIZE=0.5 BENCHMARK_FILES=5 BENCHMARK_BASELINE=true
 ### Honest finding
 
 Baseline 2 is roughly **1.5× faster than the naive substring baseline** — the JVM-side parser optimizations are real. Against Baseline 2, Fixate still runs about **1.7–2.5× faster on full-work phases** (full scan, projection, filter that produces rows) and **far higher on the pushdown phases** (column pruning, `COUNT(*)`, selective predicates, aggregates), where a row-producing JVM parser cannot avoid materializing work that Fixate skips in the native engine.
+
+The latest measured **Phase 1 (full schema, 110 columns)** full-parse time for Fixate is **~30.2 s average over 5 runs (min 29.8 s)** on the 24-file × 0.15 GB flat dataset on a 24-core box.
+
+> **Note:** the ~30.2 s Phase 1 figure above predates the decompression copy-amplification fix and has not been re-measured against current code; treat it as historical.
+
+### Decompression copy-amplification fix
+
+Eliminating the per-step copy of the entire unread Ring-Buffer-1 span into a temp buffer (see *Zero-copy inflate feed* above) was the largest single performance win to date. On a 12 × 1.2 GB gzip dataset, a full-parse pass dropped from **~410–440 s to ~138 s (~3×)**, and a `perf` profile showed libc `memcpy` fall from **44.3% to 0.3%** of CPU. The workload is now genuinely **parse-bound** (~50% parsing, ~12% JVM, ~1% inflate), so further gains come from the field-parsing kernels rather than the I/O path.
 
 ### Benchmark system properties
 

@@ -14,10 +14,9 @@ class BenchmarkMetricListener extends SparkListener {
   private val targetMetricNames = Seq(
     "rb1_full_stalls_count",
     "rb1_full_stalls_time_ms",
-    "rb2_full_stalls_count",
-    "rb2_full_stalls_time_ms",
-    "rb2_empty_stalls_count",
-    "rb2_empty_stalls_time_ms",
+    "empty_stalls_count",
+    "empty_stalls_time_ms",
+    "uncompressed_bytes_read",
     "splits_count",
     "size_of_files"
   )

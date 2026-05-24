@@ -19,35 +19,28 @@ class RingBuffer1FullStallsTimeMetric extends CustomSumMetric {
 }
 
 /**
- * Metric for Ring Buffer 2 full stalls count.
+ * Metric for parser input-wait (empty) stalls count.
  */
-class RingBuffer2FullStallsCountMetric extends CustomSumMetric {
-  override def name(): String = "rb2_full_stalls_count"
-  override def description(): String = "Thread 2 (Odin Parser) Ring Buffer 2 Full Stalls (Count)"
+class EmptyStallsCountMetric extends CustomSumMetric {
+  override def name(): String = "empty_stalls_count"
+  override def description(): String = "Parser input-wait stalls (count)"
 }
 
 /**
- * Metric for Ring Buffer 2 full stalls duration.
+ * Metric for parser input-wait (empty) stalls duration.
  */
-class RingBuffer2FullStallsTimeMetric extends CustomSumMetric {
-  override def name(): String = "rb2_full_stalls_time_ms"
-  override def description(): String = "Thread 2 (Odin Parser) Ring Buffer 2 Stalled Duration (ms)"
+class EmptyStallsTimeMetric extends CustomSumMetric {
+  override def name(): String = "empty_stalls_time_ms"
+  override def description(): String = "Parser input-wait stalled duration (ms)"
 }
 
 /**
- * Metric for Ring Buffer 2 empty stalls count.
+ * Metric for the total uncompressed (decompressed) bytes processed. Summed across tasks in
+ * the Spark SQL UI to report the full uncompressed footprint of the scan.
  */
-class RingBuffer2EmptyStallsCountMetric extends CustomSumMetric {
-  override def name(): String = "rb2_empty_stalls_count"
-  override def description(): String = "Spark Executor Thread Ring Buffer 2 Empty Stalls (Count)"
-}
-
-/**
- * Metric for Ring Buffer 2 empty stalls duration.
- */
-class RingBuffer2EmptyStallsTimeMetric extends CustomSumMetric {
-  override def name(): String = "rb2_empty_stalls_time_ms"
-  override def description(): String = "Spark Executor Thread Ring Buffer 2 Stalled Duration (ms)"
+class UncompressedBytesReadMetric extends CustomSumMetric {
+  override def name(): String = "uncompressed_bytes_read"
+  override def description(): String = "Total uncompressed bytes read"
 }
 
 /**

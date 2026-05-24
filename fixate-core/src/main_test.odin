@@ -96,11 +96,11 @@ test_end_to_end_decompression_and_parsing :: proc(t: ^testing.T) {
         0x00,
     }
     
-    size := fixate_get_required_memory_size(&blueprint, nil, nil, &config, 4, 1024, 4, 0, 0, nil)
+    size := fixate_get_required_memory_size(&blueprint, nil, nil, &config, 1024, 0, 0, nil, 1024 * 1024)
     arena_buf := make([]u8, size)
     defer delete(arena_buf)
 
-    engine_ptr := fixate_initialize(&blueprint, nil, nil, &config, 4, 1024, 4, '\n', raw_data(arena_buf), len(arena_buf), 0, 0, nil)
+    engine_ptr := fixate_initialize(&blueprint, nil, nil, &config, 1024, '\n', raw_data(arena_buf), len(arena_buf), 0, 0, nil, 1024 * 1024)
     context = saved_context
     testing.expect(t, engine_ptr != nil, "Expected non-nil engine handle")
     
@@ -175,11 +175,11 @@ test_end_to_end_plaintext_parsing :: proc(t: ^testing.T) {
 
     plain_data := transmute([]u8)string("1234567890\n")
 
-    size := fixate_get_required_memory_size(&blueprint, nil, nil, &config, 4, 1024, 4, 0, 0, nil)
+    size := fixate_get_required_memory_size(&blueprint, nil, nil, &config, 1024, 0, 0, nil, 1024 * 1024)
     arena_buf := make([]u8, size)
     defer delete(arena_buf)
 
-    engine_ptr := fixate_initialize(&blueprint, nil, nil, &config, 4, 1024, 4, '\n', raw_data(arena_buf), len(arena_buf), 0, 0, nil)
+    engine_ptr := fixate_initialize(&blueprint, nil, nil, &config, 1024, '\n', raw_data(arena_buf), len(arena_buf), 0, 0, nil, 1024 * 1024)
     context = saved_context
     testing.expect(t, engine_ptr != nil, "Expected non-nil engine handle")
 
@@ -806,7 +806,7 @@ test_agg_set_aggregates_ffi :: proc(t: ^testing.T) {
         0x00, 0x00,
     }
 
-    size := fixate_get_required_memory_size(&blueprint, nil, nil, &config, 4, 4096, 4, 0, 0, nil)
+    size := fixate_get_required_memory_size(&blueprint, nil, nil, &config, 4096, 0, 0, nil, 1024 * 1024)
     // Add extra space for the agg_defs and agg_states arrays allocated by fixate_set_aggregates.
     // AggState is 48 bytes (i128 alignment); add generous padding.
     arena_buf := make([]u8, size + 4096)
@@ -814,9 +814,9 @@ test_agg_set_aggregates_ffi :: proc(t: ^testing.T) {
 
     engine_ptr := fixate_initialize(
         &blueprint, nil, nil, &config,
-        4, 4096, 4, '\n',
+        4096, '\n',
         raw_data(arena_buf), len(arena_buf),
-        0, 0, nil,
+        0, 0, nil, 1024 * 1024,
     )
     context = saved_context
     testing.expect(t, engine_ptr != nil, "Expected non-nil engine handle")

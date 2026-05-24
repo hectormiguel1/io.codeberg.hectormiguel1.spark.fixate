@@ -189,16 +189,15 @@ fixate_get_required_memory_size(
     header_blueprint:  ^FieldDefinition,    -- Header schema (nil if none)
     trailer_blueprint: ^FieldDefinition,    -- Trailer schema (nil if none)
     config:            ^EngineConfig,
-    pool_capacity:     i32,                 -- Unused (reserved)
     rb1_size:          int,                 -- Ring Buffer 1 size in bytes
-    rb2_slots:         int,                 -- Output slot count (passed but not used as RB2)
     limit:             i32,                 -- Row limit (-1 = unlimited)
     filter_count:      i32,
-    filters:           ^FilterDefinition    -- nil if filter_count == 0
+    filters:           ^FilterDefinition,   -- nil if filter_count == 0
+    decode_buf_size:   int                  -- Decode buffer (local_buf) size in bytes
 ) -> int
 ```
 
-Memory accounted for (approximate): `EngineInstance`, `RingBuffer1Header + rb1_size`, `rb1_temp_buf (rb1_size)`, `local_buf (1 MB)`, `row_buffer (max_row_size + 64 KB)`, `batch_row_buffer (4 MB)`, `ParseSchedule`, `Filter definitions`, `Col cycles array`, `Trailer pool (if configured)`.
+Memory accounted for (approximate): `EngineInstance`, `RingBuffer1Header + rb1_size`, `local_buf (decode_buf_size)`, `row_buffer (max_row_size + 64 KB)`, `batch_row_buffer (4 MB)`, `ParseSchedule`, `Filter definitions`, `Col cycles array`, `Trailer pool (if configured)`, and the zlib-ng inflate state + window (allocated from the arena via a custom `zalloc`). The vestigial `rb1_temp_buf` (formerly `rb1_size` bytes for staging the wrap-around span) is gone — inflate now reads RB1 in place.
 
 ### `fixate_initialize`
 
@@ -210,19 +209,20 @@ fixate_initialize(
     header_blueprint:  ^FieldDefinition,
     trailer_blueprint: ^FieldDefinition,
     config:            ^EngineConfig,
-    pool_capacity:     i32,
     rb1_size:          int,
-    rb2_slots:         int,
     delimiter:         u8,          -- Record delimiter byte (e.g. '\n')
     arena_ptr:         rawptr,      -- Pre-allocated arena pointer
     arena_size:        int,
     limit:             i32,
     filter_count:      i32,
-    filters:           ^FilterDefinition
+    filters:           ^FilterDefinition,
+    decode_buf_size:   int          -- Decode buffer (local_buf) size in bytes
 ) -> rawptr                         -- Opaque engine handle (nil on failure)
 ```
 
-Sets up Ring Buffer 1, the parse schedule, the batch row buffer, and (if `pre_touch_arena` is set) pre-faults every memory page in the arena. The zlib-ng decompressor is initialized **only when `config.compressed` is `true`**; plaintext input (the default) skips decompressor setup entirely and copies raw bytes through `io_thread_copy_chunk`.
+Sets up Ring Buffer 1, the parse schedule, the batch row buffer, and the `decode_buf_size`-byte decode buffer (`local_buf`), and (if `pre_touch_arena` is set) pre-faults every memory page in the arena. The zlib-ng decompressor is initialized **only when `config.compressed` is `true`**; plaintext input (the default) skips decompressor setup entirely and copies raw bytes through `io_thread_copy_chunk`. The caller sizes `decode_buf_size` as `max(1 MB, 4 × io_buffer_size)` (16 MB at the default 4 MB `io_buffer_size`); the same value must be passed to `fixate_get_required_memory_size`.
+
+> The `pool_capacity` and `rb2_slots` parameters that earlier versions threaded through both calls (vestiges of a removed second ring buffer) have been dropped from the ABI.
 
 ### `fixate_destroy`
 
@@ -304,12 +304,14 @@ fixate_get_metrics(engine: rawptr, out: ^MetricsStruct)
 MetricsStruct :: struct {
     rb1_full_stalls_count:    i64,  -- Times Thread 1 waited for RB1 to drain
     rb1_full_stalls_time_ns:  i64,  -- Total nanoseconds Thread 1 waited
-    rb2_full_stalls_count:    i64,  -- Always 0 (no Ring Buffer 2)
-    rb2_full_stalls_time_ns:  i64,  -- Always 0
-    rb2_empty_stalls_count:   i64,  -- Times Odin engine waited for RB1 data
-    rb2_empty_stalls_time_ns: i64,  -- Total nanoseconds Odin engine waited
+    empty_stalls_count:       i64,  -- Times the Odin engine waited for RB1 input
+    empty_stalls_time_ns:     i64,  -- Total nanoseconds the engine input-waited
 }
 ```
+
+The `empty_stalls_*` fields were formerly named `rb2_empty_stalls_*`; they have always measured the parser's input-wait stalls, never a second ring buffer. The always-zero `rb2_full_stalls_*` fields (a vestige of the removed RB2) have been deleted from the struct.
+
+Beyond the stall counters, the engine maintains a running `uncompressed_bytes` total on the `EngineInstance` — the cumulative uncompressed (decompressed, or verbatim for plaintext) bytes produced into `local_buf`, incremented cheaply by inflate's produced bytes per step. It is surfaced per task as the `uncompressed_bytes_read` Spark custom metric (summed in the Spark SQL UI).
 
 ### `fixate_get_column_cycles`
 
@@ -366,7 +368,6 @@ The Scala `Layouts` object defines Panama `StructLayout` instances that exactly 
 | `FieldDefinition` | `Layouts.FieldDefinitionLayout` | 96 bytes |
 | `EngineConfig` | `Layouts.EngineConfigLayout` | 64 bytes |
 | `RingBuffer1Header` | `Layouts.RingBuffer1HeaderLayout` | 152 bytes |
-| `RingBuffer2Header` | `Layouts.RingBuffer2HeaderLayout` | 64 bytes (legacy) |
 | `FilterDefinition` | `Layouts.FilterDefinitionLayout` | 48 bytes |
 | `FixateAggDef` | _(serialized inline in Java loop, 48-byte stride)_ | 48 bytes |
 

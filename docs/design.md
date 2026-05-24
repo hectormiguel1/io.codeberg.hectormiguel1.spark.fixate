@@ -26,7 +26,7 @@ flowchart LR
         direction TB
         ZLIB["Decode step\ngzip → zlib-ng inflate (AVX-512)\nelse verbatim copy"]:::orange
         SIMD["SIMD delimiter scanner\nAVX-512 (64B) / AVX2 (32B) / SSE2 (16B) / scalar\nchosen at init by CPUID"]:::orange
-        FieldParsers["Field Parsers\nint/long zero-trim\ndecimal i64/i128\nBoolean / String"]:::orange
+        FieldParsers["Field Parsers\nSWAR int/long + fast-float\ndecimal i64/i128\nBoolean / String"]:::orange
         AggAccum["Aggregate Accumulators\nCOUNT / SUM / MIN / MAX"]:::orange
     end
 
@@ -180,8 +180,7 @@ block-beta
     tbp["Trailer blueprint\n(if configured)"]:1
     rb1h["RB1 Control Header\n(cache-line padded)\n152 bytes"]:1
     rb1d["RB1 Data Buffer\nrb1_size bytes\n(compressed input)"]:2
-    rb1t["RB1 Temp Buffer\nrb1_size bytes\n(wrap-around read)"]:1
-    lb["Local Decomp Buffer\n1 MB\n(zlib-ng output)"]:1
+    lb["Local Decode Buffer\nmax(1 MB, 4 × io_buffer_size)\n16 MB default\n(zlib-ng output / verbatim copy)"]:1
     rb["Row Buffer\nmax_row_size + 64 KB\n(single-row scratch)"]:1
     bb["Batch Row Buffer\n4 MB\n(UnsafeRow output)"]:1
     ps["Parse Schedule\nflat ParseInstruction[]\n(compiled from blueprint)"]:1
@@ -220,7 +219,7 @@ flowchart TD
     Decomp["config.compressed?\ngzip → io_thread_decompress_chunk (zlib-ng, AVX-512)\nelse → io_thread_copy_chunk (verbatim)\noutput → local_buf"]:::orange
     ModeQ{"record_length > 0?"}:::orange
     FixedSlice["Slice exactly\nrecord_length bytes"]:::orange
-    DelimScan["SIMD char_search_fn()\nAVX-512 / AVX2 / SSE2 / scalar\nscan for line_delimiter"]:::orange
+    DelimScan["SIMD eng.dispatch.char_search()\nAVX-512 / AVX2 / SSE2 / scalar\nscan for line_delimiter"]:::orange
     BoundsQ{"fixed_bounds_safe?"}:::orange
     BoundsCheck["validate_record_bounds()\nrecord len == record_length"]:::orange
     TypeQ{"record type\nindicator?"}:::orange
@@ -260,7 +259,11 @@ flowchart TD
 The decode step is selected by `EngineConfig.compressed` (byte offset 6, set from the `compression` reader option; default `false`/plaintext):
 
 - **Plaintext** (`compressed == false`, default): `io_thread_copy_chunk` copies the unread Ring Buffer 1 bytes verbatim into `local_buf` (handling the ring wrap-around), advances the read pointer, and posts the space semaphore. The zlib-ng decompressor is never initialized.
-- **Gzip** (`compressed == true`): `io_thread_decompress_chunk` feeds the unread bytes to zlib-ng (`windowBits = 47`, auto GZIP/zlib/deflate header detection) and writes inflated output into `local_buf`.
+- **Gzip** (`compressed == true`): `io_thread_decompress_chunk` feeds the unread bytes to zlib-ng (`windowBits = 47`, auto GZIP/zlib/deflate header detection) and writes inflated output into `local_buf`. `io_thread_setup_stream_inputs` points zlib's `next_in` **directly** at Ring Buffer 1's contiguous span up to the ring boundary (no staging copy); when the unread span wraps the ring, the wrapped tail is consumed on the next call once the read index wraps to `0`.
+
+`local_buf` (the decode output buffer) is sized as `max(1 MB, 4 × io_buffer_size)` — 16 MB at the default 4 MB `io_buffer_size` — and threaded to the native engine as the `decode_buf_size` parameter on `fixate_initialize` / `fixate_get_required_memory_size` (sizing constants in `FixateConstants`: `DECODE_BUFFER_IO_MULTIPLIER`, `MIN_DECODE_BUFFER_SIZE`). A larger decode buffer lets the parser run longer stretches between inflate refills, improving instruction-cache and branch-predictor reuse on the parse hot path (decompression and parsing run serially on the same task thread).
+
+> **Performance note.** An earlier implementation staged the *entire* unread RB1 span (up to `rb1_size`) into a temporary `rb1_temp_buf` on every inflate step, even though inflate only consumed enough input to fill its output buffer — a hundreds-fold memcpy amplification that scaled with `rb1_size`. Feeding the contiguous span directly (and removing `rb1_temp_buf` entirely) dropped a full-parse pass on a 12 × 1.2 GB gzip dataset from ~410–440 s to ~138 s (~3×), with libc `memcpy` falling from 44.3% to 0.3% of CPU in a `perf` profile. The workload is now parse-bound (~50% parsing, ~12% JVM, ~1% inflate).
 
 zlib-ng is statically linked and compiled with AVX-512. It runtime-dispatches AVX-512 variants relevant to the inflate/decompression path on capable CPUs — `inflate_fast_avx512`, `chunkmemset_safe_avx512`, and `crc32_vpclmulqdq_avx512` (gzip's CRC32 over the decompressed bytes), plus `adler32_avx512` for zlib streams — via its own CPUID dispatch, so nothing needs enabling. (`compare256_avx512` / `longest_match_avx512` also exist but are deflate-only and not used by Fixate's read path.)
 
@@ -273,7 +276,7 @@ The Scala `FixatePartitionReader.validateCompression()` peeks the file's leading
 
 ### SIMD delimiter scanning
 
-`char_search_select()` is called once at engine initialization and returns the best available function pointer:
+`char_search_select()` is called once at engine initialization and its result is stored in the engine's `Dispatch` table (see *Kernel dispatch table* below); record demarcation calls it as `eng.dispatch.char_search`. It returns the best available function pointer:
 
 - `char_search_avx512` — loads 64-byte `simd.u8x64` vectors, broadcasts the delimiter, compares with `simd.lanes_eq`, extracts a 64-bit lane mask via `simd.extract_msbs`, finds the first match with `intrinsics.count_trailing_zeros`. Gated `@(enable_target_feature="avx512f,avx512bw,avx512vl")`; `avx512vl` is required because the 64-lane compare legalizes through 256-bit masked compares.
 - `char_search_avx2` — loads 32-byte `simd.u8x32` vectors, broadcasts the delimiter, compares with `simd.lanes_eq`, extracts a bit mask via `simd.extract_msbs`, finds the first match with `intrinsics.count_trailing_zeros`.
@@ -286,9 +289,17 @@ Selection order is **AVX-512 (64B) → AVX2 (32B) → SSE2 (16B) → scalar, cho
 
 `blueprint.build_parse_schedule` pre-computes a flat `ParseInstruction` slice from the recursive `FieldDefinition` tree. The hot path iterates this flat slice with a single `#partial switch` on `type_code`, avoiding recursive function calls and improving branch predictability and cache locality.
 
-### Zero-trim numeric parsing
+### Kernel dispatch table
 
-`parse_int_fast` and `parse_long_fast` skip leading spaces and accumulate ASCII digit values in a single pass. If a non-digit character is encountered they return `{0, false}`, and the caller falls back to `trim_space_bytes` to check null conditions. This eliminates the whitespace-strip phase for well-formed numeric fields.
+The byte-scan and numeric-parse kernels are resolved once at init and bundled into a single `Dispatch` struct (`char_search`, `parse_long`, `parse_f64`, `parse_decimal`) stored on `EngineInstance.dispatch`. `fixate_initialize` populates it — `char_search = char_search_select()`, `parse_long = parse_long_fast`, `parse_f64 = parse_f64_fast`, `parse_decimal = parse_decimal_fast` — and the per-field hot loops call straight through `eng.dispatch.<kernel>(...)`. This removes per-call CPU-feature queries and type-keyed re-selection, and lets a faster kernel be slotted in behind the pointer without touching the loops. It replaced the engine's old single `char_search_fn` function-pointer field.
+
+### SWAR integer parsing
+
+`parse_long_fast` accumulates a sign, then parses **8 ASCII digits per 64-bit word**: `swar_all_digits` branchlessly validates that a little-endian-loaded word is all digits, and `parse_8_digits_swar` masks each byte to its low nibble and folds adjacent 1→2→4→8 digit groups with three multiply/shift steps. A word containing a non-digit breaks out to the scalar tail loop, which re-scans it and returns the parse failure. The SWAR path is gated on `ODIN_ENDIAN == .Little` (the digit-fold constants assume that byte order). It also takes a **width-aware fast path**: ≤18-digit inputs skip the per-digit overflow-guard divide (10^18 − 1 < i64 max cannot overflow), keeping the precise per-digit guard only for 19+ digit inputs — the common fixed-width numeric case avoids a hardware divide per digit. A leading-space-trimmed slice with no non-digit bytes parses in one pass, eliminating an explicit whitespace-strip phase for well-formed numeric fields.
+
+### Fast-float kernel
+
+`parse_f64_fast` (the default behind `eng.dispatch.parse_f64`) takes the **Clinger fast path**: it accumulates the significant digits of a plain fixed-point decimal into a u64 mantissa, tracking the fractional digit count as `scale`, then divides by `10^scale`. When `digits ≤ 15` (mantissa fits in 2^53) and `scale ≤ 22`, both `f64(mantissa)` and `POW10_F64[scale]` are exactly representable, so the single division is correctly rounded — bit-identical to `strconv.parse_f64`. Exponent form, too many digits, a large scale, or any unexpected byte falls back to `strconv.parse_f64`, so the result always matches the scalar parser exactly.
 
 ---
 
@@ -421,16 +432,17 @@ A related parser micro-optimization: `parse_long_fast` skips the per-digit overf
 
 ## 9. Telemetry
 
-`FixateTelemetryLogger` reads off-heap counters from the engine at partition close and logs a summary to executor stderr. Counters are also reported as nine custom Spark `CustomSumMetric` values visible in the Spark UI:
+`FixateTelemetryLogger` reads off-heap counters from the engine at partition close and logs a summary to executor stderr. Counters are also reported as custom Spark `CustomSumMetric` values visible in the Spark UI:
 
 | Metric name | Source | Description |
 |---|---|---|
 | `rb1_full_stalls_count` | RB1 header (off-heap) | Times Thread 1 had to wait for Ring Buffer 1 to drain |
 | `rb1_full_stalls_time_ms` | RB1 header (off-heap) | Total milliseconds Thread 1 spent waiting |
-| `rb2_full_stalls_count` | Always 0 | Legacy metric (no Ring Buffer 2) |
-| `rb2_full_stalls_time_ms` | Always 0 | Legacy metric |
-| `rb2_empty_stalls_count` | `EngineInstance.empty_stalls_count` | Times the Odin engine waited for data in Ring Buffer 1 |
-| `rb2_empty_stalls_time_ms` | `EngineInstance.empty_stalls_time_ns` | Total milliseconds the engine spent waiting |
+| `empty_stalls_count` | `EngineInstance.empty_stalls_count` | Times the Odin engine waited for input in Ring Buffer 1 |
+| `empty_stalls_time_ms` | `EngineInstance.empty_stalls_time_ns` | Total milliseconds the engine spent input-waiting |
+| `uncompressed_bytes_read` | `EngineInstance.uncompressed_bytes` | Total uncompressed (decompressed, or verbatim for plaintext) bytes the task processed into `local_buf`; a cheap running counter incremented by inflate's produced bytes per step |
 | `splits_count` | Always 1 | One partition per file |
 | `size_of_files` | `FileStatus.getLen` | Compressed byte size of the file |
 | `file_index` | `FixateInputPartition.fileIndex` | Zero-based file index within the glob |
+
+The `empty_stalls_*` metrics were formerly prefixed `rb2_empty_stalls_*`; they have always measured the parser's input-wait stalls (never a second ring buffer). The vestigial `rb2_full_stalls_*` metrics — which were always 0 — have been removed.

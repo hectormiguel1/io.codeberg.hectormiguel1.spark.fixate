@@ -185,7 +185,6 @@ Panama `StructLayout` definitions that exactly mirror the Odin structs:
 | `EngineConfigLayout` | `EngineConfig` | 64 bytes |
 | `OutputRowSlotLayout` | _(output row slot)_ | 16 bytes |
 | `RingBuffer1HeaderLayout` | `RingBuffer1Header` | 152 bytes (cache-line padded) |
-| `RingBuffer2HeaderLayout` | _(legacy)_ | 64 bytes |
 | `FilterDefinitionLayout` | `FilterDefinition` | 48 bytes |
 | _(no dedicated layout; serialized inline at 48-byte stride)_ | `FixateAggDef` | 48 bytes |
 
@@ -253,14 +252,14 @@ The central state struct. All memory pointed to by its fields lives within the s
 | `rb1_header` | Ring Buffer 1 control header (within arena) |
 | `rb1_data` | Ring Buffer 1 data bytes slice |
 | `rb1_sem` / `rb1_space_sem` | Semaphores for producer/consumer synchronization |
-| `local_buf` | 1 MB decompression output buffer |
+| `local_buf` | Decode output buffer (inflate output / verbatim copy), sized `max(1 MB, 4 × io_buffer_size)` (16 MB default), threaded in as `decode_buf_size` |
 | `row_buffer` | Single-row scratch buffer (`max_row_size + 64 KB`) |
 | `batch_row_buffer` | 4 MB batch buffer; UnsafeRows written contiguously, 8-byte aligned |
 | `dec` / `dec_initialized` | zlib-ng decompressor state; initialized only when `config.compressed` (gzip). Plaintext input copies bytes verbatim and never sets these up. |
 | `fixed_bounds_safe` | When `true`, per-field bounds checks are skipped on the hot path |
 | `filters` / `filter_count` | Compiled pushed filter array |
 | `agg_mode` / `agg_defs` / `agg_states` | Aggregate accumulator state |
-| `char_search_fn` | Function pointer to best SIMD delimiter scanner |
+| `dispatch` | `Dispatch` table of kernels resolved once at init: `char_search` (best SIMD delimiter scanner), `parse_long`, `parse_f64`, `parse_decimal`. The hot loops call through `eng.dispatch.<kernel>` (replaced the old single `char_search_fn` field). |
 
 **Parse modes** (`ParseMode` enum):
 - `FailFast = 0` (default): sets `error_flagged = true`; engine stops.
@@ -293,13 +292,13 @@ The central state struct. All memory pointed to by its fields lives within the s
 
 **Decode step (compression-aware).** `fixate_next_row_loop_step` branches on `config.compressed`:
 
-- **`io_thread_decompress_chunk`** (gzip) — drains available bytes from Ring Buffer 1 using `rb1_unread_data`, copies them into the engine's `rb1_temp_buf` handling wrap-around, then feeds them to `zlib-ng`. Decompressed bytes accumulate in `local_buf` up to `local_write_offset`.
+- **`io_thread_decompress_chunk`** (gzip) — drains available bytes from Ring Buffer 1 using `rb1_unread_data`, then `io_thread_setup_stream_inputs` points zlib's `next_in` **directly** at the contiguous RB1 span up to the ring boundary (no staging copy). When the unread span wraps the ring, the wrapped tail is consumed on the next call once the read index wraps to `0`. Decompressed bytes accumulate in `local_buf` up to `local_write_offset`. (The former path copied the *entire* unread span into an `rb1_temp_buf` on every inflate step — a hundreds-fold memcpy amplification that scaled with `rb1_size`; `rb1_temp_buf` has been removed. See *§ Decode step* in `docs/design.md` for the perf measurement.)
 - **`io_thread_copy_chunk`** (plaintext, default) — the bytes in Ring Buffer 1 *are* the records, so they are copied verbatim into `local_buf` (handling the ring wrap-around) instead of inflated. The read pointer is advanced and the space semaphore posted exactly as in the inflate path. The decompressor is never initialized when `config.compressed == false`.
 
 **`io_thread_ensure_buffer_space`** — when `local_buf` is nearly full, shifts the unprocessed portion (from `local_read_offset` to `local_write_offset`) to the front.
 
 **`parse_next_record`** — identifies the next complete record in `local_buf`:
-- Delimited mode: calls `char_search_fn` to find the delimiter.
+- Delimited mode: calls `eng.dispatch.char_search` to find the delimiter.
 - Fixed-width mode: slices `record_length` bytes.
 - Validates record length when `record_length > 0`.
 - Dispatches to `write_data_row` (normal records) or header/trailer routing.
@@ -309,8 +308,8 @@ The central state struct. All memory pointed to by its fields lives within the s
 `parse_field_flat` is the hot-path entry point driven by the flat `ParseSchedule`. It executes a single `#partial switch` on `inst.type_code`, then:
 
 1. Calls `is_field_null` (blank-as-null + global null guard) after trimming, then checks the per-column `null_value` sentinel.
-2. For numerics: calls `parse_long_fast`, validates bounds, optionally applies `zero_numerics_as_null`.
-3. For float/double: calls `strconv.parse_f64`.
+2. For numerics: calls `eng.dispatch.parse_long` (`parse_long_fast`), validates bounds, optionally applies `zero_numerics_as_null`.
+3. For float/double: calls `eng.dispatch.parse_f64` (`parse_f64_fast`).
 4. For decimal: calls `decimal.parse_decimal_fast` with precision, scale, and rounding mode.
 5. For date/timestamp: when `format_len > 0`, calls the `fixdatetime` parser with the pattern (producing epoch-days `i32` / epoch-micros `i64`); otherwise parses the field as an integer epoch value.
 6. For struct: delegates to `write_nested_struct_flat`.
@@ -320,7 +319,7 @@ When `fixed_bounds_safe` is `true`, the per-field `start + length > len(record)`
 
 ### 2.6 Integer Parser (`writer/integer_parser.odin`)
 
-`parse_int_fast` and `parse_long_fast` skip leading spaces and accumulate ASCII digit values in a single pass. They return `{0, false}` immediately on any non-digit non-space character. The caller falls back to `trim_space_bytes` only when the fast parse fails. `parse_long_fast` also **skips the per-digit overflow-guard divide for ≤18-digit inputs** (10^18 − 1 < i64 max cannot overflow), keeping the precise per-digit guard only for 19+ digit inputs — the common fixed-width numeric case avoids a hardware divide per digit.
+`parse_long_fast` (the default behind `eng.dispatch.parse_long`) parses a sign then accumulates digits in a single pass, returning `{0, false}` immediately on any non-digit character. It uses **SWAR — 8 ASCII digits per 64-bit word**: `swar_all_digits` branchlessly validates that a little-endian-loaded word is all digits, and `parse_8_digits_swar` masks each byte to its low nibble and folds adjacent 1→2→4→8 digit groups with three multiply/shift steps; a word containing a non-digit breaks out to the scalar tail loop. The SWAR path is gated on `ODIN_ENDIAN == .Little` (the digit-fold constants assume that byte order). `parse_long_fast` also **skips the per-digit overflow-guard divide for ≤18-digit inputs** (10^18 − 1 < i64 max cannot overflow), keeping the precise per-digit guard only for 19+ digit inputs — the common fixed-width numeric case avoids a hardware divide per digit.
 
 ### 2.7 Decimal Parser (`decimal/decimal_parser.odin`)
 
@@ -367,7 +366,7 @@ Wraps zlib-ng (a high-performance fork of zlib) via Odin's `foreign import` syst
 
 ### 2.12 Aggregate Accumulators (`aggregate/aggregate.odin`)
 
-`agg_update_record` is called from `parse_next_record` for each DATA record when `agg_mode` is active. It iterates the `agg_defs` array and updates the corresponding `AggState` accumulator. Integral types (`Byte`/`Short`/`Int`/`Long`) and the ordered date/time/boolean types fold through the `i64` accumulator: `Date` parses to epoch days and `Timestamp` to epoch micros via the column's `format` (`def.format_ptr/_len`, integer epoch fallback when absent), and `Boolean` parses as `0`/`1` so MIN yields `false` and MAX yields `true`. `Decimal` uses the decimal parser (`acc_i128`) and `Float`/`Double` use `strconv.parse_f64` (`acc_f64`). It applies the **same null definition as the full-parse path** before accumulating, in order: global `blank_as_null` / `null_guard` (`is_field_null`), the per-column `null_value` sentinel (`def.null_value_ptr/_len`), and `zero_numerics_as_null` (a parsed numeric `0` becomes null; this does not apply to booleans). `COUNT(*)` counts every DATA record (including all-null rows); `COUNT(col)` and `SUM/MIN/MAX` ignore nulls. `SUM` is reached only for numeric types; for non-numeric columns only `COUNT(col)`/`MIN`/`MAX` accumulate.
+`agg_update_record` is called from `parse_next_record` for each DATA record when `agg_mode` is active. It iterates the `agg_defs` array and updates the corresponding `AggState` accumulator. Integral types (`Byte`/`Short`/`Int`/`Long`) and the ordered date/time/boolean types fold through the `i64` accumulator: `Date` parses to epoch days and `Timestamp` to epoch micros via the column's `format` (`def.format_ptr/_len`, integer epoch fallback when absent), and `Boolean` parses as `0`/`1` so MIN yields `false` and MAX yields `true`. `Decimal` uses the decimal parser (`acc_i128`) and `Float`/`Double` use `eng.dispatch.parse_f64` (`parse_f64_fast`, `acc_f64`). It applies the **same null definition as the full-parse path** before accumulating, in order: global `blank_as_null` / `null_guard` (`is_field_null`), the per-column `null_value` sentinel (`def.null_value_ptr/_len`), and `zero_numerics_as_null` (a parsed numeric `0` becomes null; this does not apply to booleans). `COUNT(*)` counts every DATA record (including all-null rows); `COUNT(col)` and `SUM/MIN/MAX` ignore nulls. `SUM` is reached only for numeric types; for non-numeric columns only `COUNT(col)`/`MIN`/`MAX` accumulate.
 
 The accumulator state lives inline in `EngineInstance` (`agg_defs` / `agg_states`, fixed capacity `MAX_AGGS = 64`), so it is part of the one-shot arena allocation and `fixate_set_aggregates` performs no heap allocation.
 

@@ -80,7 +80,7 @@ parse_f64_fast :: proc(s: []u8) -> (val: f64, ok: bool) {
 //
 // Allocator behavior:
 //   This procedure does not allocate dynamic memory; it returns a subslice.
-trim_space_bytes :: proc(s: []u8) -> []u8 {
+trim_space_bytes :: #force_inline proc(s: []u8) -> []u8 {
     start := 0
     #no_bounds_check {
         for start < len(s) && (s[start] == ' ' || s[start] == '\t' || s[start] == '\r' || s[start] == '\n') {

@@ -12,9 +12,9 @@ import "../engine"
 
 // io_thread_setup_stream_inputs sets up input pointers and lengths for the zlib decompressor stream.
 //
-// If the unread data wraps around the end of Ring Buffer 1, this procedure copies the two parts of
-// the wrapped unread data contiguously into engine's pre-allocated `rb1_temp_buf` and passes it to zlib.
-// Otherwise, it passes a direct pointer to Ring Buffer 1's contiguous memory block.
+// It passes zlib a direct pointer into Ring Buffer 1's contiguous memory block, capping avail_in
+// at the bytes remaining before the ring boundary. When the unread span wraps, the tail past the
+// boundary is consumed on the next call once read_idx wraps to 0 — so no copy is ever made.
 // No dynamic memory allocations are made by this procedure.
 //
 // Parameters:
@@ -33,25 +33,25 @@ io_thread_setup_stream_inputs :: proc(
 ) -> (curr_read_ptr: i64) {
     curr_read_ptr = intrinsics.atomic_load_explicit(&engine.rb1_header.read_ptr, .Acquire)
     read_idx := int(curr_read_ptr % engine.rb1_header.capacity)
-    
-    if read_idx + int(unread) > int(engine.rb1_header.capacity) {
-        // Wrap-around case: copy parts to contiguous temp buffer
-        part1_len := int(engine.rb1_header.capacity) - read_idx
-        part2_len := int(unread) - part1_len
-        
-        mem.copy(&engine.rb1_temp_buf[0], transmute(rawptr)(uintptr(engine.rb1_data_ptr) + uintptr(read_idx)), part1_len)
-        mem.copy(&engine.rb1_temp_buf[part1_len], engine.rb1_data_ptr, part2_len)
-        
-        dec.stream.next_in = raw_data(engine.rb1_temp_buf)
-        dec.stream.avail_in = u32(unread)
-        chunk_len^ = int(unread)
-    } else {
-        // Normal contiguous case
-        dec.stream.next_in = transmute([^]u8)(uintptr(engine.rb1_data_ptr) + uintptr(read_idx))
-        dec.stream.avail_in = u32(unread)
-        chunk_len^ = int(unread)
-    }
-    
+
+    // Feed zlib only the contiguous span from read_idx up to the ring boundary; never
+    // copy into a temp buffer. inflate consumes input into its internal state greedily
+    // (even when the output buffer is the limiter), so when the unread span wraps, the
+    // tail past the boundary is picked up on the next call once read_idx wraps to 0.
+    //
+    // The previous wrap path copied the ENTIRE unread span (up to rb1_size) into
+    // rb1_temp_buf on every inflate step, while inflate only consumed enough input to
+    // fill the ~1 MB output buffer (~tens of KB at typical compression ratios). That
+    // produced a ~hundreds-fold memcpy amplification on the wrapped region and dominated
+    // CPU (44% in a perf capture). Feeding the contiguous span directly removes it.
+    contiguous := int(engine.rb1_header.capacity) - read_idx
+    chunk := int(unread)
+    if chunk > contiguous do chunk = contiguous
+
+    dec.stream.next_in = transmute([^]u8)(uintptr(engine.rb1_data_ptr) + uintptr(read_idx))
+    dec.stream.avail_in = u32(chunk)
+    chunk_len^ = chunk
+
     return curr_read_ptr
 }
 
@@ -90,7 +90,8 @@ io_thread_inflate_and_post_progress :: proc(
         sync.sema_post(&engine.rb1_space_sem)
     }
     local_write_offset^ += produced
-    
+    engine.uncompressed_bytes += i64(produced)
+
     if res == zb.Z_STREAM_END {
         dec.stream_end = true
     } else if res != zb.Z_OK && res != zb.Z_BUF_ERROR {
@@ -180,6 +181,7 @@ io_thread_copy_chunk :: proc(
     intrinsics.atomic_store_explicit(&engine.rb1_header.read_ptr, curr_read_ptr + i64(to_copy), .Release)
     sync.sema_post(&engine.rb1_space_sem)
     local_write_offset^ += to_copy
+    engine.uncompressed_bytes += i64(to_copy)
     return true
 }
 

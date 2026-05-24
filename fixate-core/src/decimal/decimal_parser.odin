@@ -370,7 +370,7 @@ parse_decimal_fast :: proc(s: []u8, precision, scale: int, rounding_mode: int) -
 i128_to_biginteger_bytes :: proc(val: i128, buf: []u8) -> (byte_count: int) {
     temp := val
     byte_buf: [16]u8
-    for i in 0..<16 {
+    #unroll for i in 0..<16 {
         byte_buf[15 - i] = u8(temp & 0xFF)
         temp >>= 8
     }

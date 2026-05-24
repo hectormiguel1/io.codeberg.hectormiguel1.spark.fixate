@@ -30,12 +30,11 @@ fixate_get_required_memory_size :: proc "c" (
     header_blueprint: ^bp.FieldDefinition,
     trailer_blueprint: ^bp.FieldDefinition,
     config: ^eng.EngineConfig,
-    pool_capacity: i32,
     rb1_size: int,
-    rb2_slots: int,
     limit: i32,
     filter_count: i32,
     filters: ^bp.FilterDefinition,
+    decode_buf_size: int,
 ) -> int {
     context = runtime.default_context()
     total_size := 0
@@ -45,8 +44,7 @@ fixate_get_required_memory_size :: proc "c" (
         total_size += int(config.null_guard_len) + 64
     }
     total_size += size_of(rb.RingBuffer1Header) + rb1_size + 64
-    total_size += rb1_size + 64 // For rb1_temp_buf
-    
+
     max_row_size := bp.calculate_max_row_size(blueprint) + 65536
     total_size += max_row_size + 64
     
@@ -62,7 +60,7 @@ fixate_get_required_memory_size :: proc "c" (
             total_size += T * (65536 + 64)
         }
     }
-    total_size += 1024 * 1024 + 64
+    total_size += decode_buf_size + 64 // local_buf (decode output buffer)
     total_size += 128 * 1024
     if filter_count > 0 {
         total_size += int(filter_count) * size_of(bp.FilterDefinition) + 16384
@@ -157,12 +155,12 @@ compute_fixed_bounds_safe :: proc(engine_inst: ^eng.EngineInstance) -> bool {
 // Allocator behavior:
 //   Allocates local_buf and col_parse_cycles via the engine allocator; the decompressor,
 //   when initialized, allocates its inflate state from the engine arena.
-init_buffers_and_dec :: proc(engine_inst: ^eng.EngineInstance, blueprint: ^bp.FieldDefinition) {
+init_buffers_and_dec :: proc(engine_inst: ^eng.EngineInstance, blueprint: ^bp.FieldDefinition, decode_buf_size: int) {
     engine_inst.null_bitset_size = int((blueprint.field_count + 63) / 64) * 8
     engine_inst.initial_var_offset = engine_inst.null_bitset_size + int(blueprint.field_count) * 8
     engine_inst.fixed_bounds_safe = compute_fixed_bounds_safe(engine_inst)
-    
-    engine_inst.local_buf = make([]u8, 1024 * 1024, engine_inst.allocator)
+
+    engine_inst.local_buf = make([]u8, decode_buf_size, engine_inst.allocator)
     engine_inst.col_parse_cycles = make([]u64, blueprint.field_count, engine_inst.allocator)
     engine_inst.local_read_offset = 0
     engine_inst.local_write_offset = 0
@@ -171,6 +169,7 @@ init_buffers_and_dec :: proc(engine_inst: ^eng.EngineInstance, blueprint: ^bp.Fi
     engine_inst.last_row_size = 0
     engine_inst.empty_stalls_count = 0
     engine_inst.empty_stalls_time_ns = 0
+    engine_inst.uncompressed_bytes = 0
     // Resolve the scan/parse kernels once and store them in the dispatch table; the parse
     // hot loops invoke through engine.dispatch rather than re-selecting per field/call.
     engine_inst.dispatch = eng.Dispatch{
@@ -206,15 +205,14 @@ fixate_initialize :: proc "c" (
     header_blueprint: ^bp.FieldDefinition,
     trailer_blueprint: ^bp.FieldDefinition,
     config: ^eng.EngineConfig,
-    pool_capacity: i32,
     rb1_size: int,
-    rb2_slots: int,
     delimiter: u8,
     arena_ptr: rawptr,
     arena_size: int,
     limit: i32,
     filter_count: i32,
     filters: ^bp.FilterDefinition,
+    decode_buf_size: int,
 ) -> rawptr {
     context = runtime.default_context()
     temp_arena: mem.Arena
@@ -249,7 +247,7 @@ fixate_initialize :: proc "c" (
     init_trailer_pool(engine_inst)
     eng.engine_queues_init(engine_inst, rb1_size)
     eng.engine_row_buffer_init(engine_inst)
-    init_buffers_and_dec(engine_inst, blueprint)
+    init_buffers_and_dec(engine_inst, blueprint, decode_buf_size)
 
     if engine_inst.config.pre_touch_arena {
         eng.pre_touch_arena(arena_ptr, arena_size)
@@ -539,8 +537,7 @@ fixate_next_rows :: proc "c" (
 }
 
 // C-ABI boundary (@(export) proc "c"). Fills the caller's MetricsStruct with the engine's
-// stall counters (RB1 full stalls and RB2 "empty" stalls — the input-wait stalls); the RB2
-// full fields are zeroed since there is no second ring buffer.
+// stall counters: RB1 full stalls and the parser input-wait (empty) stalls.
 @(export)
 fixate_get_metrics :: proc "c" (engine_ptr: rawptr, out: ^eng.MetricsStruct) {
     context = runtime.default_context()
@@ -548,10 +545,9 @@ fixate_get_metrics :: proc "c" (engine_ptr: rawptr, out: ^eng.MetricsStruct) {
     if engine_inst != nil && out != nil {
         out.rb1_full_stalls_count = engine_inst.rb1_header.full_stalls_count
         out.rb1_full_stalls_time_ns = engine_inst.rb1_header.full_stalls_time_ns
-        out.rb2_full_stalls_count = 0
-        out.rb2_full_stalls_time_ns = 0
-        out.rb2_empty_stalls_count = engine_inst.empty_stalls_count
-        out.rb2_empty_stalls_time_ns = engine_inst.empty_stalls_time_ns
+        out.empty_stalls_count = engine_inst.empty_stalls_count
+        out.empty_stalls_time_ns = engine_inst.empty_stalls_time_ns
+        out.uncompressed_bytes = engine_inst.uncompressed_bytes
     }
 }
 

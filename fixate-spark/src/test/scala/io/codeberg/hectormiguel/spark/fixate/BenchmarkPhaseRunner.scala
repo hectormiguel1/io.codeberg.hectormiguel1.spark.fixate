@@ -92,6 +92,7 @@ object BenchmarkPhaseRunner {
       totalFixate += durationSec
       println(f"  Fixate Panama Run $run: $durationSec%.3f seconds")
       listener.printFileProcessingStats()
+      printUncompressedMetric(df)
     }
     totalFixate / numRuns
   }
@@ -112,6 +113,46 @@ object BenchmarkPhaseRunner {
       println(f"  $label Run $run: $durationSec%.3f seconds")
     }
     totalBase / numRuns
+  }
+
+  /** Reads the total uncompressed bytes processed from the executed scan node's
+    * `uncompressed_bytes_read` SQL metric (summed across tasks by Spark) and prints it
+    * human-readable. Read off the executed plan rather than the listener bus because DSv2
+    * custom metrics are surfaced as SQLMetrics on the scan node, not as task accumulables.
+    */
+  private def printUncompressedMetric(df: DataFrame): Unit = {
+    try {
+      // DSv2 custom-metric values are not exposed on the executedPlan SQLMetric (.value stays
+      // 0) nor as task accumulables; Spark aggregates them into the SQL status store (the same
+      // source the SQL UI reads). Pull the latest execution's value by metric name.
+      val store = df.sparkSession.sharedState.statusStore
+      val execs = store.executionsList()
+      if (execs.nonEmpty) {
+        val data = execs.last
+        val total = data.metrics.find(_.name == "uncompressed_bytes_read").flatMap { m =>
+          Option(data.metricValues).flatMap(mv => Option(mv.get(m.accumulatorId).orNull))
+            .flatMap(s => scala.util.Try(s.replaceAll("[^0-9]", "").toLong).toOption)
+        }.getOrElse(0L)
+        if (total > 0) {
+          println(f"      -> Total uncompressed bytes read     : ${humanReadableBytes(total)} ($total%,d bytes)")
+        }
+      }
+    } catch {
+      case _: Throwable => // metrics are best-effort diagnostics; never fail the benchmark
+    }
+  }
+
+  /** Formats a byte count as a human-readable binary-prefixed string (e.g. "1.21 GiB"). */
+  private def humanReadableBytes(bytes: Long): String = {
+    if (bytes < 1024L) return s"$bytes B"
+    val units = Array("KiB", "MiB", "GiB", "TiB", "PiB")
+    var value = bytes.toDouble / 1024.0
+    var idx = 0
+    while (value >= 1024.0 && idx < units.length - 1) {
+      value /= 1024.0
+      idx += 1
+    }
+    f"$value%.2f ${units(idx)}"
   }
 
   private def waitListenerBus(spark: SparkSession): Unit = {

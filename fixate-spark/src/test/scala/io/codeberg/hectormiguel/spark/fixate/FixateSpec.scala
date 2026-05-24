@@ -131,7 +131,6 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
     Layouts.EngineConfigLayout.byteSize() shouldBe 64
     Layouts.OutputRowSlotLayout.byteSize() shouldBe 16
     Layouts.RingBuffer1HeaderLayout.byteSize() shouldBe 152
-    Layouts.RingBuffer2HeaderLayout.byteSize() shouldBe 64
   }
 
   test("Delimiter-less Parsing with recordLength option") {
@@ -474,7 +473,7 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
   }
 
   test("Backpressure and Queue blocking under stress (Small Capacities)") {
-    // Use very small ring buffer queues (rb1_size = 512 bytes, rb2_slots = 4)
+    // Use a very small ring buffer (rb1_size = 512 bytes)
     // with a large dataset (1000 lines) to force blocking and backpressure.
     val numLines = 1000
     val sb = new StringBuilder()
@@ -492,7 +491,6 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
       .option("compression", "gzip")
       .schema(schema)
       .option("rb1_size", "512")
-      .option("rb2_slots", "4")
       .load(path)
 
     val rows = df.collect()
@@ -1153,7 +1151,6 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
     )
 
     rec.rb1Size should be >= 1024 * 1024L
-    rec.rb2Slots should be >= 1024
     rec.maxRowSize should be > 0L
     rec.totalOffHeapMemoryBytes should be > 0L
 
@@ -1187,20 +1184,6 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
     }
     ex1.getCause shouldBe a[IllegalArgumentException]
     ex1.getCause.getMessage should include("exceeds the executor memory size")
-
-    // Try to read with an invalid rb2_slots that overflows Int.MaxValue
-    val dfHugeRb2 = spark.read
-      .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
-      .option("compression", "gzip")
-      .schema(schema)
-      .option("rb2_slots", "3000000000") // 3 billion (exceeds Int.MaxValue)
-      .load(path)
-
-    val ex2 = intercept[SparkException] {
-      dfHugeRb2.collect()
-    }
-    ex2.getCause shouldBe a[IllegalArgumentException]
-    ex2.getCause.getMessage should include("Invalid 'rb2_slots' configuration")
   }
 
   test("Support BooleanType parsing (Default and Custom true_value)") {

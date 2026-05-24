@@ -30,18 +30,17 @@ class FixateTelemetryLogger(
 
   var finalRb1FullStalls = 0L
   var finalRb1FullStallTimeNs = 0L
-  var finalRb2FullStalls = 0L
-  var finalRb2FullStallTimeNs = 0L
-  var finalRb2EmptyStalls = 0L
-  var finalRb2EmptyStallTimeNs = 0L
+  var finalEmptyStalls = 0L
+  var finalEmptyStallTimeNs = 0L
+  var finalUncompressedBytes = 0L
 
   /**
    * Reads standard diagnostic counters from the native engine.
    *
-   * @return A tuple containing RB1 full count, RB1 full time, RB2 full count, RB2 full time,
-   *         RB2 empty count, and RB2 empty time.
+   * @return A tuple containing RB1 full count, RB1 full time, parser input-wait (empty)
+   *         count, parser input-wait (empty) time, and total uncompressed bytes read.
    */
-  def getTelemetryCounters: (Long, Long, Long, Long, Long, Long) = {
+  def getTelemetryCounters: (Long, Long, Long, Long, Long) = {
     if (engineHandle != null && engineHandle.address() != 0) {
       try {
         NativeLibLoader.fixate_get_metrics.invoke(engineHandle, metricsSegment)
@@ -50,20 +49,18 @@ class FixateTelemetryLogger(
           metricsSegment.get(ValueLayout.JAVA_LONG, 8),
           metricsSegment.get(ValueLayout.JAVA_LONG, 16),
           metricsSegment.get(ValueLayout.JAVA_LONG, 24),
-          metricsSegment.get(ValueLayout.JAVA_LONG, 32),
-          metricsSegment.get(ValueLayout.JAVA_LONG, 40)
+          metricsSegment.get(ValueLayout.JAVA_LONG, 32)
         )
       } catch {
-        case _: Throwable => (0L, 0L, 0L, 0L, 0L, 0L)
+        case _: Throwable => (0L, 0L, 0L, 0L, 0L)
       }
     } else {
       (
         finalRb1FullStalls,
         finalRb1FullStallTimeNs,
-        finalRb2FullStalls,
-        finalRb2FullStallTimeNs,
-        finalRb2EmptyStalls,
-        finalRb2EmptyStallTimeNs
+        finalEmptyStalls,
+        finalEmptyStallTimeNs,
+        finalUncompressedBytes
       )
     }
   }
@@ -78,10 +75,9 @@ class FixateTelemetryLogger(
       val counters = getTelemetryCounters
       finalRb1FullStalls = counters._1
       finalRb1FullStallTimeNs = counters._2
-      finalRb2FullStalls = counters._3
-      finalRb2FullStallTimeNs = counters._4
-      finalRb2EmptyStalls = counters._5
-      finalRb2EmptyStallTimeNs = counters._6
+      finalEmptyStalls = counters._3
+      finalEmptyStallTimeNs = counters._4
+      finalUncompressedBytes = counters._5
 
       // Verbose per-file telemetry is diagnostic only; emit at DEBUG and skip building
       // the report (and the fixate_get_column_cycles downcall) unless DEBUG is enabled.
@@ -93,21 +89,19 @@ class FixateTelemetryLogger(
 
   private def buildTelemetryString(recordsEmitted: Long): StringBuilder = {
     val rb1StallMs = finalRb1FullStallTimeNs / 1000000.0
-    val rb2StallMs = finalRb2FullStallTimeNs / 1000000.0
-    val rb2EmptyMs = finalRb2EmptyStallTimeNs / 1000000.0
-    
+    val emptyMs = finalEmptyStallTimeNs / 1000000.0
+
     val rb1AvgStallMs = if (finalRb1FullStalls > 0) rb1StallMs / finalRb1FullStalls else 0.0
-    val rb2AvgStallMs = if (finalRb2FullStalls > 0) rb2StallMs / finalRb2FullStalls else 0.0
-    val rb2EmptyAvgMs = if (finalRb2EmptyStalls > 0) rb2EmptyMs / finalRb2EmptyStalls else 0.0
-    
+    val emptyAvgMs = if (finalEmptyStalls > 0) emptyMs / finalEmptyStalls else 0.0
+
     val totalCompressedBytes = rb1Addr.get(ValueLayout.JAVA_LONG, 8)
     val sb = new StringBuilder()
     sb.append(f"[Fixate Telemetry] Path: $filePath\n")
     sb.append(f"  -> Total compressed bytes read               : $totalCompressedBytes\n")
+    sb.append(f"  -> Total uncompressed bytes read             : $finalUncompressedBytes\n")
     sb.append(f"  -> Total records parsed and emitted           : $recordsEmitted\n")
     sb.append(f"  -> Thread 1 (Scala Reader) RB1 Full Stalls   : $finalRb1FullStalls stalls, total stalled time = $rb1StallMs%.3f ms, avg stall time = $rb1AvgStallMs%.3f ms\n")
-    sb.append(f"  -> Thread 2 (Odin Parser) RB2 Full Stalls    : $finalRb2FullStalls stalls, total stalled time = $rb2StallMs%.3f ms, avg stall time = $rb2AvgStallMs%.3f ms\n")
-    sb.append(f"  -> Spark Executor Thread RB2 Empty Stalls    : $finalRb2EmptyStalls stalls, total stalled time = $rb2EmptyMs%.3f ms, avg stall time = $rb2EmptyAvgMs%.3f ms")
+    sb.append(f"  -> Parser Input-Wait Stalls                  : $finalEmptyStalls stalls, total stalled time = $emptyMs%.3f ms, avg stall time = $emptyAvgMs%.3f ms")
     
     appendColumnCycles(sb, recordsEmitted)
     sb

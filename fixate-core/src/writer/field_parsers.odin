@@ -15,7 +15,7 @@ import "../engine"
 //
 // Allocator behavior:
 //   This procedure does not allocate dynamic memory.
-is_field_null :: proc(eng: ^engine.EngineInstance, trimmed: []u8) -> bool {
+is_field_null :: #force_inline proc(eng: ^engine.EngineInstance, trimmed: []u8) -> bool {
     if eng.config.blank_as_null && len(trimmed) == 0 {
         return true
     }

@@ -103,20 +103,6 @@ object Layouts {
     ValueLayout.JAVA_LONG.withName("full_stalls_time_ns")
   )
 
-  /** RingBuffer2Header layout (64 bytes). */
-  val RingBuffer2HeaderLayout: StructLayout = MemoryLayout.structLayout(
-    ValueLayout.JAVA_LONG.withName("capacity"),
-    ValueLayout.JAVA_LONG.withName("write_ptr"),
-    ValueLayout.JAVA_LONG.withName("read_ptr"),
-    ValueLayout.JAVA_BOOLEAN.withName("done"),
-    ValueLayout.JAVA_BOOLEAN.withName("err"),
-    MemoryLayout.paddingLayout(6), // alignment padding
-    ValueLayout.JAVA_LONG.withName("full_stalls_count"),
-    ValueLayout.JAVA_LONG.withName("full_stalls_time_ns"),
-    ValueLayout.JAVA_LONG.withName("empty_stalls_count"),
-    ValueLayout.JAVA_LONG.withName("empty_stalls_time_ns")
-  )
-
   /** FilterDefinition struct layout matching Odin (48 bytes). */
   val FilterDefinitionLayout: StructLayout = MemoryLayout.structLayout(
     ValueLayout.JAVA_INT.withName("field_idx"),
