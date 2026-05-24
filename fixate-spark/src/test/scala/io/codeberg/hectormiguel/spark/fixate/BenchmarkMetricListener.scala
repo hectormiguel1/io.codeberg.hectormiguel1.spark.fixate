@@ -16,7 +16,7 @@ class BenchmarkMetricListener extends SparkListener {
     "rb1_full_stalls_time_ms",
     "empty_stalls_count",
     "empty_stalls_time_ms",
-    "uncompressed_bytes_read",
+    "fixate_uncompressed_bytes",
     "splits_count",
     "size_of_files"
   )

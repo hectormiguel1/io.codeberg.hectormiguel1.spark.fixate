@@ -92,7 +92,7 @@ object BenchmarkPhaseRunner {
       totalFixate += durationSec
       println(f"  Fixate Panama Run $run: $durationSec%.3f seconds")
       listener.printFileProcessingStats()
-      printUncompressedMetric(df)
+      printUncompressedMetric(listener)
     }
     totalFixate / numRuns
   }
@@ -120,25 +120,9 @@ object BenchmarkPhaseRunner {
     * human-readable. Read off the executed plan rather than the listener bus because DSv2
     * custom metrics are surfaced as SQLMetrics on the scan node, not as task accumulables.
     */
-  private def printUncompressedMetric(df: DataFrame): Unit = {
-    try {
-      // DSv2 custom-metric values are not exposed on the executedPlan SQLMetric (.value stays
-      // 0) nor as task accumulables; Spark aggregates them into the SQL status store (the same
-      // source the SQL UI reads). Pull the latest execution's value by metric name.
-      val store = df.sparkSession.sharedState.statusStore
-      val execs = store.executionsList()
-      if (execs.nonEmpty) {
-        val data = execs.last
-        val total = data.metrics.find(_.name == "uncompressed_bytes_read").flatMap { m =>
-          Option(data.metricValues).flatMap(mv => Option(mv.get(m.accumulatorId).orNull))
-            .flatMap(s => scala.util.Try(s.replaceAll("[^0-9]", "").toLong).toOption)
-        }.getOrElse(0L)
-        if (total > 0) {
-          println(f"      -> Total uncompressed bytes read     : ${humanReadableBytes(total)} ($total%,d bytes)")
-        }
-      }
-    } catch {
-      case _: Throwable => // metrics are best-effort diagnostics; never fail the benchmark
+  private def printUncompressedMetric(listener: BenchmarkMetricListener): Unit = {
+    listener.getAggregatedMetrics.get("fixate_uncompressed_bytes").foreach { bytes =>
+      println(f"      -> Total uncompressed bytes read     : ${humanReadableBytes(bytes)} ($bytes%,d bytes)")
     }
   }
 

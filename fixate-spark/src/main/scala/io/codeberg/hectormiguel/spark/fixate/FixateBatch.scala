@@ -6,7 +6,7 @@ import org.apache.spark.sql.connector.read._
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.sql.sources
-import org.apache.spark.util.SerializableConfiguration
+import org.apache.spark.util.{SerializableConfiguration, LongAccumulator}
 import io.codeberg.hectormiguel.spark.fixate.compiler.FixateAggSpec
 
 /**
@@ -25,7 +25,8 @@ class FixateBatch(
     val options: CaseInsensitiveStringMap,
     val limitValue: Int,
     val pushedFilters: Array[sources.Filter],
-    val aggSpec: Option[FixateAggSpec] = None
+    val aggSpec: Option[FixateAggSpec] = None,
+    val uncompressedAcc: LongAccumulator = null
 ) extends Batch {
   
   /**
@@ -103,6 +104,6 @@ class FixateBatch(
     val optionsMap = new util.HashMap[String, String](options)
     val hadoopConf = SparkSession.active.sparkContext.hadoopConfiguration
     val serializableConf = new SerializableConfiguration(hadoopConf)
-    new FixatePartitionReaderFactory(originalSchema, prunedSchema, optionsMap, serializableConf, limitValue, pushedFilters, aggSpec)
+    new FixatePartitionReaderFactory(originalSchema, prunedSchema, optionsMap, serializableConf, limitValue, pushedFilters, aggSpec, uncompressedAcc)
   }
 }

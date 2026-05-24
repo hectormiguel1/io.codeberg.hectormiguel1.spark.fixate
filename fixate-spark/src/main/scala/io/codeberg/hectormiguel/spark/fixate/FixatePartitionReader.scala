@@ -33,7 +33,8 @@ case class FixateReaderContext(
     serializableConf: SerializableConfiguration,
     limit: Int,
     pushedFilters: Array[sources.Filter],
-    aggSpec: Option[io.codeberg.hectormiguel.spark.fixate.compiler.FixateAggSpec] = None
+    aggSpec: Option[io.codeberg.hectormiguel.spark.fixate.compiler.FixateAggSpec] = None,
+    uncompressedAcc: org.apache.spark.util.LongAccumulator = null
 )
 
 /**
@@ -517,6 +518,11 @@ class FixatePartitionReader(
     isClosed = true
 
     telemetryLogger.logTelemetry(recordsEmitted)
+    // Publish this task's uncompressed (decompressed) byte count to the driver-side
+    // accumulator. logTelemetry above refreshed finalUncompressedBytes from the live engine.
+    if (ctx.uncompressedAcc != null) {
+      ctx.uncompressedAcc.add(telemetryLogger.finalUncompressedBytes)
+    }
     InputFileBlockHolderAccessor.unset()
     if (backgroundReader != null) {
       backgroundReader.stop()

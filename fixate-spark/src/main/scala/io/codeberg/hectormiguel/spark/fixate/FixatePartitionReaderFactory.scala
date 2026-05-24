@@ -1,7 +1,7 @@
 package io.codeberg.hectormiguel.spark.fixate
 
 import java.util
-import org.apache.spark.util.SerializableConfiguration
+import org.apache.spark.util.{SerializableConfiguration, LongAccumulator}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.connector.read._
 import org.apache.spark.sql.types.StructType
@@ -26,7 +26,8 @@ class FixatePartitionReaderFactory(
     val serializableConf: SerializableConfiguration,
     val limitValue: Int,
     val pushedFilters: Array[sources.Filter],
-    val aggSpec: Option[FixateAggSpec] = None
+    val aggSpec: Option[FixateAggSpec] = None,
+    val uncompressedAcc: LongAccumulator = null
 ) extends PartitionReaderFactory {
 
   /**
@@ -38,7 +39,7 @@ class FixatePartitionReaderFactory(
   override def createReader(partition: InputPartition): PartitionReader[InternalRow] = {
     val p = partition.asInstanceOf[FixateInputPartition]
     val ctx = FixateReaderContext(
-      p.path, p.fileIndex, p.fileSize, originalSchema, prunedSchema, options, serializableConf, limitValue, pushedFilters, aggSpec
+      p.path, p.fileIndex, p.fileSize, originalSchema, prunedSchema, options, serializableConf, limitValue, pushedFilters, aggSpec, uncompressedAcc
     )
     new FixatePartitionReader(ctx)
   }
