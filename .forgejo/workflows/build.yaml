@@ -28,9 +28,9 @@ concurrency:
 
 jobs:
   build-test-jar:
-    # Codeberg shared runner. "small" is the requested size; if it runs short on memory
-    # for the Spark test JVM or the 3× zlib-ng cross-compile, bump to codeberg-medium.
-    runs-on: codeberg-small
+    # Self-hosted x86_64 runner (Hetzner) registered with label "docker". x86 host →
+    # linux_x64 native + linux_arm64 / windows_x64 cross-compiled (no shared-runner time cap).
+    runs-on: docker
     container:
       image: eclipse-temurin:21-jdk-jammy
     steps:
