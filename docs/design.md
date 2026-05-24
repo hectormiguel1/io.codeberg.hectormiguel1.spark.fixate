@@ -174,20 +174,20 @@ The entire memory footprint for one partition reader lives in a single Panama `A
 %%{init: {'theme':'dark'}}%%
 block-beta
     columns 4
-    block:ei["EngineInstance struct\n+ config copy"]:1
-    block:bp["FieldDefinition tree\n(blueprint)"] :1
-    block:hbp["Header blueprint\n(if configured)"] :1
-    block:tbp["Trailer blueprint\n(if configured)"] :1
-    block:rb1h["RB1 Control Header\n(cache-line padded)\n152 bytes"]:1
-    block:rb1d["RB1 Data Buffer\nrb1_size bytes\n(compressed input)"] :2
-    block:rb1t["RB1 Temp Buffer\nrb1_size bytes\n(wrap-around read)"]:1
-    block:lb["Local Decomp Buffer\n1 MB\n(zlib-ng output)"] :1
-    block:rb["Row Buffer\nmax_row_size + 64 KB\n(single-row scratch)"]:1
-    block:bb["Batch Row Buffer\n4 MB\n(UnsafeRow output)"]:1
-    block:ps["Parse Schedule\nflat ParseInstruction[]\n(compiled from blueprint)"] :1
-    block:fd["Filter Definitions\n(if filters pushed)"] :1
-    block:tp["Trailer Pool\n(if skip_trailer_lines > 0)"]:1
-    block:cc["Col Cycles Array\nu64 × field_count"]:1
+    ei["EngineInstance struct\n+ config copy"]:1
+    bp["FieldDefinition tree\n(blueprint)"]:1
+    hbp["Header blueprint\n(if configured)"]:1
+    tbp["Trailer blueprint\n(if configured)"]:1
+    rb1h["RB1 Control Header\n(cache-line padded)\n152 bytes"]:1
+    rb1d["RB1 Data Buffer\nrb1_size bytes\n(compressed input)"]:2
+    rb1t["RB1 Temp Buffer\nrb1_size bytes\n(wrap-around read)"]:1
+    lb["Local Decomp Buffer\n1 MB\n(zlib-ng output)"]:1
+    rb["Row Buffer\nmax_row_size + 64 KB\n(single-row scratch)"]:1
+    bb["Batch Row Buffer\n4 MB\n(UnsafeRow output)"]:1
+    ps["Parse Schedule\nflat ParseInstruction[]\n(compiled from blueprint)"]:1
+    fd["Filter Definitions\n(if filters pushed)"]:1
+    tp["Trailer Pool\n(if skip_trailer_lines > 0)"]:1
+    cc["Col Cycles Array\nu64 × field_count"]:1
 ```
 
 ### Ring Buffer 1 header detail

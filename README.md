@@ -164,18 +164,18 @@ sequenceDiagram
 %%{init: {'theme':'dark'}}%%
 block-beta
     columns 3
-    block:engine["EngineInstance\n+ EngineConfig copy"]:1
-    block:blueprint["FieldDefinition tree\n(blueprint)"] :1
-    block:rb1hdr["RB1 Control Header\n(capacity/write_ptr/read_ptr/eof/stalls)"]:1
-    block:rb1data["Ring Buffer 1 Data\nrb1_size bytes\n(compressed input)"] :1
-    block:rb1tmp["RB1 Temp Buffer\nrb1_size bytes\n(wrap-around contiguous read)"]:1
-    block:localbuf["Local Decomp Buffer\n1 MB"]:1
-    block:rowbuf["Row Buffer\nmax_row_size + 64 KB\n(single-row scratch)"]:1
-    block:batchbuf["Batch Row Buffer\n4 MB\n(UnsafeRow bytes)"]:1
-    block:sched["ParseSchedule\nflat instruction array"]:1
-    block:filter["Filter Definitions\n(if pushed)"]:1
-    block:trailer["Trailer Pool\n(if skip_trailer_lines > 0)"]:1
-    block:cycles["Col Cycles Array\nu64 × field_count"]:1
+    engine["EngineInstance\n+ EngineConfig copy"]:1
+    blueprint["FieldDefinition tree\n(blueprint)"]:1
+    rb1hdr["RB1 Control Header\n(capacity/write_ptr/read_ptr/eof/stalls)"]:1
+    rb1data["Ring Buffer 1 Data\nrb1_size bytes\n(compressed input)"]:1
+    rb1tmp["RB1 Temp Buffer\nrb1_size bytes\n(wrap-around contiguous read)"]:1
+    localbuf["Local Decomp Buffer\n1 MB"]:1
+    rowbuf["Row Buffer\nmax_row_size + 64 KB\n(single-row scratch)"]:1
+    batchbuf["Batch Row Buffer\n4 MB\n(UnsafeRow bytes)"]:1
+    sched["ParseSchedule\nflat instruction array"]:1
+    filter["Filter Definitions\n(if pushed)"]:1
+    trailer["Trailer Pool\n(if skip_trailer_lines > 0)"]:1
+    cycles["Col Cycles Array\nu64 × field_count"]:1
 ```
 
 ### Ring Buffer 1 header (cache-line padded)
