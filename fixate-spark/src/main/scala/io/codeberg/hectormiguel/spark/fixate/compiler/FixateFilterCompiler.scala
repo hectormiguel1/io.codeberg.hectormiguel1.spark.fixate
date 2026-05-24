@@ -199,11 +199,16 @@ object FixateFilterCompiler {
   }
 
   /** Coerces a Float/Double filter value to a Double comparand; None (not pushed) on
-   * null/unparseable, so Spark evaluates it post-scan. */
-  private def buildDoubleVal(value: Any): Option[Double] = value match {
-    case n: Number => Some(n.doubleValue())
-    case s: String => try Some(s.trim.toDouble) catch { case _: NumberFormatException => None }
-    case _         => None
+   * null/unparseable, so Spark evaluates it post-scan. NaN/±Infinity are also NOT pushed:
+   * the native comparator uses raw IEEE compares (NaN != NaN), which diverges from Spark's
+   * NaN-aware filter semantics — so those fall back to Spark to stay correct. */
+  private def buildDoubleVal(value: Any): Option[Double] = {
+    val d = value match {
+      case n: Number => Some(n.doubleValue())
+      case s: String => try Some(s.trim.toDouble) catch { case _: NumberFormatException => None }
+      case _         => None
+    }
+    d.filter(v => !v.isNaN && !v.isInfinite)
   }
 
   /** Coerces a Decimal filter value to a plain (non-scientific) decimal string the native

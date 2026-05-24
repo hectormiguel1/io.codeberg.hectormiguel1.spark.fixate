@@ -33,7 +33,7 @@ libfixate_core.so: $(ZLIB_STATIC) src/*.odin src/*/*.odin
 fixate_generator: $(ZLIB_STATIC) src/generator/*.odin src/zlib/*.odin
 	odin build src/generator -out:fixate_generator $(ODIN_FLAGS) -extra-linker-flags:"$(ZLIB_STATIC) -lpthread"
 
-libfixate_core_arm64.so: src/*.odin
+libfixate_core_arm64.so: src/*.odin src/*/*.odin
 	@if command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then \
 		echo "Found aarch64-linux-gnu-gcc, building ARM64 library..."; \
 		if [ ! -d "$(ZLIB_DIR)" ]; then \
@@ -67,7 +67,7 @@ libfixate_core_amd64.so: src/*.odin src/*/*.odin
 		echo "Skipping x86_64 cross-compile (x86_64-linux-gnu-gcc not found)"; \
 	fi
 
-fixate_core.dll: src/*.odin
+fixate_core.dll: src/*.odin src/*/*.odin
 	@if command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then \
 		echo "Found x86_64-w64-mingw32-gcc, building Windows library..."; \
 		if [ ! -d "$(ZLIB_DIR)" ]; then \
@@ -82,7 +82,7 @@ fixate_core.dll: src/*.odin
 		echo "Skipping Windows cross-compile (x86_64-w64-mingw32-gcc not found)"; \
 	fi
 
-libfixate_core_darwin_amd64.dylib: src/*.odin
+libfixate_core_darwin_amd64.dylib: src/*.odin src/*/*.odin
 	@if command -v x86_64-apple-darwin-clang >/dev/null 2>&1; then \
 		echo "Found x86_64-apple-darwin-clang, building macOS x86_64 library..."; \
 		odin build src -build-mode:obj -target:darwin_amd64 -out:fixate_core_darwin_amd64.o $(ODIN_FLAGS) && \
@@ -95,7 +95,7 @@ libfixate_core_darwin_amd64.dylib: src/*.odin
 		echo "Skipping macOS x86_64 build (Darwin cross-compiler not found)"; \
 	fi
 
-libfixate_core_darwin_arm64.dylib: src/*.odin
+libfixate_core_darwin_arm64.dylib: src/*.odin src/*/*.odin
 	@if command -v aarch64-apple-darwin-clang >/dev/null 2>&1; then \
 		echo "Found aarch64-apple-darwin-clang, building macOS arm64 library..."; \
 		odin build src -build-mode:obj -target:darwin_arm64 -out:fixate_core_darwin_arm64.o $(ODIN_FLAGS) && \

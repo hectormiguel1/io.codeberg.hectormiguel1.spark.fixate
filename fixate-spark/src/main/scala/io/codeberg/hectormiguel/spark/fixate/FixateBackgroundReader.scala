@@ -77,6 +77,10 @@ class FixateBackgroundReader(
     }
   }
 
+  /** True if the reader thread is still running (e.g. stuck in a slow I/O read past the
+   * stop() join timeout). The caller must NOT free the shared arena while this is true. */
+  def isAlive: Boolean = readerThread != null && readerThread.isAlive
+
   private def closeStream(): Unit = {
     if (readerInputStream != null) {
       try {

@@ -303,7 +303,7 @@ class FixatePartitionReader(
 
   /**
    * In aggregate-pushdown mode, encodes the aggregate definitions into an off-heap
-   * 32-byte-per-entry array (matching the native FixateAggDef #packed layout) and
+   * 48-byte-per-entry array (matching the native FixateAggDef #packed layout) and
    * registers them with the engine, switching it into native aggregate mode. Any
    * per-column null sentinel is written to its own arena segment and referenced by
    * pointer, mirroring the blueprint's null_value handling.
@@ -534,6 +534,15 @@ class FixatePartitionReader(
     InputFileBlockHolderAccessor.unset()
     if (backgroundReader != null) {
       backgroundReader.stop()
+    }
+    // FIX-013: only free the shared arena once the reader thread has truly exited. If the
+    // join timed out and the thread is still alive (e.g. stuck in a slow I/O read), freeing
+    // now would be a use-after-free (it may still write RB1 / call the engine). Leak the
+    // arena instead of crashing — it's reclaimed on JVM/task exit.
+    if (backgroundReader != null && backgroundReader.isAlive) {
+      System.err.println(
+        "[fixate] background reader still alive at close(); leaking off-heap arena to avoid use-after-free")
+      return
     }
     destroyNativeEngine()
     arena.close()
