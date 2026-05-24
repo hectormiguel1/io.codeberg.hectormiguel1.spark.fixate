@@ -28,10 +28,9 @@ concurrency:
 
 jobs:
   build-test-jar:
-    # Targets the self-hosted runner registered with label "docker"
-    # (`--label docker:docker://node:lts`). Each step runs in the container below; the
-    # label's default image (node:lts) is only a fallback when no container is set.
-    runs-on: docker
+    # Codeberg shared runner. "small" is the requested size; if it runs short on memory
+    # for the Spark test JVM or the 3× zlib-ng cross-compile, bump to codeberg-medium.
+    runs-on: codeberg-small
     container:
       image: eclipse-temurin:21-jdk-jammy
     steps:
