@@ -106,7 +106,18 @@ write_padded_decimal :: proc(buf: []u8, offset: ^int, val: f64, width: int) {
 // scalar columns are emitted (matching BenchmarkSchema.flatSchema); when false, the
 // 30 nested struct/array/array-of-struct columns are appended (the wide schema).
 generate_record :: proc(buf: []u8, offset: ^int, row_idx: int, flat: bool) {
-    for j in 1..=10 do write_padded_str(buf, offset, "str_val", 10)
+    // str_1 cycles through 10 distinct values ("strval_0".."strval_9") so a string-equality
+    // predicate is genuinely selective (~10% of rows); str_2..str_10 stay constant so the
+    // other phases are unaffected.
+    for j in 1..=10 {
+        if j == 1 {
+            sbuf: [16]u8
+            sval := fmt.bprintf(sbuf[:], "strval_%d", row_idx % 10)
+            write_padded_str(buf, offset, sval, 10)
+        } else {
+            write_padded_str(buf, offset, "str_val", 10)
+        }
+    }
     for j in 1..=10 do write_padded_int(buf, offset, row_idx + j, 8)
     for j in 1..=10 do write_padded_int(buf, offset, 1000000000 + row_idx + j, 12)
     for j in 1..=10 do write_padded_decimal(buf, offset, 12345.6789 + f64(row_idx % 100), 15)

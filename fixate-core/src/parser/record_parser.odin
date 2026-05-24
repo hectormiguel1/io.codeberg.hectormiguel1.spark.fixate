@@ -7,6 +7,7 @@ import bp "../blueprint"
 import "../engine"
 import "../writer"
 import ag "../aggregate"
+import dt "../datetime"
 
 // Compile-time gate for per-column parse-cycle profiling (rdtsc in the hot loop).
 // Enable with `-define:FIXATE_PROFILE=true`. Off by default: the two rdtsc reads
@@ -291,10 +292,72 @@ check_single_filter :: proc(engine: ^engine.EngineInstance, record: []u8, filter
     #partial switch filter.type_code {
     case .String:
         return check_string_filter(trimmed, filter)
-    case .Int:
+    case .Int, .Byte, .Short:
+        // Byte/Short share the i32 comparison path (their values fit in i32).
         return check_int_filter(trimmed, filter, engine.config.zero_numerics_as_null)
     case .Long:
         return check_long_filter(trimmed, filter, engine.config.zero_numerics_as_null)
+    case .Boolean:
+        return check_bool_filter(trimmed, filter)
+    case .Date:
+        return check_date_filter(trimmed, filter)
+    }
+    return true
+}
+
+// parse_bool_default interprets a trimmed field as a boolean using the default rules
+// (no per-column true-value): "true" (case-insensitive) or a single T/t/Y/y/1 -> true.
+parse_bool_default :: proc(trimmed: []u8) -> bool {
+    if len(trimmed) == 4 {
+        return (trimmed[0] == 't' || trimmed[0] == 'T') &&
+               (trimmed[1] == 'r' || trimmed[1] == 'R') &&
+               (trimmed[2] == 'u' || trimmed[2] == 'U') &&
+               (trimmed[3] == 'e' || trimmed[3] == 'E')
+    }
+    if len(trimmed) == 1 {
+        c := trimmed[0]
+        return c == 'T' || c == 't' || c == 'Y' || c == 'y' || c == '1'
+    }
+    return false
+}
+
+// check_bool_filter evaluates an equality predicate on a Boolean column. Only EqualTo is
+// pushed for booleans (ordering predicates are not), so other ops pass through.
+check_bool_filter :: proc(trimmed: []u8, filter: ^bp.FilterDefinition) -> bool {
+    is_true := parse_bool_default(trimmed)
+    target := filter.val_int != 0
+    #partial switch filter.op {
+    case .EqualTo:
+        return is_true == target
+    }
+    return true
+}
+
+// check_date_filter evaluates a comparison predicate on a Date column. The column's parse
+// format is carried in val_str (overloaded for date filters; empty => integer epoch-day
+// field), and the threshold is epoch days in val_int.
+check_date_filter :: proc(trimmed: []u8, filter: ^bp.FilterDefinition) -> bool {
+    days: i32
+    ok: bool
+    if filter.val_str_len > 0 {
+        days, ok = dt.parse_date(trimmed, filter.val_str_ptr[:filter.val_str_len])
+    } else {
+        v, pok := writer.parse_long_fast(trimmed)
+        days, ok = i32(v), pok
+    }
+    if !ok do return false
+
+    #partial switch filter.op {
+    case .EqualTo:
+        return days == filter.val_int
+    case .LessThan:
+        return days < filter.val_int
+    case .LessThanOrEqual:
+        return days <= filter.val_int
+    case .GreaterThan:
+        return days > filter.val_int
+    case .GreaterThanOrEqual:
+        return days >= filter.val_int
     }
     return true
 }

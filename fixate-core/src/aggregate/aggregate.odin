@@ -7,6 +7,7 @@ import bp "../blueprint"
 import eng "../engine"
 import wr "../writer"
 import dec "../decimal"
+import dt "../datetime"
 
 // AggOp enumerates the supported aggregate operations.
 // Values must match the u8 op codes in FixateAggDef.
@@ -30,6 +31,47 @@ agg_is_integral :: proc(tc: bp.FieldType) -> bool {
 // agg_is_float returns true for Float or Double.
 agg_is_float :: proc(tc: bp.FieldType) -> bool {
     return tc == .Float || tc == .Double
+}
+
+// agg_parse_bool_default interprets a trimmed field as a boolean using the default rules
+// ("true" case-insensitive, or a single T/t/Y/y/1 -> true). Booleans aggregate as 0/1 so
+// MIN yields false and MAX yields true.
+agg_parse_bool_default :: proc(trimmed: []u8) -> bool {
+    if len(trimmed) == 4 {
+        return (trimmed[0] == 't' || trimmed[0] == 'T') &&
+               (trimmed[1] == 'r' || trimmed[1] == 'R') &&
+               (trimmed[2] == 'u' || trimmed[2] == 'U') &&
+               (trimmed[3] == 'e' || trimmed[3] == 'E')
+    }
+    if len(trimmed) == 1 {
+        c := trimmed[0]
+        return c == 'T' || c == 't' || c == 'Y' || c == 'y' || c == '1'
+    }
+    return false
+}
+
+// agg_apply_int folds one integral value (Byte/Short/Int/Long/Date/Timestamp/Boolean,
+// all carried as i64) into the accumulator for the given op.
+agg_apply_int :: proc(state: ^eng.AggState, op: AggOp, val: i64) {
+    switch op {
+    case .CountCol:
+        state.acc_i64 += 1
+    case .Sum:
+        state.seen = true
+        state.acc_i64 += val
+    case .Min:
+        if !state.seen || val < state.acc_i64 {
+            state.seen = true
+            state.acc_i64 = val
+        }
+    case .Max:
+        if !state.seen || val > state.acc_i64 {
+            state.seen = true
+            state.acc_i64 = val
+        }
+    case .CountStar:
+        // handled by the caller before field parsing
+    }
 }
 
 // agg_update_record processes one DATA record, updating all agg accumulators.
@@ -69,29 +111,43 @@ agg_update_record :: proc(engine: ^eng.EngineInstance, record: []u8) {
 
         tc := bp.FieldType(def.type_code)
 
-        if agg_is_integral(tc) {
+        if tc == .Date {
+            // Date column: parse via the column format when present (else integer epoch days).
+            days: i64
+            ok: bool
+            if def.format_len > 0 {
+                d, k := dt.parse_date(trimmed, def.format_ptr[:int(def.format_len)])
+                days, ok = i64(d), k
+            } else {
+                v, k := wr.parse_long_fast(trimmed)
+                days, ok = v, k
+            }
+            if !ok do continue
+            if zero_as_null && days == 0 do continue
+            agg_apply_int(state, op, days)
+        } else if tc == .Timestamp {
+            micros: i64
+            ok: bool
+            if def.format_len > 0 {
+                m, k := dt.parse_timestamp(trimmed, def.format_ptr[:int(def.format_len)])
+                micros, ok = m, k
+            } else {
+                v, k := wr.parse_long_fast(trimmed)
+                micros, ok = v, k
+            }
+            if !ok do continue
+            if zero_as_null && micros == 0 do continue
+            agg_apply_int(state, op, micros)
+        } else if tc == .Boolean {
+            // Booleans aggregate as 0/1 (false < true). zero_numerics_as_null does not
+            // apply to booleans; COUNT(col) counts every non-null value.
+            v: i64 = agg_parse_bool_default(trimmed) ? 1 : 0
+            agg_apply_int(state, op, v)
+        } else if agg_is_integral(tc) {
             val, ok := wr.parse_long_fast(trimmed)
             if !ok do continue
             if zero_as_null && val == 0 do continue
-            switch op {
-            case .CountCol:
-                state.acc_i64 += 1
-            case .Sum:
-                state.seen = true
-                state.acc_i64 += val
-            case .Min:
-                if !state.seen || val < state.acc_i64 {
-                    state.seen = true
-                    state.acc_i64 = val
-                }
-            case .Max:
-                if !state.seen || val > state.acc_i64 {
-                    state.seen = true
-                    state.acc_i64 = val
-                }
-            case .CountStar:
-                // handled above
-            }
+            agg_apply_int(state, op, val)
         } else if tc == .Decimal {
             val, ok := dec.parse_decimal_fast(trimmed, int(def.precision), int(def.scale), rounding)
             if !ok do continue
@@ -204,6 +260,8 @@ agg_emit_partial :: proc(engine: ^eng.EngineInstance) {
                     wr.row_writer_write_short(&row_wr, fi, i16(state.acc_i64))
                 case .Byte:
                     wr.row_writer_write_byte(&row_wr, fi, u8(state.acc_i64))
+                case .Boolean:
+                    wr.row_writer_write_boolean(&row_wr, fi, state.acc_i64 != 0)
                 case .Float:
                     wr.row_writer_write_float(&row_wr, fi, f32(state.acc_f64))
                 case .Double:

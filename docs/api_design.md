@@ -81,8 +81,8 @@ this from the `compression` reader option (`gzip` → true, `none` → false) an
 %%{init: {'theme':'dark'}}%%
 packet-beta
     0-3:   "field_idx (i32) — index in pruned schema"
-    4-4:   "type_code (u8) — 0=String 1=Int 2=Long"
-    5-5:   "op (u8) — 0=EQ 1=LT 2=LTE 3=GT 4=GTE"
+    4-4:   "type_code (u8) — 1=Int 2=Long 6=Bool 9=Short 10=Byte 11=Date 0=String"
+    5-5:   "op (u8) — 0=EQ 1=LT 2=LTE 3=GT 4=GTE (Bool: EQ only)"
     6-7:   "_padding"
     8-11:  "val_int (i32) — integer filter value"
     12-15: "_padding"
@@ -96,7 +96,9 @@ packet-beta
 
 The `src_offset` / `src_length` fields make each filter self-describing against the **original** schema, so a filter on a column that was pruned from the output blueprint can still locate its bytes in the raw record. The Odin side enforces the size with `#assert(size_of(FilterDefinition) == 48)`.
 
-### 1.4 FixateAggDef (32 bytes, #packed)
+Pushable types: `String`, `Int`, `Long`, `Short`, `Byte`, `Date` accept all five ops; `Boolean` accepts `EQ` only. `Short` / `Byte` reuse the integer comparison path (their values fit in `i32`, carried in `val_int`). For `Date` filters, `val_int` carries the epoch-day threshold and the **`val_str` slot is overloaded to carry the column's parse `format`** (empty ⇒ the field is an integer epoch-day); the native `check_date_filter` parses the field with that format and compares as epoch days. `Timestamp`, `Float`, `Double`, and `Decimal` filters are **not** pushed (they stay in Spark), so they never produce a `FilterDefinition`.
+
+### 1.4 FixateAggDef (48 bytes, #packed)
 
 ```mermaid
 %%{init: {'theme':'dark'}}%%
@@ -109,13 +111,19 @@ packet-beta
     8-11: "src_length (u32) — byte length in raw record"
     12-15:"null_value_len (u32) — per-column null sentinel length (0 = none)"
     16-23:"null_value_ptr (^u8) — per-column null sentinel bytes (nil if none)"
-    24-31:"_padding (u64) — reserved, must be zero"
+    24-27:"format_len (u32) — Date/Timestamp parse-format length (0 = none)"
+    28-31:"_pad0 (u32)"
+    32-39:"format_ptr (^u8) — Date/Timestamp parse-format bytes (nil if none)"
+    40-47:"_padding (u64) — reserved, must be zero"
 ```
 
-`null_value_ptr` / `null_value_len` carry the per-column `null_value` sentinel so a pushed
-aggregate applies the **same null definition as the full-parse path** — see
-[`fixate_set_aggregates`](#fixate_set_aggregates) and the aggregate null-semantics table. The
-Odin side enforces the size with `#assert(size_of(FixateAggDef) == 32)`.
+`null_value_ptr` / `null_value_len` carry the per-column `null_value` sentinel and
+`format_ptr` / `format_len` carry the `DateType` / `TimestampType` parse format, so a pushed
+aggregate applies the **same null definition and date/timestamp parsing as the full-parse path**
+— see [`fixate_set_aggregates`](#fixate_set_aggregates) and the aggregate null-semantics table.
+The struct grew from 32 to 48 bytes when the format fields were added (`format_len`@24,
+`_pad0`@28, `format_ptr`@32, `_padding`@40). The Odin side enforces the size with
+`#assert(size_of(FixateAggDef) == 48)` (and `#assert(offset_of(FixateAggDef, format_ptr) == 32)`).
 
 ### 1.5 Ring Buffer 1 Header
 
@@ -319,9 +327,17 @@ Configures aggregate-mode operation. Must be called after `fixate_initialize` an
 fixate_set_aggregates(
     engine:    rawptr,
     agg_count: i32,
-    agg_defs:  rawptr   -- pointer to array of FixateAggDef (32 bytes each, #packed)
+    agg_defs:  rawptr   -- pointer to array of FixateAggDef (48 bytes each, #packed)
 )
 ```
+
+**Supported aggregate × source type.** `COUNT(*)` references no column and is always pushable.
+`COUNT(col)`, `MIN`, and `MAX` cover the numerics (`Byte`/`Short`/`Int`/`Long`/`Float`/`Double`/`Decimal`)
+plus `Date` (epoch days), `Timestamp` (epoch micros), and `Boolean` (`false < true`). `SUM` is
+**numeric-only** (`Byte`/`Short`/`Int`/`Long` → `Long`, `Float`/`Double` → `Double`,
+`Decimal(p,s)` → `Decimal(min(38, p+10), s)`); Spark disallows SUM on date/timestamp/boolean. If any
+aggregate in the request is unsupported (distinct, GROUP BY, or an unsupported function×type pair),
+the whole aggregation is declined and Spark computes it.
 
 **Aggregate null semantics** (these mirror the full-parse path exactly, so a pushed aggregate
 produces the same value Spark would compute over the parsed rows):
@@ -352,7 +368,7 @@ The Scala `Layouts` object defines Panama `StructLayout` instances that exactly 
 | `RingBuffer1Header` | `Layouts.RingBuffer1HeaderLayout` | 152 bytes |
 | `RingBuffer2Header` | `Layouts.RingBuffer2HeaderLayout` | 64 bytes (legacy) |
 | `FilterDefinition` | `Layouts.FilterDefinitionLayout` | 48 bytes |
-| `FixateAggDef` | _(serialized inline in Java loop, 32-byte stride)_ | 32 bytes |
+| `FixateAggDef` | _(serialized inline in Java loop, 48-byte stride)_ | 48 bytes |
 
 ---
 

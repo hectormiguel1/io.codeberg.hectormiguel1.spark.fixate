@@ -68,17 +68,44 @@ object FixateFilterCompiler {
     if (fieldIdx < 0) return None
     val (off, len) = positions.getOrElse(attr, return None)
 
-    val dataType = schema.fields(fieldIdx).dataType
-    dataType match {
+    val field = schema.fields(fieldIdx)
+    field.dataType match {
       case StringType =>
         Some(PushedFilter(fieldIdx, FixateFieldType.String, op, 0, 0L, if (value != null) value.toString else "", off, len))
       case IntegerType =>
         Some(PushedFilter(fieldIdx, FixateFieldType.Int, op, buildIntVal(value), 0L, null, off, len))
+      case ShortType =>
+        Some(PushedFilter(fieldIdx, FixateFieldType.Short, op, buildIntVal(value), 0L, null, off, len))
+      case ByteType =>
+        Some(PushedFilter(fieldIdx, FixateFieldType.ByteType, op, buildIntVal(value), 0L, null, off, len))
       case LongType =>
         Some(PushedFilter(fieldIdx, FixateFieldType.Long, op, 0, buildLongVal(value), null, off, len))
+      case BooleanType if op == 0 => // only EqualTo is pushed for booleans
+        val b = value match {
+          case bv: java.lang.Boolean => bv.booleanValue()
+          case s: String             => s.equalsIgnoreCase("true")
+          case _                     => false
+        }
+        Some(PushedFilter(fieldIdx, FixateFieldType.Boolean, op, if (b) 1 else 0, 0L, null, off, len))
+      case DateType =>
+        // val_str carries the parse format (overloaded for date filters; empty => the
+        // field is an integer epoch-day). val_int carries the epoch-day threshold.
+        epochDaysOf(value).map { days =>
+          val fmt = if (field.metadata.contains("format")) field.metadata.getString("format") else ""
+          PushedFilter(fieldIdx, FixateFieldType.Date, op, days, 0L, fmt, off, len)
+        }
       case _ =>
         None
     }
+  }
+
+  /** Converts a Spark DateType filter value to epoch days, accepting the external
+   * java.sql.Date / java.time.LocalDate forms (and a numeric epoch-day fallback). */
+  private def epochDaysOf(value: Any): Option[Int] = value match {
+    case d: java.sql.Date        => Some(d.toLocalDate.toEpochDay.toInt)
+    case ld: java.time.LocalDate => Some(ld.toEpochDay.toInt)
+    case n: Number               => Some(n.intValue())
+    case _                       => None
   }
 
   /** Resolves each top-level column's (offset, length) the same way the schema

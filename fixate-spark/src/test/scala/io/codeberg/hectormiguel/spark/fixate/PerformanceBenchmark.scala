@@ -218,8 +218,10 @@ object PerformanceBenchmark {
           (df: DataFrame) => df.select(prunedColumns.map(col): _*)),
         (3, "PHASE 3: LIMIT QUERY (100,000 ROWS)",
           (df: DataFrame) => df.limit(100000)),
-        (4, "PHASE 4: PREDICATE PUSHDOWN (str_1 = 'str_val')",
-          (df: DataFrame) => df.filter("str_1 = 'str_val'")),
+        // str_1 cycles through strval_0..strval_9, so this matches ~10% of rows — a real
+        // selective string-predicate pushdown (not the all-matching no-op it used to be).
+        (4, "PHASE 4: PREDICATE PUSHDOWN (str_1 = 'strval_3', ~10% selective)",
+          (df: DataFrame) => df.filter("str_1 = 'strval_3'")),
         (5, "PHASE 5: COUNT(*) AGGREGATE",
           (df: DataFrame) => df.agg(countAgg.head, countAgg.tail: _*)),
         (6, "PHASE 6: SUM AGGREGATE (7 NUMERIC COLUMNS)",

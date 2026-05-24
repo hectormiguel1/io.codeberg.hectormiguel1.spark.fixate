@@ -12,6 +12,7 @@ import dec "./decimal"
 import eng "./engine"
 import wr "./writer"
 import ag "./aggregate"
+import dt "./datetime"
 
 @test
 test_unsafe_row_encoding :: proc(t: ^testing.T) {
@@ -338,8 +339,8 @@ make_agg_engine :: proc(defs: []eng.FixateAggDef) -> (engine_inst: ^eng.EngineIn
 // ---------------------------------------------------------------------------
 @test
 test_agg_def_size :: proc(t: ^testing.T) {
-    testing.expect(t, size_of(eng.FixateAggDef) == 32,
-        fmt.tprintf("Expected FixateAggDef size 32, got %d", size_of(eng.FixateAggDef)))
+    testing.expect(t, size_of(eng.FixateAggDef) == 48,
+        fmt.tprintf("Expected FixateAggDef size 48, got %d", size_of(eng.FixateAggDef)))
     // Verify field offsets using offset_of.
     testing.expect(t, offset_of(eng.FixateAggDef, op)             == 0,  "op offset != 0")
     testing.expect(t, offset_of(eng.FixateAggDef, type_code)      == 1,  "type_code offset != 1")
@@ -349,7 +350,9 @@ test_agg_def_size :: proc(t: ^testing.T) {
     testing.expect(t, offset_of(eng.FixateAggDef, src_length)     == 8,  "src_length offset != 8")
     testing.expect(t, offset_of(eng.FixateAggDef, null_value_len) == 12, "null_value_len offset != 12")
     testing.expect(t, offset_of(eng.FixateAggDef, null_value_ptr) == 16, "null_value_ptr offset != 16")
-    testing.expect(t, offset_of(eng.FixateAggDef, _padding)       == 24, "_padding offset != 24")
+    testing.expect(t, offset_of(eng.FixateAggDef, format_len)     == 24, "format_len offset != 24")
+    testing.expect(t, offset_of(eng.FixateAggDef, format_ptr)     == 32, "format_ptr offset != 32")
+    testing.expect(t, offset_of(eng.FixateAggDef, _padding)       == 40, "_padding offset != 40")
 }
 
 // ---------------------------------------------------------------------------
@@ -455,6 +458,61 @@ test_agg_zero_as_null :: proc(t: ^testing.T) {
         fmt.tprintf("COUNT(col) zero-as-null: expected 2, got %d", engine_inst.agg_states[0].acc_i64))
     testing.expect(t, engine_inst.agg_states[1].acc_i64 == 30,
         fmt.tprintf("SUM zero-as-null: expected 30, got %d", engine_inst.agg_states[1].acc_i64))
+}
+
+// ---------------------------------------------------------------------------
+// Test: MIN/MAX over a Boolean column (false < true).
+// ---------------------------------------------------------------------------
+@test
+test_agg_boolean_minmax :: proc(t: ^testing.T) {
+    defs := []eng.FixateAggDef{
+        { op = 2, type_code = u8(bp.FieldType.Boolean), src_offset = 0, src_length = 5 }, // MIN
+        { op = 3, type_code = u8(bp.FieldType.Boolean), src_offset = 0, src_length = 5 }, // MAX
+    }
+    engine_inst, arena_buf := make_agg_engine(defs)
+    defer delete(arena_buf)
+
+    ag.agg_update_record(engine_inst, transmute([]u8)string("true "))
+    ag.agg_update_record(engine_inst, transmute([]u8)string("false"))
+    ag.agg_update_record(engine_inst, transmute([]u8)string("true "))
+
+    testing.expect(t, engine_inst.agg_states[0].acc_i64 == 0, "MIN(bool) should be false (0)")
+    testing.expect(t, engine_inst.agg_states[1].acc_i64 == 1, "MAX(bool) should be true (1)")
+
+    ag.agg_emit_partial(engine_inst)
+    row := engine_inst.row_buffer
+    null_bitset_size := (2 + 63) / 64 * 8
+    min_slot := (transmute(^i64)&row[null_bitset_size])^
+    max_slot := (transmute(^i64)&row[null_bitset_size + 8])^
+    testing.expect(t, min_slot == 0, "emitted MIN(bool) should be 0/false")
+    testing.expect(t, max_slot == 1, "emitted MAX(bool) should be 1/true")
+}
+
+// ---------------------------------------------------------------------------
+// Test: MIN/MAX over a formatted Date column (compared as epoch days).
+// ---------------------------------------------------------------------------
+@test
+test_agg_date_minmax :: proc(t: ^testing.T) {
+    format := transmute([]u8)string("yyyy-MM-dd")
+    defs := []eng.FixateAggDef{
+        { op = 2, type_code = u8(bp.FieldType.Date), src_offset = 0, src_length = 10,
+          format_ptr = raw_data(format), format_len = u32(len(format)) }, // MIN
+        { op = 3, type_code = u8(bp.FieldType.Date), src_offset = 0, src_length = 10,
+          format_ptr = raw_data(format), format_len = u32(len(format)) }, // MAX
+    }
+    engine_inst, arena_buf := make_agg_engine(defs)
+    defer delete(arena_buf)
+
+    ag.agg_update_record(engine_inst, transmute([]u8)string("2026-05-23"))
+    ag.agg_update_record(engine_inst, transmute([]u8)string("2024-01-01"))
+    ag.agg_update_record(engine_inst, transmute([]u8)string("2025-12-31"))
+
+    exp_min, _ := dt.parse_date(transmute([]u8)string("2024-01-01"), format)
+    exp_max, _ := dt.parse_date(transmute([]u8)string("2026-05-23"), format)
+    testing.expect(t, engine_inst.agg_states[0].acc_i64 == i64(exp_min),
+        fmt.tprintf("MIN(date) days = %d, want %d", engine_inst.agg_states[0].acc_i64, exp_min))
+    testing.expect(t, engine_inst.agg_states[1].acc_i64 == i64(exp_max),
+        fmt.tprintf("MAX(date) days = %d, want %d", engine_inst.agg_states[1].acc_i64, exp_max))
 }
 
 // ---------------------------------------------------------------------------

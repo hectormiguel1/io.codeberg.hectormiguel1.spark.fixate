@@ -68,22 +68,34 @@ class FixateScanBuilder(
    */
   override def pushedFilters(): Array[sources.Filter] = pushedFiltersArray
 
+  // Must stay in lock-step with FixateFilterCompiler.buildPushedFilter: a filter reported
+  // as pushed here that the compiler cannot build would be silently dropped by Spark.
   private def isFilterSupported(filter: sources.Filter): Boolean = {
     filter match {
-      case sources.EqualTo(attr, _) => isAttributeSupported(attr)
-      case sources.LessThan(attr, _) => isAttributeSupported(attr)
-      case sources.LessThanOrEqual(attr, _) => isAttributeSupported(attr)
-      case sources.GreaterThan(attr, _) => isAttributeSupported(attr)
-      case sources.GreaterThanOrEqual(attr, _) => isAttributeSupported(attr)
+      case sources.EqualTo(attr, _)            => dataTypeOf(attr).exists(supportsEquality)
+      case sources.LessThan(attr, _)           => dataTypeOf(attr).exists(supportsOrdering)
+      case sources.LessThanOrEqual(attr, _)    => dataTypeOf(attr).exists(supportsOrdering)
+      case sources.GreaterThan(attr, _)        => dataTypeOf(attr).exists(supportsOrdering)
+      case sources.GreaterThanOrEqual(attr, _) => dataTypeOf(attr).exists(supportsOrdering)
       case _ => false
     }
   }
 
-  private def isAttributeSupported(attr: String): Boolean = {
+  private def dataTypeOf(attr: String): Option[DataType] = {
     val fieldIdx = schema.fieldNames.indexOf(attr)
-    if (fieldIdx < 0) return false
-    val dataType = schema.fields(fieldIdx).dataType
-    dataType == StringType || dataType == IntegerType || dataType == LongType
+    if (fieldIdx < 0) None else Some(schema.fields(fieldIdx).dataType)
+  }
+
+  /** Types comparable for equality pushdown (Boolean supports equality only). */
+  private def supportsEquality(dt: DataType): Boolean = dt match {
+    case StringType | IntegerType | LongType | ShortType | ByteType | DateType | BooleanType => true
+    case _ => false
+  }
+
+  /** Types comparable for ordering pushdown (Boolean excluded). */
+  private def supportsOrdering(dt: DataType): Boolean = dt match {
+    case StringType | IntegerType | LongType | ShortType | ByteType | DateType => true
+    case _ => false
   }
 
   /**

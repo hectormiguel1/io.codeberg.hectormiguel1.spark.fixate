@@ -62,7 +62,7 @@ EngineConfig :: struct {
     data_indicator:        u8,
 }
 
-// FixateAggDef is the 32-byte FFI struct passed by the Scala caller to describe
+// FixateAggDef is the 48-byte FFI struct passed by the Scala caller to describe
 // one aggregate operation.  Fields are ordered to match the JVM memory layout
 // documented in the Scala caller:
 //   [0]  op:             u8    — 0=COUNT_STAR,1=SUM,2=MIN,3=MAX,4=COUNT(col)
@@ -73,9 +73,11 @@ EngineConfig :: struct {
 //   [8]  src_length:     u32   — byte length of the field within the raw record
 //   [12] null_value_len: u32   — length of the per-column null sentinel (0 = none)
 //   [16] null_value_ptr: [^]u8 — pointer to the per-column null sentinel bytes
-//   [24] _padding:       u64   — reserved, must be zero
-// The sentinel + zero-as-null handling mirror the full-parse path so a pushed
-// COUNT/SUM/MIN/MAX produces the same value Spark would over the parsed rows.
+//   [24] format_len:     u32   — length of the Date/Timestamp parse format (0 = none)
+//   [32] format_ptr:     [^]u8 — pointer to the Date/Timestamp parse format bytes
+//   [40] _padding:       u64   — reserved, must be zero
+// The sentinel, zero-as-null, and Date/Timestamp format handling mirror the full-parse
+// path so a pushed COUNT/SUM/MIN/MAX produces the same value Spark would over the rows.
 FixateAggDef :: struct #packed {
     op:             u8,
     type_code:      u8,
@@ -85,9 +87,13 @@ FixateAggDef :: struct #packed {
     src_length:     u32,
     null_value_len: u32,
     null_value_ptr: [^]u8,
+    format_len:     u32,
+    _pad0:          u32,
+    format_ptr:     [^]u8,
     _padding:       u64,
 }
-#assert(size_of(FixateAggDef) == 32)
+#assert(size_of(FixateAggDef) == 48)
+#assert(offset_of(FixateAggDef, format_ptr) == 32)
 
 // MAX_AGGS bounds the number of pushed aggregates so their state can live inline
 // in EngineInstance (part of the single arena allocation) — no post-init allocation.

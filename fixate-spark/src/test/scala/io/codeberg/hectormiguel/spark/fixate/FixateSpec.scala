@@ -1063,6 +1063,81 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
     r.getLong(2) shouldBe 3L    // COUNT(*) counts every row
   }
 
+  test("Filter pushdown: Byte, Short, Boolean (equality), and Date columns") {
+    import org.apache.spark.sql.functions.{col, lit}
+    // byt(2) sht(4) flag(5) dt(10)  -> 21-byte records
+    val content =
+      "01  10true 2024-01-01\n" +
+      "02  20false2025-06-15\n" +
+      "03  30true 2026-12-31\n"
+    val path = writeGzipFile("pushdown_newtypes.gz", content)
+    val schema = new StructType()
+      .add("byt", ByteType, false, new MetadataBuilder().putLong("length", 2).build())
+      .add("sht", ShortType, false, new MetadataBuilder().putLong("length", 4).build())
+      .add("flag", BooleanType, false, new MetadataBuilder().putLong("length", 5).build())
+      .add("dt", DateType, false, new MetadataBuilder().putLong("length", 10).putString("format", "yyyy-MM-dd").build())
+
+    def read() = spark.read
+      .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
+      .schema(schema)
+      .load(path)
+
+    // Byte equality
+    val byteDf = read().filter(col("byt") === 2.toByte)
+    byteDf.queryExecution.explainString(org.apache.spark.sql.execution.ExplainMode.fromString("simple")) should include("PushedFilters")
+    byteDf.collect().map(_.getByte(0)).toSeq shouldBe Seq(2.toByte)
+
+    // Short ordering
+    read().filter(col("sht") > 15.toShort).collect().map(_.getShort(1)).sorted.toSeq shouldBe Seq(20.toShort, 30.toShort)
+
+    // Boolean equality
+    read().filter(col("flag") === true).collect().map(_.getByte(0)).sorted.toSeq shouldBe Seq(1.toByte, 3.toByte)
+
+    // Date ordering
+    val dateDf = read().filter(col("dt") < lit(java.sql.Date.valueOf("2025-01-01")))
+    dateDf.queryExecution.explainString(org.apache.spark.sql.execution.ExplainMode.fromString("simple")) should include("PushedFilters")
+    dateDf.collect().map(_.getByte(0)).toSeq shouldBe Seq(1.toByte)
+  }
+
+  test("MIN/MAX pushdown over Boolean, Date, and Timestamp columns") {
+    import org.apache.spark.sql.functions.{min, max, col}
+    // flag(5) dt(10) ts(23)  -> 38-byte records
+    val content =
+      "true 2024-01-012024-01-01 00:00:00.000\n" +
+      "false2026-12-312026-12-31 23:59:59.999\n"
+    val path = writeGzipFile("agg_minmax_newtypes.gz", content)
+    val schema = new StructType()
+      .add("flag", BooleanType, true, new MetadataBuilder().putLong("length", 5).build())
+      .add("dt", DateType, true, new MetadataBuilder().putLong("length", 10).putString("format", "yyyy-MM-dd").build())
+      .add("ts", TimestampType, true, new MetadataBuilder().putLong("length", 23).putString("format", "yyyy-MM-dd HH:mm:ss.SSS").build())
+
+    val df = spark.read
+      .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
+      .schema(schema)
+      .load(path)
+
+    // Full-parse values for tz-robust parity assertions on the timestamp.
+    val parsed = df.select("ts").collect().map(_.getTimestamp(0))
+    val expMinTs = parsed.minBy(_.getTime)
+    val expMaxTs = parsed.maxBy(_.getTime)
+
+    val aggDf = df.agg(
+      min(col("flag")), max(col("flag")),
+      min(col("dt")), max(col("dt")),
+      min(col("ts")), max(col("ts"))
+    )
+    aggDf.queryExecution.explainString(org.apache.spark.sql.execution.ExplainMode.fromString("simple")) should include("PushedAggregation")
+    val r = aggDf.collect()(0)
+    r.getBoolean(0) shouldBe false                              // MIN(bool)
+    r.getBoolean(1) shouldBe true                               // MAX(bool)
+    r.getDate(2) shouldBe java.sql.Date.valueOf("2024-01-01")   // MIN(date)
+    r.getDate(3) shouldBe java.sql.Date.valueOf("2026-12-31")   // MAX(date)
+    r.getTimestamp(4) shouldBe expMinTs                          // MIN(ts) == full-parse min
+    r.getTimestamp(5) shouldBe expMaxTs                          // MAX(ts) == full-parse max
+  }
+
   test("Support FixateMemoryEstimator reporting and recommendations") {
     val schema = new StructType()
       .add("id", IntegerType)

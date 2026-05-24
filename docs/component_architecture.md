@@ -95,7 +95,7 @@ Implements all four pushdown interfaces. Key decisions:
 
 - **Column pruning**: the pruned schema is stored and later forwarded to both the schema compiler and the native engine. Only pruned columns are compiled into the blueprint.
 - **Limit**: `pushLimit` stores the value and returns `false` so Spark re-enforces the limit as a safety net.
-- **Filters**: `isFilterSupported` accepts comparisons (`EqualTo`, `LessThan`, `LessThanOrEqual`, `GreaterThan`, `GreaterThanOrEqual`) on top-level `StringType`, `IntegerType`, and `LongType` columns only. All other filter shapes are returned unsupported to Spark.
+- **Filters**: `isFilterSupported` accepts all five comparisons (`EqualTo`, `LessThan`, `LessThanOrEqual`, `GreaterThan`, `GreaterThanOrEqual`) on top-level `StringType`, `IntegerType`, `LongType`, `ShortType`, `ByteType`, and `DateType` columns; for `BooleanType` only `EqualTo` is supported (no ordering predicates). `TimestampType`, `FloatType`, `DoubleType`, `DecimalType`, and nested-column filters are returned unsupported to Spark. The supported set is split into `supportsEquality` (adds `BooleanType`) and `supportsOrdering` (excludes `BooleanType`), and must stay in lock-step with `FixateFilterCompiler.buildPushedFilter`.
 - **Aggregates**: delegates to `FixateAggregateCompiler.compile`. Composes with filter pushdown — the native aggregate accumulator path evaluates any pushed filters before accumulating, so a pushed filter and a pushed aggregate operate over the same matching-row set. Declines (returns `false`) only when the aggregation has a GROUP BY or an unsupported function.
 
 ### 1.4 FixateBatch
@@ -146,11 +146,14 @@ Translates a `Aggregation` (DSv2 aggregate expression) into a `FixateAggSpec`, o
 
 - GROUP BY must be empty.
 - Each aggregate must be one of: non-distinct `CountStar`, non-distinct `Count(col)`, non-distinct `Sum`, `Min`, `Max`.
-- The source column must have a numeric type (Integer, Long, Decimal, Float, Double, Short, Byte).
+- The source column's type must be supported for that aggregate:
+  - `COUNT(*)` references no column (always supported).
+  - `COUNT(col)` / `MIN` / `MAX` (`isMinMaxable`): the numerics (`Byte`, `Short`, `Integer`, `Long`, `Float`, `Double`, `Decimal`) plus `Date` (compared as epoch days), `Timestamp` (compared as epoch micros), and `Boolean` (`false < true`).
+  - `SUM` (`sumType`): numeric only — `Byte`/`Short`/`Integer`/`Long`, `Float`/`Double`, and `Decimal`. Spark disallows SUM on `Date`/`Timestamp`/`Boolean`, so those return `None` and decline the whole pushdown.
 
-The partial-aggregate output schema follows Spark's own rules for intermediate types (e.g., `SUM(IntegerType)` → `LongType`; `SUM(DecimalType(p,s))` → `DecimalType(min(38, p+10), s)`) so that Spark's final-merge step lines up correctly.
+The partial-aggregate output schema follows Spark's own rules for intermediate types (e.g., `SUM(IntegerType)` → `LongType`; `SUM(FloatType)`/`SUM(DoubleType)` → `DoubleType`; `SUM(DecimalType(p,s))` → `DecimalType(min(38, p+10), s)`) so that Spark's final-merge step lines up correctly. `MIN`/`MAX` keep the source data type.
 
-Each `FixateAggDef` also carries the source column's `null_value` field metadata (a per-column null sentinel). `FixatePartitionReader.setupAggregates()` serializes these into the 32-byte `FixateAggDef` array (`null_value_len` at offset 12, `null_value_ptr` at offset 16, each sentinel copied to its own arena segment), so the native accumulator applies the same null definition as the full-parse path.
+Each `FixateAggDef` also carries the source column's `null_value` field metadata (a per-column null sentinel) and, for `Date`/`Timestamp` columns, the `format` parse pattern. `FixatePartitionReader.setupAggregates()` serializes these into the 48-byte `FixateAggDef` array (`null_value_len` at offset 12, `null_value_ptr` at offset 16, `format_len` at offset 24, `format_ptr` at offset 32; each sentinel/format string copied to its own arena segment), so the native accumulator applies the same null definition and date/timestamp parsing as the full-parse path.
 
 ### 1.9 FixateFilterCompiler
 
@@ -158,11 +161,13 @@ Translates the pushed `sources.Filter` array into `PushedFilter` case class inst
 
 | Spark filter | op code | Supported column types |
 |---|---|---|
-| `EqualTo` | 0 | String, Int, Long |
-| `LessThan` | 1 | String, Int, Long |
-| `LessThanOrEqual` | 2 | String, Int, Long |
-| `GreaterThan` | 3 | String, Int, Long |
-| `GreaterThanOrEqual` | 4 | String, Int, Long |
+| `EqualTo` | 0 | String, Int, Long, Short, Byte, Date, **Boolean** |
+| `LessThan` | 1 | String, Int, Long, Short, Byte, Date |
+| `LessThanOrEqual` | 2 | String, Int, Long, Short, Byte, Date |
+| `GreaterThan` | 3 | String, Int, Long, Short, Byte, Date |
+| `GreaterThanOrEqual` | 4 | String, Int, Long, Short, Byte, Date |
+
+`Short` / `Byte` reuse the integer comparison path (their values fit in `i32`). `Date` filters carry the epoch-day threshold in `val_int` and overload the `val_str` slot to hold the column's parse `format` (empty ⇒ integer epoch-day). `Boolean` is equality-only. `Timestamp`, `Float`, `Double`, and `Decimal` filters are **not** pushed and stay in Spark.
 
 ### 1.10 NativeLibLoader
 
@@ -182,9 +187,9 @@ Panama `StructLayout` definitions that exactly mirror the Odin structs:
 | `RingBuffer1HeaderLayout` | `RingBuffer1Header` | 152 bytes (cache-line padded) |
 | `RingBuffer2HeaderLayout` | _(legacy)_ | 64 bytes |
 | `FilterDefinitionLayout` | `FilterDefinition` | 48 bytes |
-| _(no dedicated layout; serialized inline at 32-byte stride)_ | `FixateAggDef` | 32 bytes |
+| _(no dedicated layout; serialized inline at 48-byte stride)_ | `FixateAggDef` | 48 bytes |
 
-`EngineConfigLayout` carries `compressed` (`JAVA_BOOLEAN`) at byte offset 6 — formerly a padding byte — followed by one padding byte; the struct remains 64 bytes. `FixatePartitionReader.setupBlueprintsAndConfig()` writes it from the `compression` reader option, and `FixateAggDef`'s `null_value_ptr` (offset 16) / `null_value_len` (offset 12) carry the per-column null sentinel for aggregate null-parity.
+`EngineConfigLayout` carries `compressed` (`JAVA_BOOLEAN`) at byte offset 6 — formerly a padding byte — followed by one padding byte; the struct remains 64 bytes. `FixatePartitionReader.setupBlueprintsAndConfig()` writes it from the `compression` reader option. The 48-byte `FixateAggDef` carries `null_value_len` (offset 12) / `null_value_ptr` (offset 16) for the per-column null sentinel and `format_len` (offset 24) / `format_ptr` (offset 32) for the `Date`/`Timestamp` parse format, both feeding aggregate null- and date-parity.
 
 ---
 
@@ -233,7 +238,7 @@ flowchart LR
 | `fixate_wait_for_space` | Semaphore wait until Ring Buffer 1 has write capacity. |
 | `fixate_get_metrics` | Reads stall counters into a `MetricsStruct`. |
 | `fixate_get_column_cycles` | Reads per-column CPU cycle profiling counters. |
-| `fixate_set_aggregates` | Configures aggregate mode (copies the 32-byte `FixateAggDef` array, incl. per-column null sentinels, into the inline `MAX_AGGS`-capacity state). Must be called after `fixate_initialize` and before the first `fixate_next_rows`. |
+| `fixate_set_aggregates` | Configures aggregate mode (copies the 48-byte `FixateAggDef` array, incl. per-column null sentinels and Date/Timestamp parse formats, into the inline `MAX_AGGS`-capacity state). Must be called after `fixate_initialize` and before the first `fixate_next_rows`. |
 
 ### 2.2 EngineInstance (`engine/engine.odin`)
 
@@ -361,11 +366,11 @@ Wraps zlib-ng (a high-performance fork of zlib) via Odin's `foreign import` syst
 
 ### 2.12 Aggregate Accumulators (`aggregate/aggregate.odin`)
 
-`agg_update_record` is called from `parse_next_record` for each DATA record when `agg_mode` is active. It iterates the `agg_defs` array and updates the corresponding `AggState` accumulator, using the decimal parser for `Decimal` type columns and `strconv.parse_f64` for float/double columns. It applies the **same null definition as the full-parse path** before accumulating, in order: global `blank_as_null` / `null_guard` (`is_field_null`), the per-column `null_value` sentinel (`def.null_value_ptr/_len`), and `zero_numerics_as_null` (a parsed numeric `0` becomes null). `COUNT(*)` counts every DATA record (including all-null rows); `COUNT(col)` and `SUM/MIN/MAX` ignore nulls.
+`agg_update_record` is called from `parse_next_record` for each DATA record when `agg_mode` is active. It iterates the `agg_defs` array and updates the corresponding `AggState` accumulator. Integral types (`Byte`/`Short`/`Int`/`Long`) and the ordered date/time/boolean types fold through the `i64` accumulator: `Date` parses to epoch days and `Timestamp` to epoch micros via the column's `format` (`def.format_ptr/_len`, integer epoch fallback when absent), and `Boolean` parses as `0`/`1` so MIN yields `false` and MAX yields `true`. `Decimal` uses the decimal parser (`acc_i128`) and `Float`/`Double` use `strconv.parse_f64` (`acc_f64`). It applies the **same null definition as the full-parse path** before accumulating, in order: global `blank_as_null` / `null_guard` (`is_field_null`), the per-column `null_value` sentinel (`def.null_value_ptr/_len`), and `zero_numerics_as_null` (a parsed numeric `0` becomes null; this does not apply to booleans). `COUNT(*)` counts every DATA record (including all-null rows); `COUNT(col)` and `SUM/MIN/MAX` ignore nulls. `SUM` is reached only for numeric types; for non-numeric columns only `COUNT(col)`/`MIN`/`MAX` accumulate.
 
 The accumulator state lives inline in `EngineInstance` (`agg_defs` / `agg_states`, fixed capacity `MAX_AGGS = 64`), so it is part of the one-shot arena allocation and `fixate_set_aggregates` performs no heap allocation.
 
-`agg_emit_partial` is called exactly once at EOF. It builds a single `UnsafeRow` with the partial aggregate results: `COUNT*` and `COUNT(col)` use `row_writer_write_long` (always non-null, even for zero counts); `SUM/MIN/MAX` write **NULL** (not 0) when `state.seen == false`, i.e. over zero non-null values. Decimal SUM output precision is `min(38, source_precision + 10)`. The completed row pointer is returned to Spark as the sole output of the partition; Spark merges partials across partitions (`supportCompletePushDown = false`).
+`agg_emit_partial` is called exactly once at EOF. It builds a single `UnsafeRow` with the partial aggregate results: `COUNT*` and `COUNT(col)` use `row_writer_write_long` (always non-null, even for zero counts); `SUM/MIN/MAX` write **NULL** (not 0) when `state.seen == false`, i.e. over zero non-null values. The MIN/MAX writer matches the source type — `Int`/`Date` as `i32`, `Long`/`Timestamp` as `i64`, `Boolean` emitted as a boolean from the `0`/`1` accumulator. Decimal SUM output precision is `min(38, source_precision + 10)`. The completed row pointer is returned to Spark as the sole output of the partition; Spark merges partials across partitions (`supportCompletePushDown = false`).
 
 ---
 

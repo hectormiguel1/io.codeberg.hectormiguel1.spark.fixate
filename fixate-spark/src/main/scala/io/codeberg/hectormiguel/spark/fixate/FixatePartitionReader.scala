@@ -290,30 +290,40 @@ class FixatePartitionReader(
   private def setupAggregates(): Unit = {
     aggSpec.foreach { spec =>
       val n = spec.defs.length
-      val seg = arena.allocate(32L * n, 8)
+      val seg = arena.allocate(48L * n, 8)
       for (i <- 0 until n) {
         val d = spec.defs(i)
-        val base = i * 32L
+        val base = i * 48L
         seg.set(ValueLayout.JAVA_BYTE, base + 0, d.op)
         seg.set(ValueLayout.JAVA_BYTE, base + 1, d.typeCode)
         seg.set(ValueLayout.JAVA_BYTE, base + 2, d.precision)
         seg.set(ValueLayout.JAVA_BYTE, base + 3, d.scale)
         seg.set(ValueLayout.JAVA_INT, base + 4, d.srcOffset)
         seg.set(ValueLayout.JAVA_INT, base + 8, d.srcLength)
-        d.nullValue.filter(_.nonEmpty) match {
-          case Some(sentinel) =>
-            val bytes = sentinel.getBytes("UTF-8")
-            val nvSeg = arena.allocate(bytes.length.toLong)
-            MemorySegment.copy(bytes, 0, nvSeg, ValueLayout.JAVA_BYTE, 0L, bytes.length)
-            seg.set(ValueLayout.JAVA_INT, base + 12, bytes.length)
-            seg.set(ValueLayout.ADDRESS, base + 16, nvSeg)
-          case None =>
-            seg.set(ValueLayout.JAVA_INT, base + 12, 0)
-            seg.set(ValueLayout.ADDRESS, base + 16, MemorySegment.NULL)
-        }
-        seg.set(ValueLayout.JAVA_LONG, base + 24, 0L)
+        // Layout: null_value_len@12, null_value_ptr@16, format_len@24, _pad0@28,
+        // format_ptr@32, _padding@40 (matches Odin FixateAggDef, 48 bytes). The arena
+        // zero-inits, so the pad words at 28/40 are already 0.
+        writeOptionalAggString(seg, base + 12, base + 16, d.nullValue) // null sentinel
+        writeOptionalAggString(seg, base + 24, base + 32, d.format)    // Date/Timestamp format
       }
       NativeLibLoader.fixate_set_aggregates.invoke(engineHandle, JInteger.valueOf(n), seg)
+    }
+  }
+
+  /** Writes an optional UTF-8 string into an arena segment and stores (len, ptr) at the
+   * given offsets; writes (0, NULL) when absent. The bytes live in the reader arena, which
+   * outlives the native engine, so the pointer copied into the agg def stays valid. */
+  private def writeOptionalAggString(seg: MemorySegment, lenOff: Long, ptrOff: Long, s: Option[String]): Unit = {
+    s.filter(_.nonEmpty) match {
+      case Some(str) =>
+        val bytes = str.getBytes("UTF-8")
+        val strSeg = arena.allocate(bytes.length.toLong)
+        MemorySegment.copy(bytes, 0, strSeg, ValueLayout.JAVA_BYTE, 0L, bytes.length)
+        seg.set(ValueLayout.JAVA_INT, lenOff, bytes.length)
+        seg.set(ValueLayout.ADDRESS, ptrOff, strSeg)
+      case None =>
+        seg.set(ValueLayout.JAVA_INT, lenOff, 0)
+        seg.set(ValueLayout.ADDRESS, ptrOff, MemorySegment.NULL)
     }
   }
 

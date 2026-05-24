@@ -107,7 +107,7 @@ Key lifecycle decisions:
 1. **Schema requirement.** `FixateDataSource.inferSchema` throws `IllegalArgumentException`. A schema must be supplied via `.schema(userSchema)`.
 2. **Column pruning.** Only columns referenced by the query are compiled into the native blueprint tree. Unreferenced columns are never parsed.
 3. **Limit pushdown.** `pushLimit` returns `false` so Spark re-enforces the limit as a safety net after the engine.
-4. **Filter pushdown.** Comparison predicates on top-level `StringType`, `IntegerType`, and `LongType` columns are compiled into native `FilterDefinition` structs evaluated in the engine before a row is emitted.
+4. **Filter pushdown.** Comparison predicates on top-level `StringType`, `IntegerType`, `LongType`, `ShortType`, `ByteType`, and `DateType` columns (all five ops), plus `EqualTo` on `BooleanType`, are compiled into native `FilterDefinition` structs evaluated in the engine before a row is emitted. `TimestampType`, `FloatType`, `DoubleType`, `DecimalType`, and nested-column filters stay in Spark.
 5. **Aggregate pushdown.** Global COUNT/SUM/MIN/MAX with no GROUP BY. The native accumulator path applies any pushed filters before accumulating, so a pushed filter and a pushed aggregate compose correctly (only matching rows are counted/summed). Each partition emits one partial-aggregate row at EOF; Spark merges across partitions. `supportCompletePushDown` returns `false`.
 6. **Memory sizing.** `fixate_get_required_memory_size` computes the exact native footprint, and a single `arena.allocate(size, 64)` (out of a per-reader `Arena.ofShared()`) backs the whole engine region; the Odin side initializes a bump-pointer `mem.Arena` over it and never calls `malloc`/`free` during parsing. The same Panama arena also holds the small input structs (blueprint tree, config, filter defs, row-pointer/size arrays).
 7. **Partition planning.** Each matched file is mapped to exactly one `FixateInputPartition`. No intra-file splitting occurs.
@@ -338,10 +338,10 @@ flowchart TD
     GroupQ{"groupByExpressions\nnon-empty?"}:::green
     Decline2["decline pushdown\n(no GROUP BY support)"]:::green
     Compile["FixateAggregateCompiler.compile()\nfor each AggregateFunc"]:::green
-    SupportQ{"Supported?\nCOUNT★ / COUNT(col)\nSUM / MIN / MAX\nnumeric columns only"}:::green
+    SupportQ{"Supported?\nCOUNT★ (any) / COUNT(col)·MIN·MAX\n(numeric + Date + Timestamp + Boolean)\nSUM (numeric only)"}:::green
     Accept["return Some(FixateAggSpec)\npushedAgg = Some(spec)"]:::green
     Decline3["return None\naggregation stays in Spark"]:::green
-    SetAgg["fixate_set_aggregates()\nwrite 32-byte FixateAggDef array\n(incl. per-column null sentinel)\nto off-heap"]:::orange
+    SetAgg["fixate_set_aggregates()\nwrite 48-byte FixateAggDef array\n(incl. per-column null sentinel\n+ Date/Timestamp format)\nto off-heap"]:::orange
     Scan["engine scans entire file\napply pushed filters → matching rows\nagg_update_record() per matching DATA record\nno individual rows emitted"]:::orange
     EOFEmit["agg_emit_partial()\none partial UnsafeRow at EOF\n(per partition)"]:::orange
     SparkMerge["Spark merges partial aggregates\nacross partitions (final result)"]:::green
@@ -357,17 +357,19 @@ flowchart TD
     classDef orange fill:#1e3a5f,stroke:#60a5fa,stroke-width:2px,color:#f1f5f9
 ```
 
-When aggregate pushdown is accepted, the engine switches to accumulator mode. For each DATA record it calls `agg_update_record`, which updates the `AggState` for each aggregate definition:
+When aggregate pushdown is accepted, the engine switches to accumulator mode. For each DATA record it calls `agg_update_record`, which updates the `AggState` for each aggregate definition. `COUNT(col)`/`MIN`/`MAX` cover the numerics plus `Date` (epoch days), `Timestamp` (epoch micros), and `Boolean` (`false < true`); `SUM` is numeric-only:
 
 | Op | Accumulator field | Condition |
 |---|---|---|
 | `COUNT_STAR` (0) | `acc_i64 += 1` | Always (counts every DATA record, including all-null rows) |
-| `SUM` (1) | `acc_i64`, `acc_i128`, or `acc_f64` | Field is non-null |
+| `SUM` (1) | `acc_i64`, `acc_i128`, or `acc_f64` (numeric only) | Field is non-null |
 | `MIN` (2) | Same, with `seen` guard | Field is non-null, value is less than current |
 | `MAX` (3) | Same, with `seen` guard | Field is non-null, value is greater than current |
 | `COUNT(col)` (4) | `acc_i64 += 1` | Field is non-null |
 
-**Null parity with the full-parse path.** `agg_update_record` applies the *same* three null conditions the field parser applies, in order: (1) global `blank_as_null` / `null_guard` via `is_field_null`, (2) the per-column `null_value` sentinel carried in `FixateAggDef.null_value_ptr/_len` (offsets 16 / 12 in the 32-byte struct), and (3) `zero_numerics_as_null` (a parsed numeric `0` is treated as null). So a pushed aggregate ignores exactly the rows Spark would see as null.
+Date/Timestamp values fold through `acc_i64` after format-aware parsing (the format travels in `FixateAggDef.format_ptr/_len`, offsets 32 / 24), and Booleans fold as `0`/`1`. `SUM` is reached only for numeric/decimal/float columns; Spark never asks for `SUM` over date/timestamp/boolean.
+
+**Null parity with the full-parse path.** `agg_update_record` applies the *same* three null conditions the field parser applies, in order: (1) global `blank_as_null` / `null_guard` via `is_field_null`, (2) the per-column `null_value` sentinel carried in `FixateAggDef.null_value_ptr/_len` (offsets 16 / 12 in the 48-byte struct), and (3) `zero_numerics_as_null` (a parsed numeric `0` is treated as null; not applied to booleans). So a pushed aggregate ignores exactly the rows Spark would see as null.
 
 At EOF, `agg_emit_partial` writes one `UnsafeRow` with the partial results into `batch_row_buffer`. `COUNT(*)` / `COUNT(col)` always emit a non-null long (0 if no rows). `SUM` / `MIN` / `MAX` emit **NULL** (not 0) when `state.seen == false`, i.e. when zero non-null values were seen. Decimal SUM uses output precision `min(38, source_precision + 10)` to match Spark's own partial-sum schema. Spark receives this single row per partition and performs the final cross-partition merge (`supportCompletePushDown = false`).
 
