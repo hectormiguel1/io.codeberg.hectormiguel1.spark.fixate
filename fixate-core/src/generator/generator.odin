@@ -8,7 +8,9 @@ import "core:c"
 
 import zlib "../zlib"
 
-foreign import zlib_imp "system:z"
+// Statically link the project-built zlib-ng (path relative to this file: src/generator/)
+// instead of `system:z`, so the generator has no dynamic libz.so.1 dependency either.
+foreign import zlib_imp "../../zlib-ng/build/libz.a"
 
 @(default_calling_convention="c")
 foreign zlib_imp {

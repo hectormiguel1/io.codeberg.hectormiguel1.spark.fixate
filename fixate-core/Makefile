@@ -24,7 +24,7 @@ $(ZLIB_STATIC):
 		git clone --depth 1 https://github.com/zlib-ng/zlib-ng.git $(ZLIB_DIR); \
 	fi
 	mkdir -p $(ZLIB_DIR)/build
-	cd $(ZLIB_DIR)/build && cmake -DZLIB_COMPAT=ON -DBUILD_TESTING=OFF -DCMAKE_BUILD_TYPE=Release ..
+	cd $(ZLIB_DIR)/build && cmake -DZLIB_COMPAT=ON -DBUILD_TESTING=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_BUILD_TYPE=Release ..
 	cd $(ZLIB_DIR)/build && cmake --build . --config Release
 
 libfixate_core.so: $(ZLIB_STATIC) src/*.odin src/*/*.odin
@@ -40,7 +40,7 @@ libfixate_core_arm64.so: src/*.odin
 			git clone --depth 1 https://github.com/zlib-ng/zlib-ng.git $(ZLIB_DIR); \
 		fi; \
 		if [ ! -f zlib-ng/build-arm64/libz.a ]; then \
-			mkdir -p zlib-ng/build-arm64 && (cd zlib-ng/build-arm64 && cmake -DZLIB_COMPAT=ON -DBUILD_TESTING=OFF -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=aarch64 -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc -DCMAKE_BUILD_TYPE=Release .. && make -j$$(nproc)); \
+			mkdir -p zlib-ng/build-arm64 && (cd zlib-ng/build-arm64 && cmake -DZLIB_COMPAT=ON -DBUILD_TESTING=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=aarch64 -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc -DCMAKE_BUILD_TYPE=Release .. && make -j$$(nproc)); \
 		fi; \
 		odin build src -build-mode:obj -target:linux_arm64 -out:fixate_core_arm64.o $(ODIN_FLAGS) && \
 		aarch64-linux-gnu-gcc -shared -o libfixate_core_arm64.so fixate_core_arm64.o zlib-ng/build-arm64/libz.a -lpthread; \
@@ -59,7 +59,7 @@ libfixate_core_amd64.so: src/*.odin src/*/*.odin
 			git clone --depth 1 https://github.com/zlib-ng/zlib-ng.git $(ZLIB_DIR); \
 		fi; \
 		if [ ! -f zlib-ng/build-amd64/libz.a ]; then \
-			rm -rf zlib-ng/build-amd64 && mkdir -p zlib-ng/build-amd64 && (cd zlib-ng/build-amd64 && cmake -DZLIB_COMPAT=ON -DBUILD_TESTING=OFF -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=x86_64 -DCMAKE_C_COMPILER=x86_64-linux-gnu-gcc -DCMAKE_BUILD_TYPE=Release .. && make -j$$(nproc)); \
+			rm -rf zlib-ng/build-amd64 && mkdir -p zlib-ng/build-amd64 && (cd zlib-ng/build-amd64 && cmake -DZLIB_COMPAT=ON -DBUILD_TESTING=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=x86_64 -DCMAKE_C_COMPILER=x86_64-linux-gnu-gcc -DCMAKE_BUILD_TYPE=Release .. && make -j$$(nproc)); \
 		fi; \
 		odin build src -build-mode:obj -target:linux_amd64 -out:fixate_core_amd64.o $(ODIN_FLAGS) && \
 		x86_64-linux-gnu-gcc -shared -o libfixate_core_amd64.so fixate_core_amd64.o zlib-ng/build-amd64/libz.a -lpthread; \
@@ -74,7 +74,7 @@ fixate_core.dll: src/*.odin
 			git clone --depth 1 https://github.com/zlib-ng/zlib-ng.git $(ZLIB_DIR); \
 		fi; \
 		if [ ! -f zlib-ng/build-win64/libz.a ]; then \
-			rm -rf zlib-ng/build-win64 && mkdir -p zlib-ng/build-win64 && (cd zlib-ng/build-win64 && cmake -DZLIB_COMPAT=ON -DBUILD_TESTING=OFF -DCMAKE_SYSTEM_NAME=Windows -DCMAKE_C_COMPILER=x86_64-w64-mingw32-gcc -DCMAKE_CXX_COMPILER=x86_64-w64-mingw32-g++ -DCMAKE_BUILD_TYPE=Release .. && make -j$$(nproc)); \
+			rm -rf zlib-ng/build-win64 && mkdir -p zlib-ng/build-win64 && (cd zlib-ng/build-win64 && cmake -DZLIB_COMPAT=ON -DBUILD_TESTING=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_SYSTEM_NAME=Windows -DCMAKE_C_COMPILER=x86_64-w64-mingw32-gcc -DCMAKE_CXX_COMPILER=x86_64-w64-mingw32-g++ -DCMAKE_BUILD_TYPE=Release .. && make -j$$(nproc)); \
 		fi; \
 		odin build src -build-mode:obj -target:windows_amd64 -out:fixate_core_win64.o $(ODIN_FLAGS) && \
 		x86_64-w64-mingw32-gcc -shared -o fixate_core.dll fixate_core_win64.o zlib-ng/build-win64/libz.a -lbcrypt -lsynchronization -lntdll; \
