@@ -136,10 +136,23 @@ object FixateAggregateCompiler {
               if (field.metadata != null && field.metadata.contains("null_value"))
                 Some(field.metadata.getString("null_value"))
               else None
-            val format =
+            val rawFormat =
               if (field.metadata != null && field.metadata.contains("format"))
-                Some(field.metadata.getString("format"))
-              else None
+                field.metadata.getString("format")
+              else ""
+            // For a Timestamp column, apply the per-column timezone resolution so MIN/MAX/COUNT
+            // over it respect the same instant as the full-parse path. Other types pass through.
+            val format = field.dataType match {
+              case TimestampType =>
+                val timezone =
+                  if (field.metadata != null && field.metadata.contains("timezone"))
+                    Some(field.metadata.getString("timezone"))
+                  else None
+                val eff = FixateSchemaCompiler.effectiveTimestampFormat(rawFormat, timezone)
+                if (eff.nonEmpty) Some(eff) else None
+              case _ =>
+                if (rawFormat.nonEmpty) Some(rawFormat) else None
+            }
             ColInfo(name, field.dataType, tc, p, s, offset, length, nullValue, format)
           }
         }
@@ -168,6 +181,10 @@ object FixateAggregateCompiler {
   }
 
   private def fieldType(dt: DataType): Option[Byte] = dt match {
+    // String is included so COUNT(col) can push (it only needs null detection, which the
+    // native CountCol path does for any leaf type). SUM/MIN/MAX still decline on String via
+    // their sumType / isMinMaxable filters, so String never reaches a numeric accumulator.
+    case StringType     => Some(FixateFieldType.String)
     case IntegerType    => Some(FixateFieldType.Int)
     case LongType       => Some(FixateFieldType.Long)
     case _: DecimalType => Some(FixateFieldType.Decimal)

@@ -58,6 +58,43 @@ case class FixateReaderConfig(
 object FixateReaderConfig {
 
   /**
+   * FIX-008: Parses a numeric option to Long, rethrowing a clear IllegalArgumentException
+   * (instead of an opaque NumberFormatException) for typos, and enforcing a bound so that
+   * `0`/negative values are rejected rather than silently accepted (e.g. io_buffer_size=0
+   * would otherwise spin forever on a zero-length read buffer).
+   *
+   * @param name The option key (for the error message).
+   * @param raw The raw string value to parse.
+   * @param minInclusive Smallest accepted value (use 1 for "must be positive", 0 for "non-negative").
+   * @return The parsed, validated Long value.
+   */
+  private def parseLongOption(name: String, raw: String, minInclusive: Long): Long = {
+    val v = try {
+      raw.trim.toLong
+    } catch {
+      case e: NumberFormatException =>
+        throw new IllegalArgumentException(
+          s"Invalid '$name' configuration: '$raw' is not a valid integer", e)
+    }
+    if (v < minInclusive) {
+      val req = if (minInclusive >= 1) "must be positive" else s"must be >= $minInclusive"
+      throw new IllegalArgumentException(s"Invalid '$name' configuration: $v $req")
+    }
+    v
+  }
+
+  /** FIX-008: Int-typed variant of [[parseLongOption]] with the same friendly error and
+   * positivity/non-negativity checks; also guards against overflow of the Int range. */
+  private def parseIntOption(name: String, raw: String, minInclusive: Int): Int = {
+    val v = parseLongOption(name, raw, minInclusive.toLong)
+    if (v > Int.MaxValue) {
+      throw new IllegalArgumentException(
+        s"Invalid '$name' configuration: $v exceeds the maximum supported value (${Int.MaxValue})")
+    }
+    v.toInt
+  }
+
+  /**
    * Parses configuration options for the reader.
    *
    * @param options The map of options.
@@ -69,16 +106,8 @@ object FixateReaderConfig {
     val indicator = parseIndicatorConfigs(options)
     val layout = parseLayoutConfigs(options, schema)
     
-    val rb1Size = try {
-      val v = options.getOrDefault("rb1_size", "1048576").toLong
-      if (v <= 0) {
-        throw new IllegalArgumentException("Invalid 'rb1_size' configuration: must be positive")
-      }
-      v
-    } catch {
-      case e: NumberFormatException =>
-        throw new IllegalArgumentException("Invalid 'rb1_size' configuration: " + e.getMessage, e)
-    }
+    // FIX-008: routed through the shared validate-and-friendly-rethrow helper (positive).
+    val rb1Size = parseLongOption("rb1_size", options.getOrDefault("rb1_size", "1048576"), 1L)
 
     val delimStr = FixateOptionHelper.getOption(options, "line_delimiter", "linedelimiter", "\n")
     val lineDelimiter = delimStr.getBytes("UTF-8").headOption.getOrElse('\n'.toByte)
@@ -142,7 +171,10 @@ object FixateReaderConfig {
     }
     val preTouchArena = FixateOptionHelper.getOption(options, "pre_touch_arena", "preTouchArena", "true").toBoolean
     val nullGuardStr = FixateOptionHelper.getOption(options, "null_guard", "nullguard", "")
-    val ioBufferSize = FixateOptionHelper.getOption(options, "io_buffer_size", "ioBufferSize", "4194304").toInt
+    // FIX-008: buffer size must be > 0; a 0/negative value would make the reader spin
+    // forever on a zero-length read. A typo now yields a clear error, not NumberFormatException.
+    val ioBufferSize = parseIntOption(
+      "io_buffer_size", FixateOptionHelper.getOption(options, "io_buffer_size", "ioBufferSize", "4194304"), 1)
     (mode, blankAsNull, zeroNumericsAsNull, encoding, decimalRoundingMode, preTouchArena, nullGuardStr, ioBufferSize)
   }
 
@@ -156,9 +188,14 @@ object FixateReaderConfig {
   private def parseLayoutConfigs(options: Map[String, String], schema: StructType): (Int, Long, Int, Int, Int, Int, Int) = {
     val corruptColName = FixateOptionHelper.getOption(options, "column_name_of_corrupt_record", "columnnameofcorruptrecord", "_corrupt_record")
     val corruptFieldIdx = schema.fieldNames.indexOf(corruptColName)
-    val recordLength = FixateOptionHelper.getOption(options, "record_length", "recordlength", "0").toLong
-    val skipHeaderLines = FixateOptionHelper.getOption(options, "skip_header_lines", "skipheaderlines", "0").toInt
-    val skipTrailerLines = FixateOptionHelper.getOption(options, "skip_trailer_lines", "skiptrailerlines", "0").toInt
+    // FIX-008: record_length >= 0 (0 means "use delimiters"); counts >= 0. All routed
+    // through the friendly parse helper so typos report clearly instead of as raw NFE.
+    val recordLength = parseLongOption(
+      "record_length", FixateOptionHelper.getOption(options, "record_length", "recordlength", "0"), 0L)
+    val skipHeaderLines = parseIntOption(
+      "skip_header_lines", FixateOptionHelper.getOption(options, "skip_header_lines", "skipheaderlines", "0"), 0)
+    val skipTrailerLines = parseIntOption(
+      "skip_trailer_lines", FixateOptionHelper.getOption(options, "skip_trailer_lines", "skiptrailerlines", "0"), 0)
     val headerFieldIdx = schema.fieldNames.indexOf("header")
     val trailerFieldIdx = schema.fieldNames.indexOf("trailer")
     val recordTypeColName = FixateOptionHelper.getOption(options, "record_type_column", "recordtypecolumn", "record_type")

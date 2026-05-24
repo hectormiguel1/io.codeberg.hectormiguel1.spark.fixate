@@ -866,3 +866,389 @@ test_agg_set_aggregates_ffi :: proc(t: ^testing.T) {
     fixate_destroy(engine_ptr)
     context = saved_context
 }
+
+// ---------------------------------------------------------------------------
+// TEST-001: decimal rounding modes — HALF_EVEN tie-break (round to even) and
+// DOWN truncation. Rounding-mode codes: 0=HALF_UP, 1=HALF_EVEN, 2=DOWN.
+// ---------------------------------------------------------------------------
+@test
+test_decimal_rounding_modes :: proc(t: ^testing.T) {
+    // HALF_EVEN: "1.225" -> scale 2 discards a '5' with nothing after; the kept
+    // last digit is '2' (even), so it stays -> 1.22 (unscaled 122).
+    val, ok := dec.parse_decimal_fast(transmute([]u8)string("1.225"), 5, 2, 1)
+    testing.expect(t, ok, "HALF_EVEN parse of 1.225 should succeed")
+    testing.expect(t, val == 122, fmt.tprintf("HALF_EVEN 1.225 -> expected 122, got %d", val))
+
+    // HALF_EVEN: "1.235" discards '5'; kept last digit '3' (odd) rounds up -> 1.24 (124).
+    val, ok = dec.parse_decimal_fast(transmute([]u8)string("1.235"), 5, 2, 1)
+    testing.expect(t, ok, "HALF_EVEN parse of 1.235 should succeed")
+    testing.expect(t, val == 124, fmt.tprintf("HALF_EVEN 1.235 -> expected 124, got %d", val))
+
+    // HALF_EVEN with a non-zero digit after the tie digit forces a round-up
+    // regardless of even/odd: "1.2251" -> discarded '5', any_non_zero_after -> 1.23.
+    val, ok = dec.parse_decimal_fast(transmute([]u8)string("1.2251"), 5, 2, 1)
+    testing.expect(t, ok, "HALF_EVEN parse of 1.2251 should succeed")
+    testing.expect(t, val == 123, fmt.tprintf("HALF_EVEN 1.2251 -> expected 123, got %d", val))
+
+    // DOWN: always truncates toward zero, never rounds up.
+    val, ok = dec.parse_decimal_fast(transmute([]u8)string("1.239"), 5, 2, 2)
+    testing.expect(t, ok, "DOWN parse of 1.239 should succeed")
+    testing.expect(t, val == 123, fmt.tprintf("DOWN 1.239 -> expected 123, got %d", val))
+
+    val, ok = dec.parse_decimal_fast(transmute([]u8)string("-1.239"), 5, 2, 2)
+    testing.expect(t, ok, "DOWN parse of -1.239 should succeed")
+    testing.expect(t, val == -123, fmt.tprintf("DOWN -1.239 -> expected -123, got %d", val))
+}
+
+// ---------------------------------------------------------------------------
+// TEST-002: precision / accumulator overflow rejection. A value exceeding the
+// declared precision returns ok=false on both the i64 fast path and the i128 path,
+// and a 39-digit input on the i128 path (overflows the accumulator) is rejected.
+// ---------------------------------------------------------------------------
+@test
+test_decimal_precision_overflow :: proc(t: ^testing.T) {
+    // i64 fast path (precision <= 18): "1000" has 4 significant digits, but the
+    // unscaled value 1000 >= 10^3, so precision 3 must reject it.
+    _, ok := dec.parse_decimal_fast(transmute([]u8)string("1000"), 3, 0, 0)
+    testing.expect(t, !ok, "precision-3 should reject unscaled 1000 (i64 path)")
+
+    // A value that fits exactly at precision 4 should still pass (boundary sanity).
+    val, ok2 := dec.parse_decimal_fast(transmute([]u8)string("9999"), 4, 0, 0)
+    testing.expect(t, ok2 && val == 9999, fmt.tprintf("precision-4 9999 should pass, got ok=%v val=%d", ok2, val))
+
+    // i128 path (precision >= 19): 20-digit value exceeds precision 19.
+    _, ok3 := dec.parse_decimal_fast(transmute([]u8)string("99999999999999999999"), 19, 0, 0)
+    testing.expect(t, !ok3, "precision-19 should reject a 20-digit unscaled value (i128 path)")
+
+    // 39-digit input on the i128 path: i128 max is ~1.7e38 (38 digits), so a 39-digit
+    // integer overflows the accumulator and must be rejected during accumulation.
+    _, ok4 := dec.parse_decimal_fast(transmute([]u8)string("999999999999999999999999999999999999999"), 38, 0, 0)
+    testing.expect(t, !ok4, "39-digit input should be rejected (i128 accumulator overflow)")
+}
+
+// ---------------------------------------------------------------------------
+// TEST-003: aggregate Float/Double SUM/MIN/MAX via agg_update_record /
+// agg_emit_partial (the acc_f64 path).
+// ---------------------------------------------------------------------------
+@test
+test_agg_float_double :: proc(t: ^testing.T) {
+    // Double: SUM, MIN, MAX over the same column.
+    defs := []eng.FixateAggDef{
+        { op = 1, type_code = u8(bp.FieldType.Double), src_offset = 0, src_length = 6 }, // SUM
+        { op = 2, type_code = u8(bp.FieldType.Double), src_offset = 0, src_length = 6 }, // MIN
+        { op = 3, type_code = u8(bp.FieldType.Double), src_offset = 0, src_length = 6 }, // MAX
+    }
+    engine_inst, arena_buf := make_agg_engine(defs)
+    defer delete(arena_buf)
+
+    ag.agg_update_record(engine_inst, transmute([]u8)string(" 1.500"))
+    ag.agg_update_record(engine_inst, transmute([]u8)string("-2.250"))
+    ag.agg_update_record(engine_inst, transmute([]u8)string(" 4.000"))
+
+    // SUM = 1.5 - 2.25 + 4.0 = 3.25
+    testing.expect(t, engine_inst.agg_states[0].acc_f64 == 3.25,
+        fmt.tprintf("SUM(double) acc: expected 3.25, got %v", engine_inst.agg_states[0].acc_f64))
+    testing.expect(t, engine_inst.agg_states[1].acc_f64 == -2.25,
+        fmt.tprintf("MIN(double) acc: expected -2.25, got %v", engine_inst.agg_states[1].acc_f64))
+    testing.expect(t, engine_inst.agg_states[2].acc_f64 == 4.0,
+        fmt.tprintf("MAX(double) acc: expected 4.0, got %v", engine_inst.agg_states[2].acc_f64))
+
+    ag.agg_emit_partial(engine_inst)
+    row := engine_inst.row_buffer
+    null_bitset_size := (3 + 63) / 64 * 8 // 8
+    sum_slot := (transmute(^f64)&row[null_bitset_size])^
+    min_slot := (transmute(^f64)&row[null_bitset_size + 8])^
+    max_slot := (transmute(^f64)&row[null_bitset_size + 16])^
+    testing.expect(t, sum_slot == 3.25, fmt.tprintf("emitted SUM(double) = %v, want 3.25", sum_slot))
+    testing.expect(t, min_slot == -2.25, fmt.tprintf("emitted MIN(double) = %v, want -2.25", min_slot))
+    testing.expect(t, max_slot == 4.0, fmt.tprintf("emitted MAX(double) = %v, want 4.0", max_slot))
+
+    // Float: MIN/MAX emit f32 bits in the low 32 bits of the slot.
+    fdefs := []eng.FixateAggDef{
+        { op = 2, type_code = u8(bp.FieldType.Float), src_offset = 0, src_length = 6 }, // MIN
+        { op = 3, type_code = u8(bp.FieldType.Float), src_offset = 0, src_length = 6 }, // MAX
+    }
+    feng, farena := make_agg_engine(fdefs)
+    defer delete(farena)
+
+    ag.agg_update_record(feng, transmute([]u8)string(" 2.500"))
+    ag.agg_update_record(feng, transmute([]u8)string(" 0.500"))
+    ag.agg_update_record(feng, transmute([]u8)string(" 9.000"))
+
+    ag.agg_emit_partial(feng)
+    frow := feng.row_buffer
+    fnull := (2 + 63) / 64 * 8 // 8
+    fmin := (transmute(^u32)&frow[fnull])^
+    fmax := (transmute(^u32)&frow[fnull + 8])^
+    testing.expect(t, transmute(f32)fmin == f32(0.5), fmt.tprintf("emitted MIN(float) = %v, want 0.5", transmute(f32)fmin))
+    testing.expect(t, transmute(f32)fmax == f32(9.0), fmt.tprintf("emitted MAX(float) = %v, want 9.0", transmute(f32)fmax))
+}
+
+// ---------------------------------------------------------------------------
+// TEST-006: null-bitset write-exactly-once regression. Build a fixed-width row
+// across many columns with alternating null / non-null fields and assert each
+// null bit is exactly correct — a field is never both value-written and null-marked.
+// ---------------------------------------------------------------------------
+@test
+test_null_bitset_write_once :: proc(t: ^testing.T) {
+    N :: 130 // > 128 to span three null-bitset words (64 bits each)
+    null_bitset_size := int((N + 63) / 64) * 8 // 24 bytes
+    buf := make([]u8, null_bitset_size + N * 8 + 64)
+    defer delete(buf)
+    // Pre-fill the bitset region with 1s to prove row_writer_init zeros it and
+    // typed writers leave the bit clear (do not re-set it).
+    for i in 0..<null_bitset_size do buf[i] = 0xFF
+
+    w: wr.UnsafeRowWriter
+    wr.row_writer_init(&w, buf, u32(N))
+
+    // Even fields: non-null int = field index. Odd fields: explicit null.
+    for i in 0..<N {
+        if i % 2 == 0 {
+            wr.row_writer_write_int(&w, u32(i), i32(i))
+        } else {
+            wr.row_writer_write_null(&w, u32(i))
+        }
+    }
+
+    for i in 0..<N {
+        word := (transmute(^u64)&buf[(i / 64) * 8])^
+        bit := (word >> uint(i % 64)) & 1
+        if i % 2 == 0 {
+            testing.expect(t, bit == 0, fmt.tprintf("field %d should NOT be null (bit set)", i))
+            slot := (transmute(^i64)&buf[null_bitset_size + i * 8])^
+            testing.expect(t, slot == i64(i), fmt.tprintf("field %d value = %d, want %d", i, slot, i))
+        } else {
+            testing.expect(t, bit == 1, fmt.tprintf("field %d should be null (bit clear)", i))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TEST-008: aggregate SUM/MIN/MAX over Byte/Short/Long; COUNT(col) over a String
+// column (counts non-null); zero-as-null interaction with MIN.
+// ---------------------------------------------------------------------------
+@test
+test_agg_int_widths_and_string_count :: proc(t: ^testing.T) {
+    // Byte SUM/MIN/MAX.
+    bdefs := []eng.FixateAggDef{
+        { op = 1, type_code = u8(bp.FieldType.Byte), src_offset = 0, src_length = 4 }, // SUM
+        { op = 2, type_code = u8(bp.FieldType.Byte), src_offset = 0, src_length = 4 }, // MIN
+        { op = 3, type_code = u8(bp.FieldType.Byte), src_offset = 0, src_length = 4 }, // MAX
+    }
+    beng, barena := make_agg_engine(bdefs)
+    defer delete(barena)
+    ag.agg_update_record(beng, transmute([]u8)string("  10"))
+    ag.agg_update_record(beng, transmute([]u8)string(" -20"))
+    ag.agg_update_record(beng, transmute([]u8)string("  30"))
+    testing.expect(t, beng.agg_states[0].acc_i64 == 20, fmt.tprintf("SUM(byte) expected 20, got %d", beng.agg_states[0].acc_i64))
+    testing.expect(t, beng.agg_states[1].acc_i64 == -20, fmt.tprintf("MIN(byte) expected -20, got %d", beng.agg_states[1].acc_i64))
+    testing.expect(t, beng.agg_states[2].acc_i64 == 30, fmt.tprintf("MAX(byte) expected 30, got %d", beng.agg_states[2].acc_i64))
+
+    // Short SUM/MIN/MAX.
+    sdefs := []eng.FixateAggDef{
+        { op = 1, type_code = u8(bp.FieldType.Short), src_offset = 0, src_length = 6 },
+        { op = 2, type_code = u8(bp.FieldType.Short), src_offset = 0, src_length = 6 },
+        { op = 3, type_code = u8(bp.FieldType.Short), src_offset = 0, src_length = 6 },
+    }
+    seng, sarena := make_agg_engine(sdefs)
+    defer delete(sarena)
+    ag.agg_update_record(seng, transmute([]u8)string("   100"))
+    ag.agg_update_record(seng, transmute([]u8)string("  -300"))
+    ag.agg_update_record(seng, transmute([]u8)string("   200"))
+    testing.expect(t, seng.agg_states[0].acc_i64 == 0, fmt.tprintf("SUM(short) expected 0, got %d", seng.agg_states[0].acc_i64))
+    testing.expect(t, seng.agg_states[1].acc_i64 == -300, fmt.tprintf("MIN(short) expected -300, got %d", seng.agg_states[1].acc_i64))
+    testing.expect(t, seng.agg_states[2].acc_i64 == 200, fmt.tprintf("MAX(short) expected 200, got %d", seng.agg_states[2].acc_i64))
+
+    // Long SUM/MIN/MAX.
+    ldefs := []eng.FixateAggDef{
+        { op = 1, type_code = u8(bp.FieldType.Long), src_offset = 0, src_length = 12 },
+        { op = 2, type_code = u8(bp.FieldType.Long), src_offset = 0, src_length = 12 },
+        { op = 3, type_code = u8(bp.FieldType.Long), src_offset = 0, src_length = 12 },
+    }
+    leng, larena := make_agg_engine(ldefs)
+    defer delete(larena)
+    ag.agg_update_record(leng, transmute([]u8)string("  1000000000"))
+    ag.agg_update_record(leng, transmute([]u8)string("  3000000000"))
+    ag.agg_update_record(leng, transmute([]u8)string("  2000000000"))
+    testing.expect(t, leng.agg_states[0].acc_i64 == 6000000000, fmt.tprintf("SUM(long) expected 6000000000, got %d", leng.agg_states[0].acc_i64))
+    testing.expect(t, leng.agg_states[1].acc_i64 == 1000000000, fmt.tprintf("MIN(long) expected 1000000000, got %d", leng.agg_states[1].acc_i64))
+    testing.expect(t, leng.agg_states[2].acc_i64 == 3000000000, fmt.tprintf("MAX(long) expected 3000000000, got %d", leng.agg_states[2].acc_i64))
+
+    // COUNT(col) over a String column: counts every non-null value.
+    cdefs := []eng.FixateAggDef{
+        { op = 4, type_code = u8(bp.FieldType.String), src_offset = 0, src_length = 5 },
+    }
+    ceng, carena := make_agg_engine(cdefs)
+    defer delete(carena)
+    ag.agg_update_record(ceng, transmute([]u8)string("apple"))
+    ag.agg_update_record(ceng, transmute([]u8)string("     "))  // blank -> null, not counted
+    ag.agg_update_record(ceng, transmute([]u8)string("pear "))
+    testing.expect(t, ceng.agg_states[0].acc_i64 == 2,
+        fmt.tprintf("COUNT(string col) expected 2, got %d", ceng.agg_states[0].acc_i64))
+
+    // zero-as-null interaction with MIN: a parsed 0 is treated as null and skipped,
+    // so MIN ignores it. Without the rule, 0 would be the minimum.
+    zdefs := []eng.FixateAggDef{
+        { op = 2, type_code = u8(bp.FieldType.Int), src_offset = 0, src_length = 5 }, // MIN
+    }
+    zeng, zarena := make_agg_engine(zdefs)
+    defer delete(zarena)
+    zeng.config.zero_numerics_as_null = true
+    ag.agg_update_record(zeng, transmute([]u8)string("    5"))
+    ag.agg_update_record(zeng, transmute([]u8)string("00000"))  // zero -> null, skipped
+    ag.agg_update_record(zeng, transmute([]u8)string("    9"))
+    testing.expect(t, zeng.agg_states[0].acc_i64 == 5,
+        fmt.tprintf("MIN(int) with zero-as-null expected 5 (0 skipped), got %d", zeng.agg_states[0].acc_i64))
+}
+
+// ---------------------------------------------------------------------------
+// TEST-009: i128_to_biginteger_bytes sign-extension edges (leading 0x00 for a
+// positive value whose top data byte has bit 7 set, and a large negative value),
+// plus a decimal SUM whose output precision p+10 > 18 (the large/i128 emit path).
+// ---------------------------------------------------------------------------
+@test
+test_biginteger_signext_and_large_decimal_sum :: proc(t: ^testing.T) {
+    buf: [16]u8
+
+    // Positive value whose top significant byte has bit 7 set: 0x80 (=128) already
+    // covered elsewhere, so use a multi-byte positive: 0x00FF -> needs a leading 0x00.
+    // 0x80_00 = 32768: top data byte 0x80 has bit 7 set, must prepend 0x00.
+    n := dec.i128_to_biginteger_bytes(32768, buf[:])
+    testing.expect(t, n == 3, fmt.tprintf("32768 expected 3 bytes, got %d", n))
+    testing.expect(t, buf[0] == 0x00 && buf[1] == 0x80 && buf[2] == 0x00,
+        fmt.tprintf("32768 expected [00 80 00], got [%02x %02x %02x]", buf[0], buf[1], buf[2]))
+
+    // Large negative value: -32768 = 0x8000 in two bytes, MSB set and value negative,
+    // so no extra leading byte is needed.
+    n = dec.i128_to_biginteger_bytes(-32768, buf[:])
+    testing.expect(t, n == 2, fmt.tprintf("-32768 expected 2 bytes, got %d", n))
+    testing.expect(t, buf[0] == 0x80 && buf[1] == 0x00,
+        fmt.tprintf("-32768 expected [80 00], got [%02x %02x]", buf[0], buf[1]))
+
+    // A large negative that needs a leading 0xFF: -129 = ...FF7F. Top data byte 0x7F
+    // has bit 7 CLEAR but value is negative, so a leading 0xFF must be prepended.
+    n = dec.i128_to_biginteger_bytes(-129, buf[:])
+    testing.expect(t, n == 2, fmt.tprintf("-129 expected 2 bytes, got %d", n))
+    testing.expect(t, buf[0] == 0xFF && buf[1] == 0x7F,
+        fmt.tprintf("-129 expected [FF 7F], got [%02x %02x]", buf[0], buf[1]))
+
+    // Decimal SUM with output precision p+10 > 18 → write_decimal_large path.
+    // precision=10, scale=0 → out_prec = 20 > 18, exercises i128 emit.
+    defs := []eng.FixateAggDef{
+        { op = 1, type_code = u8(bp.FieldType.Decimal), precision = 10, scale = 0, src_offset = 0, src_length = 10 },
+    }
+    deng, darena := make_agg_engine(defs)
+    defer delete(darena)
+    ag.agg_update_record(deng, transmute([]u8)string("9999999999")) // 10-digit unscaled
+    ag.agg_update_record(deng, transmute([]u8)string("0000000001"))
+    testing.expect(t, deng.agg_states[0].acc_i128 == i128(10000000000),
+        fmt.tprintf("SUM(decimal) acc_i128 expected 10000000000, got %d", deng.agg_states[0].acc_i128))
+
+    ag.agg_emit_partial(deng)
+    drow := deng.row_buffer
+    dnull := (1 + 63) / 64 * 8 // 8
+    // Large-decimal slot stores (offset<<32)|len pointing at big-endian bytes in the var region.
+    slot := (transmute(^u64)&drow[dnull])^
+    off := int(slot >> 32)
+    blen := int(slot & 0xFFFFFFFF)
+    testing.expect(t, blen > 0 && blen <= 16, fmt.tprintf("large decimal byte length out of range: %d", blen))
+    // Reconstruct the i128 from the big-endian two's-complement bytes and compare.
+    recon: i128 = (drow[off] & 0x80) != 0 ? -1 : 0
+    for k in 0..<blen {
+        recon = (recon << 8) | i128(drow[off + k])
+    }
+    testing.expect(t, recon == i128(10000000000),
+        fmt.tprintf("reconstructed large-decimal SUM = %d, want 10000000000", recon))
+}
+
+// ---------------------------------------------------------------------------
+// TEST-010: char_search delimiter at vector boundaries (15/16, 31/32, 63/64),
+// a match only in the scalar tail of a 33-byte buffer, and a no-delimiter buffer.
+// Exercise the resolved char_search_select() result plus each available variant.
+// ---------------------------------------------------------------------------
+@test
+test_char_search_boundaries :: proc(t: ^testing.T) {
+    selected := sh.char_search_select()
+
+    // Run a probe through every variant guaranteed to be safe on this host, plus the
+    // resolved one. AVX-512 is gated on CPU features (its instructions fault otherwise).
+    run_variants :: proc(t: ^testing.T, selected: sh.CharSearchProc, buf: []u8, c: u8, want: int, label: string) {
+        testing.expect(t, selected(raw_data(buf), c, len(buf)) == want,
+            fmt.tprintf("%s (selected): want %d", label, want))
+        testing.expect(t, sh.char_search_scalar(raw_data(buf), c, len(buf)) == want,
+            fmt.tprintf("%s (scalar): want %d", label, want))
+        testing.expect(t, sh.char_search_simd128(raw_data(buf), c, len(buf)) == want,
+            fmt.tprintf("%s (simd128): want %d", label, want))
+        when ODIN_ARCH == .amd64 {
+            feats := info.cpu_features()
+            if .avx2 in feats {
+                testing.expect(t, sh.char_search_avx2(raw_data(buf), c, len(buf)) == want,
+                    fmt.tprintf("%s (avx2): want %d", label, want))
+            }
+            if .avx512f in feats && .avx512bw in feats && .avx512vl in feats {
+                testing.expect(t, sh.char_search_avx512(raw_data(buf), c, len(buf)) == want,
+                    fmt.tprintf("%s (avx512): want %d", label, want))
+            }
+        }
+    }
+
+    // Boundary indices to probe: last byte of a SIMD block and the first of the next.
+    boundaries := []int{15, 16, 31, 32, 63, 64}
+    for pos in boundaries {
+        buf := make([]u8, 80)
+        defer delete(buf)
+        for i in 0..<len(buf) do buf[i] = 'a'
+        buf[pos] = 'X'
+        run_variants(t, selected, buf, 'X', pos, fmt.tprintf("delim at index %d", pos))
+    }
+
+    // Match only in the scalar tail of a 33-byte buffer (index 32 is past the 32-byte
+    // AVX2 block and the second 16-byte SIMD block, so it falls to the scalar loop).
+    {
+        buf := make([]u8, 33)
+        defer delete(buf)
+        for i in 0..<len(buf) do buf[i] = 'a'
+        buf[32] = 'Z'
+        run_variants(t, selected, buf, 'Z', 32, "scalar-tail match in 33-byte buffer")
+    }
+
+    // No-delimiter buffer: every variant returns -1.
+    {
+        buf := make([]u8, 70)
+        defer delete(buf)
+        for i in 0..<len(buf) do buf[i] = 'a'
+        run_variants(t, selected, buf, 'Q', -1, "no-delimiter buffer")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TEST-013: parse_f64_fast parity with strconv.parse_f64 for NaN/Inf and the
+// empty-after-sign inputs ("-", "+"). The fast kernel must agree on ok and, when
+// ok, on the bit pattern (NaN bit patterns may differ, so handle NaN separately).
+// ---------------------------------------------------------------------------
+@test
+test_parse_f64_fast_special :: proc(t: ^testing.T) {
+    check :: proc(t: ^testing.T, s: string) {
+        fast, ok1 := wr.parse_f64_fast(transmute([]u8)s)
+        ref, ok2 := strconv.parse_f64(s)
+        testing.expect(t, ok1 == ok2, fmt.tprintf("parse_f64_fast(%q): ok=%v want %v", s, ok1, ok2))
+        if ok1 && ok2 {
+            // NaN != NaN, so compare NaN-ness rather than bits; otherwise compare bits.
+            fast_is_nan := fast != fast
+            ref_is_nan := ref != ref
+            if ref_is_nan || fast_is_nan {
+                testing.expect(t, fast_is_nan == ref_is_nan,
+                    fmt.tprintf("parse_f64_fast(%q): NaN-ness mismatch (fast nan=%v ref nan=%v)", s, fast_is_nan, ref_is_nan))
+            } else {
+                testing.expect(t, transmute(u64)fast == transmute(u64)ref,
+                    fmt.tprintf("parse_f64_fast(%q)=%v want %v (bit mismatch)", s, fast, ref))
+            }
+        }
+    }
+    specials := []string{
+        "NaN", "nan", "Inf", "inf", "Infinity", "-Inf", "+Inf", "-Infinity",
+        "-", "+", "", ".", "-.", "+.",
+    }
+    for s in specials do check(t, s)
+}

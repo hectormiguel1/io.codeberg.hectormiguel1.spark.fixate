@@ -90,7 +90,23 @@ object Layouts {
     MemoryLayout.paddingLayout(4) // 8-byte alignment padding
   )
 
-  /** RingBuffer1Header layout (48 bytes). */
+  /** RingBuffer1Header layout (152 bytes). FIX-007: mirrors the Odin RingBuffer1Header
+   * struct in fixate-core/src/ring_buffer/ring_buffer.odin exactly. Field offsets:
+   *   0   capacity (i64)
+   *   8   write_ptr (i64)        — producer cursor, advanced atomically by the Scala reader
+   *  16   _pad1 (48 bytes)       — cache-line isolation between write_ptr and read_ptr
+   *  64   read_ptr (i64)         — consumer cursor, advanced atomically by the native parser
+   *  72   _pad2 (56 bytes)       — cache-line isolation
+   * 128   eof (i32)
+   * 132   _padding (i32)
+   * 136   full_stalls_count (i64)   — producer buffer-full stall count (RB1 full waits)
+   * 144   full_stalls_time_ns (i64) — accumulated producer stall time in ns
+   * Total size = 152 bytes (the doc previously said "48 bytes", which was wrong).
+   *
+   * Only write_ptr/read_ptr are read by name (via VarHandle) in the hot path; the stall
+   * counters are written by raw offset in FixateBackgroundReader.handleRb1Full and read
+   * by the native fixate_get_metrics from full_stalls_count/full_stalls_time_ns, so the
+   * raw offsets there MUST be 136/144 to match this layout and the Odin struct. */
   val RingBuffer1HeaderLayout: StructLayout = MemoryLayout.structLayout(
     ValueLayout.JAVA_LONG.withName("capacity"),
     ValueLayout.JAVA_LONG.withName("write_ptr"),
@@ -98,9 +114,9 @@ object Layouts {
     ValueLayout.JAVA_LONG.withName("read_ptr"),
     MemoryLayout.paddingLayout(56), // _pad2
     ValueLayout.JAVA_INT.withName("eof"),
-    MemoryLayout.paddingLayout(4), // alignment padding
-    ValueLayout.JAVA_LONG.withName("full_stalls_count"),
-    ValueLayout.JAVA_LONG.withName("full_stalls_time_ns")
+    MemoryLayout.paddingLayout(4), // _padding
+    ValueLayout.JAVA_LONG.withName("full_stalls_count"),    // offset 136
+    ValueLayout.JAVA_LONG.withName("full_stalls_time_ns")   // offset 144
   )
 
   /** FilterDefinition struct layout matching Odin (48 bytes). */

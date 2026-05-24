@@ -62,6 +62,11 @@ EngineConfig :: struct {
     data_indicator:        u8,
 }
 
+// FIX-010: compile-time layout guards so a cross-ABI drift vs the Scala
+// EngineConfigLayout fails the build (mirrors the FixateAggDef assertions).
+#assert(size_of(EngineConfig) == 64)
+#assert(offset_of(EngineConfig, compressed) == 6)
+
 // FixateAggDef is the 48-byte FFI struct passed by the Scala caller to describe
 // one aggregate operation.  Fields are ordered to match the JVM memory layout
 // documented in the Scala caller:

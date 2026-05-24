@@ -111,14 +111,14 @@ object PerformanceBenchmark {
       System.getProperty("benchmark.run.baseline2", "false").toBoolean
     val numFiles = System.getProperty("benchmark.num.files", "5").toInt
 
-    // Layout selects the record shape: "flat" (110 scalar columns) or "nested"
-    // (flat + 30 struct/array/array-of-struct columns). Files live under
-    // <benchmarkDir>/<layout>/ so the two layouts coexist.
+    // Layout selects the record shape: "flat" (140 scalar columns, covering every flat
+    // parse path) or "nested" (flat + 30 struct/array/array-of-struct columns). Files live
+    // under <benchmarkDir>/<layout>/ so the two layouts coexist.
     val layout = System.getProperty("benchmark.layout", "nested").toLowerCase
     val flat = layout == "flat"
     val schema =
       if (flat) BenchmarkSchema.flatSchema else BenchmarkSchema.wideSchema
-    val recordLen = if (flat) 1151 else 1391
+    val recordLen = if (flat) 1711 else 1951
     val typeDir = new File(benchmarkDir, layout)
 
     println(

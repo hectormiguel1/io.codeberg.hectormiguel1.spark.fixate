@@ -180,7 +180,7 @@ block-beta
     tbp["Trailer blueprint\n(if configured)"]:1
     rb1h["RB1 Control Header\n(cache-line padded)\n152 bytes"]:1
     rb1d["RB1 Data Buffer\nrb1_size bytes\n(compressed input)"]:2
-    lb["Local Decode Buffer\nmax(1 MB, 4 × io_buffer_size)\n16 MB default\n(zlib-ng output / verbatim copy)"]:1
+    lb["Local Decode Buffer\n1 MB (fixed)\n(zlib-ng output / verbatim copy)"]:1
     rb["Row Buffer\nmax_row_size + 64 KB\n(single-row scratch)"]:1
     bb["Batch Row Buffer\n4 MB\n(UnsafeRow output)"]:1
     ps["Parse Schedule\nflat ParseInstruction[]\n(compiled from blueprint)"]:1
@@ -261,7 +261,7 @@ The decode step is selected by `EngineConfig.compressed` (byte offset 6, set fro
 - **Plaintext** (`compressed == false`, default): `io_thread_copy_chunk` copies the unread Ring Buffer 1 bytes verbatim into `local_buf` (handling the ring wrap-around), advances the read pointer, and posts the space semaphore. The zlib-ng decompressor is never initialized.
 - **Gzip** (`compressed == true`): `io_thread_decompress_chunk` feeds the unread bytes to zlib-ng (`windowBits = 47`, auto GZIP/zlib/deflate header detection) and writes inflated output into `local_buf`. `io_thread_setup_stream_inputs` points zlib's `next_in` **directly** at Ring Buffer 1's contiguous span up to the ring boundary (no staging copy); when the unread span wraps the ring, the wrapped tail is consumed on the next call once the read index wraps to `0`.
 
-`local_buf` (the decode output buffer) is sized as `max(1 MB, 4 × io_buffer_size)` — 16 MB at the default 4 MB `io_buffer_size` — and threaded to the native engine as the `decode_buf_size` parameter on `fixate_initialize` / `fixate_get_required_memory_size` (sizing constants in `FixateConstants`: `DECODE_BUFFER_IO_MULTIPLIER`, `MIN_DECODE_BUFFER_SIZE`). A larger decode buffer lets the parser run longer stretches between inflate refills, improving instruction-cache and branch-predictor reuse on the parse hot path (decompression and parsing run serially on the same task thread).
+`local_buf` (the decode output buffer) is a **fixed 1 MB** (`FixateConstants.DECODE_BUFFER_SIZE`), threaded to the native engine as the `decode_buf_size` parameter on `fixate_initialize` / `fixate_get_required_memory_size`. It is deliberately decoupled from `io_buffer_size` (the disk-read chunk) — the two are independent concerns. A `perf` profile showed inflate's CPU share rising *monotonically* with this buffer (≈3.5% at 1 MB → 4.4% at 4 MB → 5.5% at 16 MB): a larger buffer spills L2 and makes inflate's sequential output writes miss cache, while the parser gained no i-cache benefit from running longer between refills. So smaller is better, floored only by the need to comfortably exceed one record (~KB).
 
 > **Performance note.** An earlier implementation staged the *entire* unread RB1 span (up to `rb1_size`) into a temporary `rb1_temp_buf` on every inflate step, even though inflate only consumed enough input to fill its output buffer — a hundreds-fold memcpy amplification that scaled with `rb1_size`. Feeding the contiguous span directly (and removing `rb1_temp_buf` entirely) dropped a full-parse pass on a 12 × 1.2 GB gzip dataset from ~410–440 s to ~138 s (~3×), with libc `memcpy` falling from 44.3% to 0.3% of CPU in a `perf` profile. The workload is now parse-bound (~50% parsing, ~12% JVM, ~1% inflate).
 
@@ -300,6 +300,12 @@ The byte-scan and numeric-parse kernels are resolved once at init and bundled in
 ### Fast-float kernel
 
 `parse_f64_fast` (the default behind `eng.dispatch.parse_f64`) takes the **Clinger fast path**: it accumulates the significant digits of a plain fixed-point decimal into a u64 mantissa, tracking the fractional digit count as `scale`, then divides by `10^scale`. When `digits ≤ 15` (mantissa fits in 2^53) and `scale ≤ 22`, both `f64(mantissa)` and `POW10_F64[scale]` are exactly representable, so the single division is correctly rounded — bit-identical to `strconv.parse_f64`. Exponent form, too many digits, a large scale, or any unexpected byte falls back to `strconv.parse_f64`, so the result always matches the scalar parser exactly.
+
+### Date & timestamp parsing
+
+`DateType` / `TimestampType` are parsed by the `fixdatetime` package (`datetime/datetime.odin`) using a **general pattern interpreter** — it walks the `format` and the input together, reading digit runs for each token (`yyyy`/`uuuu`/`yy`, `MM`/`M`, `dd`/`d`, `HH`/`H`, `mm`, `ss`, `SSS…`), matching literals and `'…'`-quoted sections exactly, and requiring the whole input to be consumed. Months and per-month days are validated with correct leap-year rules; out-of-range values fail (→ null in `PERMISSIVE`, error in `FAILFAST`). A missing day defaults to 1; missing time to 00:00:00.
+
+For `TimestampType`, the wall-clock is converted to a UTC instant via: (1) an **offset token** in the value — `X` (`±HH`/`Z`), `XX` (`±HHMM`), `XXX` (`±HH:MM`) — parsed per row; else (2) a **fixed column offset** the Scala side conveys by appending a NUL-delimited `\x00TZ<seconds>` suffix to the `format` bytes (resolved from the column's `timezone` metadata; the parser strips and applies it); else (3) UTC. The public `parse_date` / `parse_timestamp` signatures are unchanged — the tz offset rides inside the existing `format_ptr`/`format_len` bytes, so no struct/FFI layout changed.
 
 ---
 
@@ -371,7 +377,7 @@ flowchart TD
     classDef orange fill:#1e3a5f,stroke:#60a5fa,stroke-width:2px,color:#f1f5f9
 ```
 
-When aggregate pushdown is accepted, the engine switches to accumulator mode. For each DATA record it calls `agg_update_record`, which updates the `AggState` for each aggregate definition. `COUNT(col)`/`MIN`/`MAX` cover the numerics plus `Date` (epoch days), `Timestamp` (epoch micros), and `Boolean` (`false < true`); `SUM` is numeric-only:
+When aggregate pushdown is accepted, the engine switches to accumulator mode. For each DATA record it calls `agg_update_record`, which updates the `AggState` for each aggregate definition. `COUNT(col)` covers **any leaf type** including `String` (it only needs null detection); `MIN`/`MAX` cover the numerics plus `Date` (epoch days), `Timestamp` (epoch micros), and `Boolean` (`false < true`); `SUM` is numeric-only. Aggregate pushdown is **declined under `mode=DROPMALFORMED`** (the accumulator never drops a malformed record, so Spark does the full parse + drop + aggregate):
 
 | Op | Accumulator field | Condition |
 |---|---|---|
@@ -446,3 +452,5 @@ A related parser micro-optimization: `parse_long_fast` skips the per-digit overf
 | `file_index` | `FixateInputPartition.fileIndex` | Zero-based file index within the glob |
 
 The `empty_stalls_*` metrics were formerly prefixed `rb2_empty_stalls_*`; they have always measured the parser's input-wait stalls (never a second ring buffer). The vestigial `rb2_full_stalls_*` metrics — which were always 0 — have been removed.
+
+**Uncompressed-bytes accumulator.** The `uncompressed_bytes_read` DSv2 custom metric shows in the SQL UI but Spark does not surface DSv2 custom-metric values as task accumulables, so external tooling (e.g. the benchmark listener) reads back `0`. To make the total readable, `FixateScan` also creates a driver-side named Spark `LongAccumulator` (`fixate_uncompressed_bytes`); each task `add`s its native uncompressed-byte count (`FixateTelemetryLogger.finalUncompressedBytes`) at `close()`. A named accumulator reliably appears in `SparkListenerTaskEnd` accumulables, so tooling can sum the full uncompressed footprint of the scan. The DSv2 metric is retained for the SQL UI; the accumulator is the machine-readable path.

@@ -6,7 +6,7 @@ import org.apache.spark.sql.types._
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.sql.sources
 
-import io.codeberg.hectormiguel.spark.fixate.compiler.{FixateAggregateCompiler, FixateAggSpec}
+import io.codeberg.hectormiguel.spark.fixate.compiler.{FixateAggregateCompiler, FixateAggSpec, FixateFilterCompiler}
 
 /**
  * Scan builder that supports required column push-down, limit push-down, filter
@@ -52,13 +52,26 @@ class FixateScanBuilder(
   /**
    * Pushes down filters to the scanner.
    *
+   * FIX-002: a filter is reported as pushed if and only if it actually compiles to a
+   * PushedFilter via the compiler's single source of truth (FixateFilterCompiler.compileOne).
+   * Previously a separate isFilterSupported heuristic could mark a filter "pushed" that the
+   * compiler then failed to build (e.g. a Date literal of an unexpected type, or an
+   * unparseable Int/Long literal), so the filter was silently dropped from BOTH the pushed
+   * set and Spark's post-scan set — returning wrong rows. Now every supported-but-uncompilable
+   * filter is returned to Spark for post-scan evaluation.
+   *
    * @param filters Input array of filters.
-   * @return Unsupported filters to be evaluated by Spark.
+   * @return Filters Spark must still evaluate (everything that did not compile).
    */
   override def pushFilters(filters: Array[sources.Filter]): Array[sources.Filter] = {
-    val (supported, unsupported) = filters.partition(isFilterSupported)
-    this.pushedFiltersArray = supported
-    unsupported
+    // Resolve positions against the full schema (same as the partition reader at init time)
+    // so a filter on a pruned column still compiles identically.
+    val positions = FixateFilterCompiler.fieldPositions(schema, options)
+    val (pushed, postScan) = filters.partition { f =>
+      FixateFilterCompiler.compileOne(f, schema, positions).isDefined
+    }
+    this.pushedFiltersArray = pushed
+    postScan
   }
 
   /**
@@ -67,36 +80,6 @@ class FixateScanBuilder(
    * @return Array of pushed filters.
    */
   override def pushedFilters(): Array[sources.Filter] = pushedFiltersArray
-
-  // Must stay in lock-step with FixateFilterCompiler.buildPushedFilter: a filter reported
-  // as pushed here that the compiler cannot build would be silently dropped by Spark.
-  private def isFilterSupported(filter: sources.Filter): Boolean = {
-    filter match {
-      case sources.EqualTo(attr, _)            => dataTypeOf(attr).exists(supportsEquality)
-      case sources.LessThan(attr, _)           => dataTypeOf(attr).exists(supportsOrdering)
-      case sources.LessThanOrEqual(attr, _)    => dataTypeOf(attr).exists(supportsOrdering)
-      case sources.GreaterThan(attr, _)        => dataTypeOf(attr).exists(supportsOrdering)
-      case sources.GreaterThanOrEqual(attr, _) => dataTypeOf(attr).exists(supportsOrdering)
-      case _ => false
-    }
-  }
-
-  private def dataTypeOf(attr: String): Option[DataType] = {
-    val fieldIdx = schema.fieldNames.indexOf(attr)
-    if (fieldIdx < 0) None else Some(schema.fields(fieldIdx).dataType)
-  }
-
-  /** Types comparable for equality pushdown (Boolean supports equality only). */
-  private def supportsEquality(dt: DataType): Boolean = dt match {
-    case StringType | IntegerType | LongType | ShortType | ByteType | DateType | BooleanType => true
-    case _ => false
-  }
-
-  /** Types comparable for ordering pushdown (Boolean excluded). */
-  private def supportsOrdering(dt: DataType): Boolean = dt match {
-    case StringType | IntegerType | LongType | ShortType | ByteType | DateType => true
-    case _ => false
-  }
 
   /**
    * Attempts to push a global aggregate (COUNT/SUM/MIN/MAX, no GROUP BY) to the
@@ -107,6 +90,13 @@ class FixateScanBuilder(
    * @return True if the entire aggregation was accepted.
    */
   override def pushAggregation(aggregation: Aggregation): Boolean = {
+    // The native aggregate fast-path treats a malformed field as null (PERMISSIVE-like) and
+    // never drops a record, so it cannot honor DROPMALFORMED's row-drop semantics (e.g. a
+    // COUNT(*) would still count a record Spark would have dropped). Decline pushdown in that
+    // mode so Spark does the full parse + drop + aggregate. FAILFAST and PERMISSIVE push
+    // normally (their semantics match the accumulator path). See docs/known_issues.md TEST-012.
+    val mode = options.getOrDefault("mode", "FAILFAST").toUpperCase
+    if (mode == "DROPMALFORMED") { pushedAgg = None; return false }
     // The native aggregate path applies pushed filters before accumulating, so a
     // pushed filter and a pushed aggregate compose correctly (filtered rows only).
     FixateAggregateCompiler.compile(aggregation, schema, options) match {

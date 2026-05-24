@@ -102,9 +102,10 @@ write_padded_decimal :: proc(buf: []u8, offset: ^int, val: f64, width: int) {
     write_padded_str(buf, offset, val_str, width)
 }
 
-// generate_record writes one fixed-width record. When flat is true, only the 110
-// scalar columns are emitted (matching BenchmarkSchema.flatSchema); when false, the
-// 30 nested struct/array/array-of-struct columns are appended (the wide schema).
+// generate_record writes one fixed-width record. When flat is true, only the 140
+// scalar columns are emitted (matching BenchmarkSchema.flatSchema) — covering every flat
+// parse path, incl. large-decimal (i128/BigInteger) and integer-epoch date/timestamp; when
+// false, the 30 nested struct/array/array-of-struct columns are appended (the wide schema).
 generate_record :: proc(buf: []u8, offset: ^int, row_idx: int, flat: bool) {
     // str_1 cycles through 10 distinct values ("strval_0".."strval_9") so a string-equality
     // predicate is genuinely selective (~10% of rows); str_2..str_10 stay constant so the
@@ -128,6 +129,13 @@ generate_record :: proc(buf: []u8, offset: ^int, row_idx: int, flat: bool) {
     for j in 1..=10 do write_padded_int(buf, offset, (row_idx + j) % 120, 4)
     for j in 1..=10 do write_padded_str(buf, offset, "2026-05-23", 10)
     for j in 1..=10 do write_padded_str(buf, offset, "2026-05-23 11:35:00.000", 23)
+    // decbig: Decimal(28,6) — precision > 18 forces the i128 accumulator + BigInteger
+    // var-len write path (the small dec_* columns above only exercise the i64 inline path).
+    for j in 1..=10 do write_padded_float(buf, offset, 1234567.123456 + f64(row_idx % 1000), 30)
+    // dateint / tsint: DateType / TimestampType with NO format in the schema — exercise the
+    // integer epoch-days / epoch-micros fallback parse path (distinct from format-driven parsing).
+    for j in 1..=10 do write_padded_int(buf, offset, (row_idx + j) % 20000, 8)
+    for j in 1..=10 do write_padded_int(buf, offset, 1700000000000000 + row_idx + j, 18)
     if !flat {
         for j in 1..=10 do write_padded_str(buf, offset, "usr1 025", 8)
         for j in 1..=10 do write_padded_str(buf, offset, "12345678", 8)
@@ -197,7 +205,9 @@ write_loop :: proc(fd: ^os.File, strm: ^zlib.z_stream, target_size: i64, flat: b
 
     for total_written < target_size {
         in_offset := 0
-        for in_offset + 1450 < len(in_buf) {
+        // Guard must exceed the largest record (flat 1711, wide 1951 bytes) so generate_record
+        // never writes past in_buf.
+        for in_offset + 2048 < len(in_buf) {
             generate_record(in_buf, &in_offset, row_idx, flat)
             row_idx += 1
         }

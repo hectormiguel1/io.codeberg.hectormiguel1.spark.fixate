@@ -39,6 +39,8 @@ packet-beta
 
 The recursive schema description passed from Scala during initialization. `FixateSchemaCompiler` builds a tree of these structs in the Panama Arena, walking the Spark `DataType` hierarchy recursively. The Scala `Layouts.FieldDefinitionLayout` Panama struct layout mirrors this exactly, and the Odin side enforces the size with `#assert(size_of(FieldDefinition) == 96)`.
 
+> **`format` bytes for `TimestampType`.** The `format_ptr`/`format_len` bytes are the date/time pattern, but for a `TimestampType` column with a fixed `timezone` metadata they may carry a trailing NUL-delimited `\x00TZ<signed-seconds>` suffix. The native `fixdatetime` parser strips this suffix, parses the leading pattern, and subtracts the offset to produce a UTC instant — so a per-column fixed timezone is conveyed without any struct/FFI layout change. An offset token in the pattern itself (`X`/`XX`/`XXX`) instead carries a per-row offset and takes precedence. The same applies to `FixateAggDef.format_ptr`.
+
 ### 1.2 EngineConfig (64 bytes)
 
 ```mermaid
@@ -220,7 +222,7 @@ fixate_initialize(
 ) -> rawptr                         -- Opaque engine handle (nil on failure)
 ```
 
-Sets up Ring Buffer 1, the parse schedule, the batch row buffer, and the `decode_buf_size`-byte decode buffer (`local_buf`), and (if `pre_touch_arena` is set) pre-faults every memory page in the arena. The zlib-ng decompressor is initialized **only when `config.compressed` is `true`**; plaintext input (the default) skips decompressor setup entirely and copies raw bytes through `io_thread_copy_chunk`. The caller sizes `decode_buf_size` as `max(1 MB, 4 × io_buffer_size)` (16 MB at the default 4 MB `io_buffer_size`); the same value must be passed to `fixate_get_required_memory_size`.
+Sets up Ring Buffer 1, the parse schedule, the batch row buffer, and the `decode_buf_size`-byte decode buffer (`local_buf`), and (if `pre_touch_arena` is set) pre-faults every memory page in the arena. The zlib-ng decompressor is initialized **only when `config.compressed` is `true`**; plaintext input (the default) skips decompressor setup entirely and copies raw bytes through `io_thread_copy_chunk`. The caller passes `decode_buf_size = FixateConstants.DECODE_BUFFER_SIZE` — a **fixed 1 MB**, intentionally small and decoupled from `io_buffer_size` (a larger decode buffer only raised inflate's cache-miss rate; see *§ Decode step* in `docs/design.md`); the same value must be passed to `fixate_get_required_memory_size`.
 
 > The `pool_capacity` and `rb2_slots` parameters that earlier versions threaded through both calls (vestiges of a removed second ring buffer) have been dropped from the ABI.
 
@@ -278,6 +280,17 @@ Return codes:
 | `-1` | Parse error (FailFast triggered) | Throw `SparkException` |
 | `-2` | Stalled — RB1 empty, EOF not yet signaled | Call `fixate_wait_for_data`, retry |
 
+### `fixate_next_row` / `fixate_get_output_buffer_address` (single-row path)
+
+The engine also exports a one-row-at-a-time path, superseded by the batch `fixate_next_rows` on the hot path but still bound by `NativeLibLoader`:
+
+```
+fixate_get_output_buffer_address(engine: rawptr) -> uintptr   -- base of the single-row output buffer (row_buffer)
+fixate_next_row(engine: rawptr, out_size: ^i32) -> rawptr     -- pointer to one emitted UnsafeRow; out_size = size, 0 at EOF, -1 on error
+```
+
+`fixate_next_row` runs the cooperative loop until a single row is ready, writing it into `row_buffer` (whose base `fixate_get_output_buffer_address` returns). The batch `fixate_next_rows` is preferred — it amortizes the downcall and writes into `batch_row_buffer` — so the partition reader does not call the single-row variant.
+
 ### `fixate_wait_for_data`
 
 Blocks on `rb1_sem` until Thread 1 pushes more data or signals EOF. Call after `fixate_next_rows` returns `-2`.
@@ -311,7 +324,7 @@ MetricsStruct :: struct {
 
 The `empty_stalls_*` fields were formerly named `rb2_empty_stalls_*`; they have always measured the parser's input-wait stalls, never a second ring buffer. The always-zero `rb2_full_stalls_*` fields (a vestige of the removed RB2) have been deleted from the struct.
 
-Beyond the stall counters, the engine maintains a running `uncompressed_bytes` total on the `EngineInstance` — the cumulative uncompressed (decompressed, or verbatim for plaintext) bytes produced into `local_buf`, incremented cheaply by inflate's produced bytes per step. It is surfaced per task as the `uncompressed_bytes_read` Spark custom metric (summed in the Spark SQL UI).
+Beyond the stall counters, the engine maintains a running `uncompressed_bytes` total on the `EngineInstance` — the cumulative uncompressed (decompressed, or verbatim for plaintext) bytes produced into `local_buf`, incremented cheaply by inflate's produced bytes per step. It is surfaced per task as the `uncompressed_bytes_read` Spark custom metric (summed in the Spark SQL UI) and, for machine-readable tooling, added at `close()` to a driver-side named `LongAccumulator` (`fixate_uncompressed_bytes`) — DSv2 custom metrics do not appear as task accumulables, so the accumulator is the path benchmarks/tooling actually read.
 
 ### `fixate_get_column_cycles`
 
@@ -334,12 +347,16 @@ fixate_set_aggregates(
 ```
 
 **Supported aggregate × source type.** `COUNT(*)` references no column and is always pushable.
-`COUNT(col)`, `MIN`, and `MAX` cover the numerics (`Byte`/`Short`/`Int`/`Long`/`Float`/`Double`/`Decimal`)
-plus `Date` (epoch days), `Timestamp` (epoch micros), and `Boolean` (`false < true`). `SUM` is
-**numeric-only** (`Byte`/`Short`/`Int`/`Long` → `Long`, `Float`/`Double` → `Double`,
-`Decimal(p,s)` → `Decimal(min(38, p+10), s)`); Spark disallows SUM on date/timestamp/boolean. If any
-aggregate in the request is unsupported (distinct, GROUP BY, or an unsupported function×type pair),
-the whole aggregation is declined and Spark computes it.
+`COUNT(col)` covers **any leaf type** — `String`, the numerics
+(`Byte`/`Short`/`Int`/`Long`/`Float`/`Double`/`Decimal`), `Date`, `Timestamp`, `Boolean` — because it
+only needs null detection (the native CountCol path counts non-null values without parsing). `MIN` and
+`MAX` cover the numerics plus `Date` (epoch days), `Timestamp` (epoch micros), and `Boolean`
+(`false < true`). `SUM` is **numeric-only** (`Byte`/`Short`/`Int`/`Long` → `Long`, `Float`/`Double` →
+`Double`, `Decimal(p,s)` → `Decimal(min(38, p+10), s)`); Spark disallows SUM on date/timestamp/boolean.
+If any aggregate in the request is unsupported (distinct, GROUP BY, or an unsupported function×type
+pair), the whole aggregation is declined and Spark computes it. The whole aggregation is also declined
+under `mode=DROPMALFORMED` (the accumulator fast-path cannot drop a malformed record), so Spark does the
+full parse + drop + aggregate; FAILFAST and PERMISSIVE push normally.
 
 **Aggregate null semantics** (these mirror the full-parse path exactly, so a pushed aggregate
 produces the same value Spark would compute over the parsed rows):

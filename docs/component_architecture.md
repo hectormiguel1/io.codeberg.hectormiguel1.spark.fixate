@@ -95,7 +95,7 @@ Implements all four pushdown interfaces. Key decisions:
 
 - **Column pruning**: the pruned schema is stored and later forwarded to both the schema compiler and the native engine. Only pruned columns are compiled into the blueprint.
 - **Limit**: `pushLimit` stores the value and returns `false` so Spark re-enforces the limit as a safety net.
-- **Filters**: `isFilterSupported` accepts all five comparisons (`EqualTo`, `LessThan`, `LessThanOrEqual`, `GreaterThan`, `GreaterThanOrEqual`) on top-level `StringType`, `IntegerType`, `LongType`, `ShortType`, `ByteType`, and `DateType` columns; for `BooleanType` only `EqualTo` is supported (no ordering predicates). `TimestampType`, `FloatType`, `DoubleType`, `DecimalType`, and nested-column filters are returned unsupported to Spark. The supported set is split into `supportsEquality` (adds `BooleanType`) and `supportsOrdering` (excludes `BooleanType`), and must stay in lock-step with `FixateFilterCompiler.buildPushedFilter`.
+- **Filters**: `pushFilters` reports a filter as pushed **only if `FixateFilterCompiler.compileOne` actually builds it** — the compiler is the single source of truth, so a filter can never be removed from Spark's post-scan set unless it genuinely compiled (this avoids the prior drift bug where a supported-but-uncompilable filter was silently dropped from both sides, FIX-002). The compiler builds all five comparisons (`EqualTo`, `LessThan`, `LessThanOrEqual`, `GreaterThan`, `GreaterThanOrEqual`) on top-level `StringType`, `IntegerType`, `LongType`, `ShortType`, `ByteType`, and `DateType`, plus `EqualTo` on `BooleanType`. `TimestampType`, `FloatType`, `DoubleType`, `DecimalType`, nested columns, and any literal that fails to coerce (value-level `None`) are returned to Spark for post-scan evaluation.
 - **Aggregates**: delegates to `FixateAggregateCompiler.compile`. Composes with filter pushdown — the native aggregate accumulator path evaluates any pushed filters before accumulating, so a pushed filter and a pushed aggregate operate over the same matching-row set. Declines (returns `false`) only when the aggregation has a GROUP BY or an unsupported function.
 
 ### 1.4 FixateBatch
@@ -121,7 +121,7 @@ Manages the full lifecycle of one native engine instance. Construction sequence:
 
 ### 1.6 FixateBackgroundReader
 
-Daemon thread. Reads from Hadoop `FSDataInputStream` using a `config.ioBufferSize`-byte JVM byte array (default 4 MB). Writes into Ring Buffer 1 with wrap-around: if the write would exceed the end of the circular buffer, it is split into two `MemorySegment.copy` calls. On Ring Buffer 1 full: records the stall start time, increments `full_stalls_count` in the off-heap header, parks for 100 microseconds, retries. Calls `fixate_notify_pushed` (semaphore post) after each write. On EOF or exception, calls `fixate_signal_eof`. Exposes `getAndResetBytesRead()` (lock-free `AtomicLong`) so the Spark task thread can update Hadoop `InputMetrics` once per batch refill.
+Daemon thread. Reads from Hadoop `FSDataInputStream` using a `config.ioBufferSize`-byte JVM byte array (default 4 MB). Writes into Ring Buffer 1 with wrap-around: if the write would exceed the end of the circular buffer, it is split into two `MemorySegment.copy` calls. On Ring Buffer 1 full: records the stall start time, increments `full_stalls_count` in the off-heap header, parks for 100 microseconds, retries. Calls `fixate_notify_pushed` (semaphore post) after each write. On EOF or exception, calls `fixate_signal_eof`. Exposes `getAndResetBytesRead()` (lock-free `AtomicLong`) so the Spark task thread drains it into Hadoop `FileSystem.Statistics` once per batch refill (`FixatePartitionReader.updateFileSystemBytesRead`). That is the **single source** of the task's input-bytes metric — the reader deliberately does not also call `InputMetrics.incBytesRead`, which would double-count the same bytes (FIX-006).
 
 ### 1.7 FixateSchemaCompiler
 
@@ -138,7 +138,7 @@ Column lengths are resolved as:
 
 Supported types: `StringType`, `IntegerType`, `LongType`, `StructType`, `ArrayType`, `DecimalType`, `BooleanType`, `DoubleType`, `FloatType`, `ShortType`, `ByteType`, `DateType`, `TimestampType`. Any other type throws `UnsupportedOperationException`.
 
-Boolean fields read an optional `true_value` from field metadata and allocate an off-heap copy of those bytes for the native engine to compare against. Every leaf field also carries optional `null_value` (per-column null sentinel) and `format` (Date/Timestamp parse pattern) strings copied off-heap. `DateType` / `TimestampType` are parsed with `fixdatetime` (`datetime/datetime.odin`) using the `format` pattern, falling back to integer epoch parsing when no `format` is supplied.
+Boolean fields read an optional `true_value` from field metadata and allocate an off-heap copy of those bytes for the native engine to compare against. Every leaf field also carries optional `null_value` (per-column null sentinel) and `format` (Date/Timestamp parse pattern) strings copied off-heap. `DateType` / `TimestampType` are parsed with `fixdatetime` (`datetime/datetime.odin`) using a **general** `format` pattern (any token combination + literals/quotes, leap-year-validated), falling back to integer epoch parsing when no `format` is supplied. For `TimestampType`, the timezone is resolved by `FixateSchemaCompiler.effectiveTimestampFormat(format, timezone)`: if `format` has no offset token and a fixed-offset `timezone` metadata is present, a `\x00TZ<seconds>` suffix is appended to the off-heap format bytes (the native parser strips and subtracts it); DST-bearing IANA zones are rejected with a clear error. The same helper is reused by `FixateAggregateCompiler` so MIN/MAX/COUNT over a Timestamp column share the instant.
 
 ### 1.8 FixateAggregateCompiler
 
@@ -148,7 +148,8 @@ Translates a `Aggregation` (DSv2 aggregate expression) into a `FixateAggSpec`, o
 - Each aggregate must be one of: non-distinct `CountStar`, non-distinct `Count(col)`, non-distinct `Sum`, `Min`, `Max`.
 - The source column's type must be supported for that aggregate:
   - `COUNT(*)` references no column (always supported).
-  - `COUNT(col)` / `MIN` / `MAX` (`isMinMaxable`): the numerics (`Byte`, `Short`, `Integer`, `Long`, `Float`, `Double`, `Decimal`) plus `Date` (compared as epoch days), `Timestamp` (compared as epoch micros), and `Boolean` (`false < true`).
+  - `COUNT(col)` (`fieldType`): **any leaf type** — `String`, the numerics, `Date`, `Timestamp`, `Boolean` — since it only needs null detection (the native CountCol path counts non-null values without parsing).
+  - `MIN` / `MAX` (`isMinMaxable`): the numerics (`Byte`, `Short`, `Integer`, `Long`, `Float`, `Double`, `Decimal`) plus `Date` (compared as epoch days), `Timestamp` (compared as epoch micros), and `Boolean` (`false < true`).
   - `SUM` (`sumType`): numeric only — `Byte`/`Short`/`Integer`/`Long`, `Float`/`Double`, and `Decimal`. Spark disallows SUM on `Date`/`Timestamp`/`Boolean`, so those return `None` and decline the whole pushdown.
 
 The partial-aggregate output schema follows Spark's own rules for intermediate types (e.g., `SUM(IntegerType)` → `LongType`; `SUM(FloatType)`/`SUM(DoubleType)` → `DoubleType`; `SUM(DecimalType(p,s))` → `DecimalType(min(38, p+10), s)`) so that Spark's final-merge step lines up correctly. `MIN`/`MAX` keep the source data type.
@@ -238,6 +239,7 @@ flowchart LR
 | `fixate_get_metrics` | Reads stall counters into a `MetricsStruct`. |
 | `fixate_get_column_cycles` | Reads per-column CPU cycle profiling counters. |
 | `fixate_set_aggregates` | Configures aggregate mode (copies the 48-byte `FixateAggDef` array, incl. per-column null sentinels and Date/Timestamp parse formats, into the inline `MAX_AGGS`-capacity state). Must be called after `fixate_initialize` and before the first `fixate_next_rows`. |
+| `fixate_next_row` / `fixate_get_output_buffer_address` | Legacy single-row path: `fixate_next_row` emits one `UnsafeRow` into `row_buffer` per call; `fixate_get_output_buffer_address` returns that buffer's base. Bound by `NativeLibLoader` but superseded by the batch `fixate_next_rows` (the reader uses the batch path only). |
 
 ### 2.2 EngineInstance (`engine/engine.odin`)
 
@@ -252,7 +254,7 @@ The central state struct. All memory pointed to by its fields lives within the s
 | `rb1_header` | Ring Buffer 1 control header (within arena) |
 | `rb1_data` | Ring Buffer 1 data bytes slice |
 | `rb1_sem` / `rb1_space_sem` | Semaphores for producer/consumer synchronization |
-| `local_buf` | Decode output buffer (inflate output / verbatim copy), sized `max(1 MB, 4 × io_buffer_size)` (16 MB default), threaded in as `decode_buf_size` |
+| `local_buf` | Decode output buffer (inflate output / verbatim copy), a **fixed 1 MB** (`FixateConstants.DECODE_BUFFER_SIZE`), threaded in as `decode_buf_size`; intentionally small and decoupled from `io_buffer_size` |
 | `row_buffer` | Single-row scratch buffer (`max_row_size + 64 KB`) |
 | `batch_row_buffer` | 4 MB batch buffer; UnsafeRows written contiguously, 8-byte aligned |
 | `dec` / `dec_initialized` | zlib-ng decompressor state; initialized only when `config.compressed` (gzip). Plaintext input copies bytes verbatim and never sets these up. |

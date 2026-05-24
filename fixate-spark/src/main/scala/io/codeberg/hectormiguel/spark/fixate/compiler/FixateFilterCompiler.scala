@@ -45,16 +45,44 @@ object FixateFilterCompiler {
     // Resolve each column's byte position from the ORIGINAL schema so a filter on a
     // column pruned from the output still locates its bytes in the raw record.
     val positions = buildFieldPositions(schema, options)
-
-    pushedFilters.flatMap {
-      case sources.EqualTo(attr, value)            => buildPushedFilter(attr, 0.toByte, value, schema, positions)
-      case sources.LessThan(attr, value)           => buildPushedFilter(attr, 1.toByte, value, schema, positions)
-      case sources.LessThanOrEqual(attr, value)    => buildPushedFilter(attr, 2.toByte, value, schema, positions)
-      case sources.GreaterThan(attr, value)        => buildPushedFilter(attr, 3.toByte, value, schema, positions)
-      case sources.GreaterThanOrEqual(attr, value) => buildPushedFilter(attr, 4.toByte, value, schema, positions)
-      case _                                       => None
-    }
+    pushedFilters.flatMap(f => compileOne(f, schema, positions))
   }
+
+  /**
+   * FIX-002: Single source of truth for whether a filter is pushable AND for the compiled
+   * form. `pushFilters` and `compileFilters` both route through this so a filter is reported
+   * to Spark as pushed if and only if it actually compiles to a PushedFilter. Anything that
+   * cannot compile (unsupported op/type, unresolvable column, or a value that fails to coerce)
+   * returns None and is left to Spark for post-scan evaluation rather than being silently
+   * dropped from both sides.
+   *
+   * @param filter The Spark source filter.
+   * @param schema Schema whose offsets/positions the filter resolves against (original schema).
+   * @param positions Precomputed column (offset, length) map.
+   * @return Some(PushedFilter) if it compiles, None otherwise.
+   */
+  def compileOne(
+      filter: sources.Filter,
+      schema: StructType,
+      positions: Map[String, (Int, Int)]
+  ): Option[PushedFilter] = filter match {
+    case sources.EqualTo(attr, value)            => buildPushedFilter(attr, 0.toByte, value, schema, positions)
+    case sources.LessThan(attr, value)           => buildPushedFilter(attr, 1.toByte, value, schema, positions)
+    case sources.LessThanOrEqual(attr, value)    => buildPushedFilter(attr, 2.toByte, value, schema, positions)
+    case sources.GreaterThan(attr, value)        => buildPushedFilter(attr, 3.toByte, value, schema, positions)
+    case sources.GreaterThanOrEqual(attr, value) => buildPushedFilter(attr, 4.toByte, value, schema, positions)
+    case _                                       => None
+  }
+
+  /**
+   * FIX-002: Exposes the column-position resolution so the scan builder can drive
+   * `compileOne` to decide pushability using the exact same admissibility logic as the
+   * compiler (no separate, drift-prone isFilterSupported heuristic).
+   */
+  def fieldPositions(
+      schema: StructType,
+      options: java.util.Map[String, String]
+  ): Map[String, (Int, Int)] = buildFieldPositions(schema, options)
 
   /**
    * Builds a PushedFilter helper instance, carrying the column's source byte offset/
@@ -73,13 +101,15 @@ object FixateFilterCompiler {
       case StringType =>
         Some(PushedFilter(fieldIdx, FixateFieldType.String, op, 0, 0L, if (value != null) value.toString else "", off, len))
       case IntegerType =>
-        Some(PushedFilter(fieldIdx, FixateFieldType.Int, op, buildIntVal(value), 0L, null, off, len))
+        // FIX-002: an unparseable literal must NOT default to 0 (that would silently change
+        // the threshold); a None propagates "not pushed" so Spark filters post-scan.
+        buildIntVal(value).map(v => PushedFilter(fieldIdx, FixateFieldType.Int, op, v, 0L, null, off, len))
       case ShortType =>
-        Some(PushedFilter(fieldIdx, FixateFieldType.Short, op, buildIntVal(value), 0L, null, off, len))
+        buildIntVal(value).map(v => PushedFilter(fieldIdx, FixateFieldType.Short, op, v, 0L, null, off, len))
       case ByteType =>
-        Some(PushedFilter(fieldIdx, FixateFieldType.ByteType, op, buildIntVal(value), 0L, null, off, len))
+        buildIntVal(value).map(v => PushedFilter(fieldIdx, FixateFieldType.ByteType, op, v, 0L, null, off, len))
       case LongType =>
-        Some(PushedFilter(fieldIdx, FixateFieldType.Long, op, 0, buildLongVal(value), null, off, len))
+        buildLongVal(value).map(v => PushedFilter(fieldIdx, FixateFieldType.Long, op, 0, v, null, off, len))
       case BooleanType if op == 0 => // only EqualTo is pushed for booleans
         val b = value match {
           case bv: java.lang.Boolean => bv.booleanValue()
@@ -128,20 +158,23 @@ object FixateFilterCompiler {
   }
 
   /**
-   * Coerces filter values to integer.
+   * Coerces filter values to integer. FIX-002: returns None (rather than a misleading 0)
+   * for null or any value that cannot be parsed, so the caller treats the filter as not
+   * pushed instead of compiling a wrong `== 0` style threshold.
    */
-  private def buildIntVal(value: Any): Int = value match {
-    case n: Number => n.intValue()
-    case s: String => s.toInt
-    case _ => 0
+  private def buildIntVal(value: Any): Option[Int] = value match {
+    case n: Number => Some(n.intValue())
+    case s: String => try Some(s.trim.toInt) catch { case _: NumberFormatException => None }
+    case _         => None
   }
 
   /**
-   * Coerces filter values to long.
+   * Coerces filter values to long. FIX-002: returns None for unparseable/null values
+   * (see buildIntVal) rather than silently defaulting to 0.
    */
-  private def buildLongVal(value: Any): Long = value match {
-    case n: Number => n.longValue()
-    case s: String => s.toLong
-    case _ => 0L
+  private def buildLongVal(value: Any): Option[Long] = value match {
+    case n: Number => Some(n.longValue())
+    case s: String => try Some(s.trim.toLong) catch { case _: NumberFormatException => None }
+    case _         => None
   }
 }

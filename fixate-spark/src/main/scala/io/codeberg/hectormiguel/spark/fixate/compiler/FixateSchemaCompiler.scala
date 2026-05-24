@@ -12,6 +12,79 @@ import io.codeberg.hectormiguel.spark.fixate.jni.{FixateFieldType, Layouts}
 object FixateSchemaCompiler {
 
   /**
+   * Computes the "effective" timestamp format bytes handed to the native parser, applying
+   * the per-column timezone resolution order:
+   *
+   *   1. If `format` contains an in-pattern OFFSET TOKEN (an `X`/`x` run, or a bare `Z`
+   *      used as an offset literal, detected outside quoted `'...'` sections), the raw
+   *      value carries the offset per row → return `format` UNCHANGED.
+   *   2. Else if `timezone` metadata is present → resolve via `java.time.ZoneId.of`. A
+   *      FIXED-offset zone yields a constant offset appended as a `" TZ<seconds>"` suffix
+   *      (the native side splits on the leading NUL we prepend below). A zone WITH DST
+   *      transitions is rejected with a clear `IllegalArgumentException`.
+   *   3. Else → return `format` unchanged (the native parser defaults to UTC).
+   *
+   * When `format` is empty/absent the integer-epoch fallback applies and tz is N/A, so the
+   * format is returned as-is.
+   *
+   * The constant-offset suffix uses the contract `format + "\u0000TZ" + offsetSeconds`,
+   * matching the native `split_tz_suffix` marker (`\x00TZ<signed-decimal-seconds>`).
+   */
+  def effectiveTimestampFormat(format: String, timezone: Option[String]): String = {
+    if (format == null || format.isEmpty) return format
+    if (hasOffsetToken(format)) return format
+    timezone.filter(_.nonEmpty) match {
+      case None => format
+      case Some(tz) =>
+        val zoneId =
+          try java.time.ZoneId.of(tz)
+          catch {
+            case e: Exception =>
+              throw new IllegalArgumentException(
+                s"Invalid 'timezone' metadata '$tz': not a recognized zone or fixed offset. " +
+                s"Use a fixed offset like '+05:30', '-06:00', 'UTC', or an offset token in 'format' (e.g. 'XXX').", e)
+          }
+        val rules = zoneId.getRules
+        if (!rules.isFixedOffset) {
+          throw new IllegalArgumentException(
+            s"The column's timezone '$tz' has daylight-saving transitions, which are not supported " +
+            s"for a fixed column offset. Use an offset token in the 'format' (e.g. 'XXX') so the per-row " +
+            s"offset comes from the data, or specify a fixed offset like '+05:30' or 'UTC'.")
+        }
+        val offsetSeconds = rules.getOffset(java.time.Instant.EPOCH).getTotalSeconds
+        format + "\u0000TZ" + offsetSeconds
+    }
+  }
+
+  /**
+   * Detects an in-pattern zone-offset token in a Java-style datetime pattern: an `X`/`x`
+   * run, or a bare `Z` used as an offset literal. Bytes inside single-quoted `'...'`
+   * sections (e.g. the `'T'` separator, or a literal `'Z'`) are skipped.
+   */
+  private def hasOffsetToken(format: String): Boolean = {
+    var i = 0
+    val n = format.length
+    while (i < n) {
+      val c = format.charAt(i)
+      if (c == '\'') {
+        // Skip a quoted section (or an escaped '' apostrophe).
+        i += 1
+        if (i < n && format.charAt(i) == '\'') {
+          i += 1 // escaped apostrophe
+        } else {
+          while (i < n && format.charAt(i) != '\'') i += 1
+          if (i < n) i += 1 // closing quote
+        }
+      } else if (c == 'X' || c == 'x' || c == 'Z') {
+        return true
+      } else {
+        i += 1
+      }
+    }
+    false
+  }
+
+  /**
    * Compiles the main, header, and trailer schemas.
    *
    * @param schema The pruned schema.
@@ -186,7 +259,19 @@ object FixateSchemaCompiler {
     fieldSeg.set(ValueLayout.JAVA_INT, 8, length)
     fieldSeg.set(ValueLayout.ADDRESS, 48L, MemorySegment.NULL)
     fieldSeg.set(ValueLayout.JAVA_INT, 56, 0)
-    writeNullValueAndFormat(fieldSeg, metadata, arena)
+
+    // null_value as usual.
+    val nullValueStr = if (metadata != null && metadata.contains("null_value")) {
+      metadata.getString("null_value")
+    } else ""
+    writeOptionalString(fieldSeg, 64L, 72L, nullValueStr, arena)
+
+    // Apply the per-column timezone resolution to the timestamp format bytes.
+    val rawFormat = if (metadata != null && metadata.contains("format")) metadata.getString("format") else ""
+    val timezone =
+      if (metadata != null && metadata.contains("timezone")) Some(metadata.getString("timezone")) else None
+    val effFormat = effectiveTimestampFormat(rawFormat, timezone)
+    writeOptionalString(fieldSeg, 80L, 88L, effFormat, arena)
   }
 
   /**
@@ -228,7 +313,16 @@ object FixateSchemaCompiler {
       val len = if (metadata.contains("length")) {
         metadata.getLong("length").toInt
       } else {
-        options.getOrDefault(s"col.${field.name}.length", "0").toInt
+        // FIX-008: a typo'd col.<name>.length must surface a clear error, not an opaque
+        // NumberFormatException. (Non-positive lengths are then rejected by validateChildField
+        // with an actionable message.)
+        val key = s"col.${field.name}.length"
+        val raw = options.getOrDefault(key, "0")
+        try raw.trim.toInt catch {
+          case e: NumberFormatException =>
+            throw new IllegalArgumentException(
+              s"Invalid '$key' configuration: '$raw' is not a valid integer", e)
+        }
       }
       val off = if (metadata.contains("offset")) {
         metadata.getLong("offset").toInt

@@ -52,10 +52,9 @@ class FixateBackgroundReader(
    */
   def start(): Unit = {
     val hadoopConf = serializableConf.value
-    val inputMetrics = if (taskContext != null) taskContext.taskMetrics().inputMetrics else null
-    
+
     readerThread = new Thread(new Runnable {
-      override def run(): Unit = runReaderLoop(hadoopConf, inputMetrics)
+      override def run(): Unit = runReaderLoop(hadoopConf)
     })
     readerThread.setName(s"fixate-reader-$filePath")
     readerThread.setDaemon(true)
@@ -89,15 +88,14 @@ class FixateBackgroundReader(
   }
 
   private def runReaderLoop(
-      hadoopConf: org.apache.hadoop.conf.Configuration,
-      inputMetrics: org.apache.spark.executor.InputMetrics
+      hadoopConf: org.apache.hadoop.conf.Configuration
   ): Unit = {
     try {
       val fs = FileSystem.get(hadoopConf)
       readerInputStream = fs.open(new Path(filePath))
       val tempBuffer = new Array[Byte](config.ioBufferSize)
       var fileEof = false
-      
+
       while (!fileEof && !destroyRequested) {
         val stream = readerInputStream
         if (stream == null) {
@@ -107,10 +105,13 @@ class FixateBackgroundReader(
           if (bytesRead == -1) {
             fileEof = true
           } else {
+            // FIX-006: single source of truth for input bytes is FileSystem.Statistics.
+            // FixatePartitionReader.updateFileSystemBytesRead drains totalBytesRead into
+            // FileSystem.Statistics once per batch, and Spark derives the task's input-bytes
+            // metric from FileSystem.Statistics. We intentionally do NOT also call
+            // InputMetrics.incBytesRead here — doing both double-counted the same bytes
+            // (~2x) in the Spark UI.
             totalBytesRead.addAndGet(bytesRead)
-            if (inputMetrics != null) {
-              org.apache.spark.sql.connector.read.fixate.InputMetricsAccessor.incBytesRead(inputMetrics, bytesRead)
-            }
             pushChunksToRingBuffer(tempBuffer, bytesRead)
           }
         }
@@ -125,9 +126,14 @@ class FixateBackgroundReader(
 
   private def handleRb1Full(writePtr: Long): Long = {
     val startTime = System.nanoTime()
-    val currentCount = rb1Addr.get(ValueLayout.JAVA_LONG, 32)
-    rb1Addr.set(ValueLayout.JAVA_LONG, 32, currentCount + 1)
-    
+    // FIX-007: the producer stall counters live in the RB1 header at offsets 136
+    // (full_stalls_count) and 144 (full_stalls_time_ns) — matching the Odin
+    // RingBuffer1Header struct and Layouts.RingBuffer1HeaderLayout. They were previously
+    // written at 32/40, which lands inside _pad1 (16..64), so the counts the native
+    // fixate_get_metrics reads (from full_stalls_count at 136) were never updated.
+    val currentCount = rb1Addr.get(ValueLayout.JAVA_LONG, FixateBackgroundReader.RB1_FULL_STALLS_COUNT_OFFSET)
+    rb1Addr.set(ValueLayout.JAVA_LONG, FixateBackgroundReader.RB1_FULL_STALLS_COUNT_OFFSET, currentCount + 1)
+
     var space = 0L
     while (space == 0 && !destroyRequested) {
       LockSupport.parkNanos(100000) // 100 microseconds
@@ -135,10 +141,10 @@ class FixateBackgroundReader(
       val r = readPtrHandle.getAcquire(rb1Addr).asInstanceOf[Long]
       space = rb1Capacity - (w - r)
     }
-    
+
     val duration = System.nanoTime() - startTime
-    val currentTime = rb1Addr.get(ValueLayout.JAVA_LONG, 40)
-    rb1Addr.set(ValueLayout.JAVA_LONG, 40, currentTime + duration)
+    val currentTime = rb1Addr.get(ValueLayout.JAVA_LONG, FixateBackgroundReader.RB1_FULL_STALLS_TIME_NS_OFFSET)
+    rb1Addr.set(ValueLayout.JAVA_LONG, FixateBackgroundReader.RB1_FULL_STALLS_TIME_NS_OFFSET, currentTime + duration)
     space
   }
 
@@ -200,4 +206,13 @@ class FixateBackgroundReader(
       case _: Exception =>
     }
   }
+}
+
+object FixateBackgroundReader {
+  // FIX-007: raw byte offsets of the producer stall counters within RB1's header, matching
+  // the Odin RingBuffer1Header struct and Layouts.RingBuffer1HeaderLayout. full_stalls_count
+  // sits at 136 and full_stalls_time_ns at 144 (after capacity@0, write_ptr@8, _pad1[48]@16,
+  // read_ptr@64, _pad2[56]@72, eof@128, _padding@132).
+  private val RB1_FULL_STALLS_COUNT_OFFSET: Long = 136L
+  private val RB1_FULL_STALLS_TIME_NS_OFFSET: Long = 144L
 }

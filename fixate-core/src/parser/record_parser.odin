@@ -346,6 +346,10 @@ check_date_filter :: proc(eng: ^engine.EngineInstance, trimmed: []u8, filter: ^b
         days, ok = i32(v), pok
     }
     if !ok do return false
+    // FIX-011: match the full-parse null rule (field_parsers_flat.odin) — when
+    // zero_numerics_as_null is set, an epoch-day-0 Date is null, and a null field
+    // fails the filter (parity with the is_field_null path in check_single_filter).
+    if days == 0 && eng.config.zero_numerics_as_null do return false
 
     #partial switch filter.op {
     case .EqualTo:
@@ -497,25 +501,35 @@ parse_normal_record :: proc(engine: ^engine.EngineInstance, record: []u8) {
 // Allocator behavior:
 //   This procedure does not allocate dynamic memory; it copies into the preallocated pool.
 buffer_pending_record :: proc(engine: ^engine.EngineInstance, record: []u8, T: int) {
+    // FIX-005: a record longer than the fixed pool slot cannot be buffered without
+    // truncation (which would later be parsed as if complete). Route it to the
+    // malformed path instead of silently copying min(len, slot_cap) bytes.
     if engine.pending_count < T {
         idx := engine.pending_count
-        len_to_copy := min(len(record), len(engine.pending_raw_pool[idx]))
-        mem.copy(raw_data(engine.pending_raw_pool[idx]), raw_data(record), len_to_copy)
-        engine.pending_raw_lens[idx] = len_to_copy
+        if len(record) > len(engine.pending_raw_pool[idx]) {
+            handle_malformed_record(engine, record)
+            return
+        }
+        mem.copy(raw_data(engine.pending_raw_pool[idx]), raw_data(record), len(record))
+        engine.pending_raw_lens[idx] = len(record)
         engine.pending_count += 1
     } else {
+        idx := T - 1
+        if len(record) > len(engine.pending_raw_pool[idx]) {
+            handle_malformed_record(engine, record)
+            return
+        }
+
         oldest := engine.pending_raw_pool[0][:engine.pending_raw_lens[0]]
         parse_normal_record(engine, oldest)
-        
+
         for i in 0..<T - 1 {
             mem.copy(raw_data(engine.pending_raw_pool[i]), raw_data(engine.pending_raw_pool[i + 1]), engine.pending_raw_lens[i + 1])
             engine.pending_raw_lens[i] = engine.pending_raw_lens[i + 1]
         }
-        
-        idx := T - 1
-        len_to_copy := min(len(record), len(engine.pending_raw_pool[idx]))
-        mem.copy(raw_data(engine.pending_raw_pool[idx]), raw_data(record), len_to_copy)
-        engine.pending_raw_lens[idx] = len_to_copy
+
+        mem.copy(raw_data(engine.pending_raw_pool[idx]), raw_data(record), len(record))
+        engine.pending_raw_lens[idx] = len(record)
     }
 }
 

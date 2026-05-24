@@ -125,7 +125,11 @@ calculate_struct_max_size :: proc(def: ^FieldDefinition) -> int {
     for i in 0..<def.field_count {
         child := &def.nested_fields[i]
         if child.type_code == .String {
-            var_section_size += (int(child.length) + 7) & ~int(7)
+            // FIX-004: reserve the worst-case transcoded size. Latin-1 -> UTF-8 can
+            // DOUBLE the byte length (one Latin-1 byte >= 0x80 becomes two UTF-8 bytes),
+            // so a String field can need up to 2*length bytes in the var section.
+            // Under-reserving caused the batch write path to silently NULL such strings.
+            var_section_size += (2 * int(child.length) + 7) & ~int(7)
         } else if child.type_code == .Struct || child.type_code == .Array {
             nested_size := calculate_max_row_size(child)
             var_section_size += (nested_size + 7) & ~int(7)
@@ -154,7 +158,8 @@ calculate_array_max_size :: proc(def: ^FieldDefinition) -> int {
     elem := def.array_element
     if elem != nil {
         if elem.type_code == .String {
-            padded_len := (int(elem.length) + 7) & ~int(7)
+            // FIX-004: reserve worst-case Latin-1 -> UTF-8 expansion (2x) per element.
+            padded_len := (2 * int(elem.length) + 7) & ~int(7)
             var_section_size += padded_len * int(def.array_count)
         } else if elem.type_code == .Struct || elem.type_code == .Array {
             nested_size := calculate_max_row_size(elem)
