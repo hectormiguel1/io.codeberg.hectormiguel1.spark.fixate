@@ -1,19 +1,14 @@
-# Forgejo Actions workflow (Codeberg CI).
-#   1. Runs the native Odin unit tests (`make -C fixate-core test`).
-#   2. Builds the native engine for every available target and cross-compiles the
-#      Windows x64 DLL + Linux ARM64 .so (via mingw-w64 / aarch64 cross-gcc), copying
-#      each into the JAR's resources/natives/<platform>/ tree.
-#   3. Runs the Scala test suite and packages the JAR (which now bundles
-#      linux_x64 + linux_arm64 + windows_x64 native libraries).
-#   4. Uploads the JAR as an artifact.
+# Forgejo Actions workflow (Codeberg CI), self-hosted runner.
+#   1. Native Odin unit tests.
+#   2. Build native engine (host linux_x64) + cross-compile Windows x64 + Linux ARM64,
+#      copying each into the JAR's resources/natives/<platform>/ tree.
+#   3. Scala test suite + package the JAR (bundles linux_x64 + linux_arm64 + windows_x64).
+#   4. Upload the JAR as an artifact.
 #
-# Prerequisites on Codeberg: enable Actions (Settings -> Units -> Actions). Runs on the
-# shared "docker" runners. macOS dylibs are NOT built here (no apt-installable Darwin
-# cross-compiler) — the Makefile skips them gracefully; a macOS runner / osxcross would
-# be needed to bundle those.
-#
-# NOTE: first run on Codeberg may need a small tweak (Odin asset match / artifact action
-# version) since this can't be validated outside Codeberg's runners.
+# All build dependencies (JDK 21, Maven, Node, CMake, mingw + aarch64 cross toolchains,
+# Odin) are baked into the `fixate-ci` image (see ci/Containerfile), built locally on the
+# runner — so this workflow does NO per-run toolchain setup. macOS dylibs aren't built
+# here (no apt-installable Darwin cross-compiler; the Makefile skips them gracefully).
 name: build & test
 
 on:
@@ -28,42 +23,14 @@ concurrency:
 
 jobs:
   build-test-jar:
-    # Self-hosted x86_64 runner (Hetzner) registered with label "docker". x86 host →
-    # linux_x64 native + linux_arm64 / windows_x64 cross-compiled (no shared-runner time cap).
+    # Self-hosted x86_64 runner (label "docker"). x86 host → linux_x64 native +
+    # linux_arm64 / windows_x64 cross-compiled. Toolchain is preinstalled in the image.
     runs-on: docker
     container:
-      image: eclipse-temurin:21-jdk-jammy
+      image: fixate-ci:latest        # built locally on the runner from ci/Containerfile
     steps:
-      - name: Install toolchain (CMake, host + cross C toolchains, Maven)
-        run: |
-          set -eux
-          apt-get update
-          apt-get install -y --no-install-recommends \
-            git cmake make build-essential clang llvm curl unzip ca-certificates maven \
-            gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 gcc-aarch64-linux-gnu
-
       - name: Checkout
         uses: https://github.com/actions/checkout@v4
-
-      - name: Install Odin (latest prebuilt release)
-        run: |
-          set -eux
-          ODIN_URL=$(curl -fsSL https://api.github.com/repos/odin-lang/Odin/releases/latest \
-            | grep -oE 'https://[^"]*odin-(ubuntu|linux)-amd64[^"]*\.(zip|tar\.gz)' | head -n1)
-          test -n "$ODIN_URL"
-          mkdir -p /opt/odin && cd /tmp
-          curl -fsSL -o odin.pkg "$ODIN_URL"
-          case "$ODIN_URL" in
-            *.zip)    unzip -q odin.pkg -d /opt/odin ;;
-            *.tar.gz) tar -xzf odin.pkg -C /opt/odin ;;
-          esac
-          ODIN_BIN=$(find /opt/odin -maxdepth 4 -type f -name odin | head -n1)
-          chmod +x "$ODIN_BIN"
-          ODIN_DIR=$(dirname "$ODIN_BIN")
-          # Add Odin to PATH and set ODIN_ROOT so it locates its core/base/vendor libs.
-          echo "$ODIN_DIR" >> "$GITHUB_PATH"
-          echo "ODIN_ROOT=$ODIN_DIR" >> "$GITHUB_ENV"
-          "$ODIN_BIN" version
 
       - name: Native unit tests (odin test)
         run: make -C fixate-core test

@@ -1,0 +1,34 @@
+# CI image for Codeberg Forgejo Actions — everything the build needs, preinstalled,
+# so the workflow does no per-run apt/Odin/Node setup. Built locally on the self-hosted
+# runner and tagged `fixate-ci:latest`; the runner's force_pull defaults to false, so it
+# uses the local image without contacting a registry.
+#
+# Rebuild after bumping JDK/Odin/toolchain:
+#   docker build -t fixate-ci:latest -f ci/Containerfile ci/
+#
+# Bundles: JDK 21 + Maven, Node 20 (for the JS-based checkout/upload-artifact actions),
+# CMake + C toolchain, the Windows (mingw-w64) and Linux-arm64 cross toolchains, and Odin.
+FROM eclipse-temurin:21-jdk-jammy
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      git cmake make build-essential clang llvm curl unzip xz-utils ca-certificates gnupg maven \
+      gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 gcc-aarch64-linux-gnu \
+ && curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
+ && apt-get install -y --no-install-recommends nodejs \
+ && rm -rf /var/lib/apt/lists/*
+
+# Odin: latest prebuilt linux/amd64 release, flattened into /opt/odin.
+RUN set -eux; \
+    URL=$(curl -fsSL https://api.github.com/repos/odin-lang/Odin/releases/latest \
+      | grep -oE 'https://[^"]*odin-(ubuntu|linux)-amd64[^"]*\.(zip|tar\.gz)' | head -n1); \
+    mkdir -p /tmp/odin-dl /opt/odin; cd /tmp/odin-dl; curl -fsSL -o odin.pkg "$URL"; \
+    case "$URL" in *.zip) unzip -q odin.pkg ;; *.tar.gz) tar -xzf odin.pkg ;; esac; \
+    SRC=$(dirname "$(find /tmp/odin-dl -type f -name odin | head -n1)"); \
+    cp -a "$SRC/." /opt/odin/; rm -rf /tmp/odin-dl; \
+    chmod +x /opt/odin/odin; ln -sf /opt/odin/odin /usr/local/bin/odin
+
+ENV ODIN_ROOT=/opt/odin
+ENV PATH="/opt/odin:${PATH}"
+RUN odin version && node --version && mvn --version && x86_64-w64-mingw32-gcc --version | head -1 && aarch64-linux-gnu-gcc --version | head -1
