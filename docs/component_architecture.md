@@ -384,6 +384,7 @@ The accumulator state lives inline in `EngineInstance` (`agg_defs` / `agg_states
 |---|---|
 | `all` | `libfixate_core.so` (host) + `fixate_generator` |
 | `libfixate_core.so` | `odin build src -build-mode:shared -o:speed -no-bounds-check -disable-assert`, link `zlib-ng/build/libz.a` and `-lpthread` |
+| `libfixate_core_amd64.so` | Cross-compile for x86_64 Linux from a non-x86 host (skipped when the host is already x86_64; requires `x86_64-linux-gnu-gcc`) |
 | `libfixate_core_arm64.so` | Cross-compile for Linux ARM64 (requires `aarch64-linux-gnu-gcc`) |
 | `fixate_core.dll` | Cross-compile for Windows x64 (requires `x86_64-w64-mingw32-gcc`) |
 | `libfixate_core_darwin_amd64.dylib` | Cross-compile for macOS x86_64 (requires Darwin cross-compiler) |
@@ -392,7 +393,7 @@ The accumulator state lives inline in `EngineInstance` (`agg_defs` / `agg_states
 | `clean` | Remove all built artifacts |
 | `DEBUG=1` | Override to use `-o:none -debug` instead of speed flags |
 
-The zlib-ng repository is cloned with `--depth 1` and built via CMake with `-DZLIB_COMPAT=ON -DBUILD_TESTING=OFF`. Separate CMake build directories are used for each cross-compilation target.
+zlib-ng is a **git submodule** (`fixate-core/zlib-ng`, pinned in `.gitmodules`; the Makefile falls back to a `--depth 1` clone only if the submodule dir is empty) and is **statically linked** into the engine (the `.so` foreign-imports `zlib-ng/build/libz.a`, no dynamic `libz.so.1`). It is built via CMake with `-DZLIB_COMPAT=ON -DBUILD_TESTING=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_BUILD_TYPE=Release` — the PIC flag is what lets the static archive link into the shared object. Separate CMake build directories (`build`, `build-arm64`, `build-win64`) are used per target.
 
 ### Root Makefile
 
