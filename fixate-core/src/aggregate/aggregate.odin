@@ -155,7 +155,14 @@ agg_update_record :: proc(engine: ^eng.EngineInstance, record: []u8) {
                 state.acc_i64 += 1
             case .Sum:
                 state.seen = true
-                state.acc_i128 += val
+                // M5: detect i128 addition overflow. Spark returns NULL on decimal
+                // SUM overflow rather than wrapping. Two's-complement overflow occurs
+                // when the operands share a sign and the result's sign differs.
+                sum := state.acc_i128 + val
+                if (state.acc_i128 >= 0) == (val >= 0) && (sum >= 0) != (state.acc_i128 >= 0) {
+                    state.overflowed = true
+                }
+                state.acc_i128 = sum
             case .Min:
                 if !state.seen || val < state.acc_i128 {
                     state.seen = true
@@ -230,6 +237,9 @@ agg_emit_partial :: proc(engine: ^eng.EngineInstance) {
                 wr.row_writer_write_null(&row_wr, fi)
             } else if agg_is_integral(tc) {
                 wr.row_writer_write_long(&row_wr, fi, state.acc_i64)
+            } else if tc == .Decimal && state.overflowed {
+                // M5: decimal SUM overflowed the i128 accumulator → Spark returns NULL.
+                wr.row_writer_write_null(&row_wr, fi)
             } else if tc == .Decimal {
                 // Output precision = min(38, source_precision + 10), scale = source_scale.
                 out_prec := int(def.precision) + 10

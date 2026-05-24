@@ -4,7 +4,7 @@ A living log of identified bugs, behavioral gaps, and test-coverage gaps, with s
 
 **Status legend:** 🔴 open · 🟡 in progress · ✅ fixed (with regression test) · 🔵 by-design / accepted
 
-Last reviewed: 2026-05-24 (multi-agent correctness + test-coverage review).
+Last reviewed: 2026-05-24 (multi-agent correctness + test-coverage review; lower-priority follow-ups landed: M5, L7, native filter tests, M2 tz tokens; M6/L9/L10 documented).
 
 ---
 
@@ -24,8 +24,15 @@ Last reviewed: 2026-05-24 (multi-agent correctness + test-coverage review).
 | FIX-010 | LOW | native | `EngineConfig` had no size/offset `#assert`. Fixed: added `#assert(size_of == 64)` + `offset_of(compressed) == 6`. | ✅ (compile-time) |
 | FIX-011 | LOW | native | Date epoch-day `0` treated inconsistently under `zero_numerics_as_null`. Fixed: `check_date_filter` now nulls day 0 like the full-parse path. | ✅ |
 | FIX-012 | LOW | Scala | `NativeLibLoader` leaks temp `.so` (`deleteOnExit` never fires for long-lived executors) and prints to stdout instead of the logger. | 🔴 |
-| FIX-013 | LOW | concurrency | `destroyNativeEngine` runs after a `join(5000)` *timeout*, not a guaranteed thread exit — a slow `fixate_signal_eof` could race `fixate_destroy` on a freed handle. | 🔴 |
+| FIX-013 | LOW | concurrency | `destroyNativeEngine` runs after a `join(5000)` *timeout*, not a guaranteed thread exit — a slow `fixate_signal_eof` could race `fixate_destroy` on a freed handle. Fixed: `close()` skips `arena.close()`/`destroy` when the background reader is still alive after `stop()`'s join (leak instead of use-after-free); added `FixateBackgroundReader.isAlive`. | ✅ (guarded in `FixatePartitionReader.close`) |
 | FIX-014 | MED | aggregate semantics | The aggregate accumulator fast-path treats a malformed field as null (PERMISSIVE-like) and never drops a record, so it cannot honor DROPMALFORMED's row-drop semantics. Resolved by **declining aggregate pushdown when `mode == DROPMALFORMED`** (Spark does the full parse + drop + aggregate). FAILFAST/PERMISSIVE push normally. | ✅ (`AggregatePushdownEdgeSpec` TEST-012) |
+| FIX-015 (NaN) | HIGH | Scala filter | A NaN / ±Infinity Double/Float filter literal was reported as pushed, but the native comparator uses raw IEEE compares (`NaN != NaN`), diverging from Spark's NaN ordering → silent wrong rows. Fixed: `buildDoubleVal` returns `None` for non-finite literals so the filter falls back to Spark. | ✅ (`FilterPushdownEdgeSpec` NaN-not-pushed / finite-pushed) |
+| M3 | MED | build | Cross-compile Makefile targets depended only on `src/*.odin`, so subpackage changes didn't rebuild the arm64/windows/macOS libs → stale JAR natives. Fixed: added `src/*/*.odin` to the cross targets. | ✅ (build; commit `e9723d5`) |
+| M5 | MED | native aggregate | Decimal SUM `state.acc_i128 += val` wrapped silently on i128 overflow; Spark returns NULL on decimal SUM overflow. Fixed: checked add (sign-compare) sets `AggState.overflowed`, and `agg_emit_partial` writes NULL for an overflowed decimal SUM. | ✅ (main_test `test_agg_sum_decimal_overflow` / `_negative` / `_no_overflow`) |
+| L7 | LOW | native datetime | A fractional-seconds `S`-run of ≥10 digits overflowed the i32 used to read it before scaling to micros. Fixed: read at most the first 6 digits into the i32 value and consume (ignore) the rest, so a long `S...` run can't overflow. | ✅ (datetime_test `test_parse_timestamp_long_fraction`) |
+| M6 | MED | aggregate semantics | **Known limitation (by-design, documented).** Pushed aggregates in **FAILFAST** mode do NOT throw on a malformed record — the accumulator treats a malformed/unparseable field as null (PERMISSIVE-like) and folds the row, unlike the full-parse FAILFAST path which raises. So a query that would fail under a non-pushed FAILFAST scan may instead silently produce an aggregate over the well-formed subset. (DROPMALFORMED already declines pushdown, see FIX-014; FAILFAST still pushes.) A future fix would have the native agg path flag `error_flagged` on a parse failure under FAILFAST. | 🔵 |
+| L10 | LOW | Scala filter | **Known limitation.** `epochDaysOf` for a `java.sql.Date` filter literal converts via `Date.toLocalDate`, which uses the JVM **default timezone** — an off-by-one epoch-day risk in a non-UTC JVM. In practice Spark 3.x passes a `LocalDate` (tz-independent) for Date literals, so the `java.sql.Date` branch rarely fires. | 🔵 |
+| L9 | LOW | native | **Note (dead code, leave for now).** `row_writer_clear_null` is unused and safe to remove later. NB: do **not** remove `fixate_wait_for_space` — it is bound by `NativeLibLoader` and removing it breaks the FFI load. | 🔵 |
 
 ## Behavioral gaps / enhancements
 
@@ -50,7 +57,7 @@ Highest-value missing tests identified in the coverage audit. Each should land a
 | TEST-004 | HIGH | filter | Date filter integer-epoch fallback (empty `format`); Scala plan assertion | 🟡 |
 | TEST-005 | HIGH | ring buffer | RB1 wrap-around with a record straddling the capacity boundary | 🟡 |
 | TEST-006 | HIGH | writer | Null-bitset write-exactly-once regression (alternating null/non-null fixed-width row) | 🟡 |
-| TEST-007 | MED | filter | Op matrix (`=`/`<`/`<=`/`>`/`>=`) per type; explicit Timestamp/Float/Decimal/nested → Spark fallback assertions | 🟡 |
+| TEST-007 | MED | filter | Op matrix (`=`/`<`/`<=`/`>`/`>=`) per type; explicit Timestamp/Float/Decimal/nested → Spark fallback assertions. Native comparator unit tests added (Float f32-narrowing, Decimal i128 p>18, null/OOB short-circuit, Boolean EqualTo-only). | 🟡 (native: main_test `test_filter_*`) |
 | TEST-008 | MED | aggregate | SUM/MIN/MAX over Byte/Short/Long; COUNT(col) over String; Date/Timestamp integer-epoch fallback; null_guard parity; zero-as-null × MIN | 🟡 |
 | TEST-009 | MED | decimal | i128 BigInteger sign-extension edge (large positive with high bit set; large negative); decimal SUM with p+10 > 18 (large emit path) | 🟡 |
 | TEST-010 | MED | SIMD | char_search delimiter exactly at vector boundary (15/16, 31/32, 63/64) and in the scalar tail | 🟡 |

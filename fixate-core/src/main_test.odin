@@ -15,6 +15,7 @@ import eng "./engine"
 import wr "./writer"
 import ag "./aggregate"
 import dt "./datetime"
+import ps "./parser"
 
 @test
 test_unsafe_row_encoding :: proc(t: ^testing.T) {
@@ -631,6 +632,89 @@ test_agg_sum_decimal_small :: proc(t: ^testing.T) {
     null_bitset_size := (1 + 63) / 64 * 8
     slot_ptr := transmute(^i64)&row[null_bitset_size]
     testing.expect(t, slot_ptr^ == 1384, fmt.tprintf("Emitted SUM(decimal) = %d, want 1384", slot_ptr^))
+}
+
+// ---------------------------------------------------------------------------
+// M5: SUM(decimal) i128 overflow → the aggregate emits NULL (Spark returns NULL
+// on decimal SUM overflow rather than wrapping the accumulator silently).
+// ---------------------------------------------------------------------------
+@test
+test_agg_sum_decimal_overflow :: proc(t: ^testing.T) {
+    // precision=38, scale=0: each "999…9" (38 nines) ≈ 9.99e37 unscaled.
+    // i128 max ≈ 1.70e38; summing two such values (≈2.00e38) overflows i128.
+    // Output precision = 38+10 capped at 38 (>18 → large emit path).
+    nines38 := "99999999999999999999999999999999999999" // 38 digits
+    defs := []eng.FixateAggDef{
+        { op = 1, type_code = u8(bp.FieldType.Decimal), precision = 38, scale = 0,
+          src_offset = 0, src_length = u32(len(nines38)) },
+    }
+    engine_inst, arena_buf := make_agg_engine(defs)
+    defer delete(arena_buf)
+
+    ag.agg_update_record(engine_inst, transmute([]u8)string(nines38))
+    ag.agg_update_record(engine_inst, transmute([]u8)string(nines38))
+    ag.agg_update_record(engine_inst, transmute([]u8)string(nines38))
+
+    testing.expect(t, engine_inst.agg_states[0].seen, "seen should be true (non-null values folded)")
+    testing.expect(t, engine_inst.agg_states[0].overflowed,
+        "i128 SUM should be flagged overflowed after summing 38-nine values")
+
+    // Emit: the single decimal SUM field must be NULL (bit 0 of the null bitset set).
+    ag.agg_emit_partial(engine_inst)
+    row := engine_inst.row_buffer
+    null_word := (transmute(^u64)&row[0])^
+    testing.expect(t, (null_word >> 0) & 1 == 1,
+        "SUM(decimal) field should be NULL when the i128 accumulator overflowed")
+}
+
+// M5 (negative-direction): overflow on the negative side is also detected.
+@test
+test_agg_sum_decimal_overflow_negative :: proc(t: ^testing.T) {
+    neg_nines38 := "-99999999999999999999999999999999999999" // 38 digits, negative
+    defs := []eng.FixateAggDef{
+        { op = 1, type_code = u8(bp.FieldType.Decimal), precision = 38, scale = 0,
+          src_offset = 0, src_length = u32(len(neg_nines38)) },
+    }
+    engine_inst, arena_buf := make_agg_engine(defs)
+    defer delete(arena_buf)
+
+    ag.agg_update_record(engine_inst, transmute([]u8)string(neg_nines38))
+    ag.agg_update_record(engine_inst, transmute([]u8)string(neg_nines38))
+    ag.agg_update_record(engine_inst, transmute([]u8)string(neg_nines38))
+
+    testing.expect(t, engine_inst.agg_states[0].overflowed,
+        "negative i128 SUM should be flagged overflowed")
+
+    ag.agg_emit_partial(engine_inst)
+    row := engine_inst.row_buffer
+    null_word := (transmute(^u64)&row[0])^
+    testing.expect(t, (null_word >> 0) & 1 == 1,
+        "SUM(decimal) field should be NULL on negative i128 overflow")
+}
+
+// M5 (no false positive): a SUM that does NOT overflow must still emit its value.
+@test
+test_agg_sum_decimal_no_overflow :: proc(t: ^testing.T) {
+    // precision=20 (>18, large emit path), scale=0, modest values → no overflow.
+    defs := []eng.FixateAggDef{
+        { op = 1, type_code = u8(bp.FieldType.Decimal), precision = 20, scale = 0,
+          src_offset = 0, src_length = 5 },
+    }
+    engine_inst, arena_buf := make_agg_engine(defs)
+    defer delete(arena_buf)
+
+    ag.agg_update_record(engine_inst, transmute([]u8)string("  100"))
+    ag.agg_update_record(engine_inst, transmute([]u8)string("  200"))
+    ag.agg_update_record(engine_inst, transmute([]u8)string("  300"))
+
+    testing.expect(t, !engine_inst.agg_states[0].overflowed, "no overflow expected for modest sum")
+    testing.expect(t, engine_inst.agg_states[0].acc_i128 == 600,
+        fmt.tprintf("SUM(decimal) acc expected 600, got %d", engine_inst.agg_states[0].acc_i128))
+
+    ag.agg_emit_partial(engine_inst)
+    row := engine_inst.row_buffer
+    null_word := (transmute(^u64)&row[0])^
+    testing.expect(t, (null_word >> 0) & 1 == 0, "non-overflowing SUM(decimal) should NOT be null")
 }
 
 // ---------------------------------------------------------------------------
@@ -1251,4 +1335,182 @@ test_parse_f64_fast_special :: proc(t: ^testing.T) {
         "-", "+", "", ".", "-.", "+.",
     }
     for s in specials do check(t, s)
+}
+
+// ---------------------------------------------------------------------------
+// Native filter-evaluation tests (test-coverage H1/H2). The filter comparators
+// live in parser/record_parser.odin and only need an engine for its dispatch
+// table + config (zero_numerics_as_null, null guard). make_filter_engine builds
+// a minimal one (agg_mode off so the filter path mirrors normal parsing).
+// ---------------------------------------------------------------------------
+make_filter_engine :: proc() -> (engine_inst: ^eng.EngineInstance, arena_buf: []u8) {
+    arena_buf = make([]u8, 1024*1024)
+    temp_arena: mem.Arena
+    mem.arena_init(&temp_arena, arena_buf)
+    allocator := mem.arena_allocator(&temp_arena)
+
+    engine_inst, _ = new(eng.EngineInstance, allocator)
+    engine_inst.arena = temp_arena
+    engine_inst.allocator = allocator
+
+    engine_inst.config.blank_as_null = true
+    engine_inst.config.null_guard_len = 0
+    engine_inst.config.null_guard = nil
+    engine_inst.config.decimal_rounding_mode = .HalfUp
+
+    engine_inst.dispatch = eng.Dispatch{
+        char_search   = sh.char_search_select(),
+        parse_long    = wr.parse_long_fast,
+        parse_f64     = wr.parse_f64_fast,
+        parse_decimal = dec.parse_decimal_fast,
+    }
+    return engine_inst, arena_buf
+}
+
+// H1/H2: check_double_filter — Float columns narrow both the field and the
+// comparand to f32 precision before comparing.
+@test
+test_filter_double_and_float :: proc(t: ^testing.T) {
+    engine_inst, arena_buf := make_filter_engine()
+    defer delete(arena_buf)
+
+    // Double column, EqualTo 1.5. Comparand carried as the f64 bit pattern in val_long.
+    {
+        f := bp.FilterDefinition{
+            type_code = .Double, op = .EqualTo,
+            val_long  = transmute(i64)f64(1.5),
+            src_offset = 0, src_length = 5,
+        }
+        rec := transmute([]u8)string("1.500")
+        testing.expect(t, ps.check_single_filter(engine_inst, rec, &f),
+            "Double EqualTo 1.5 vs '1.500' should pass")
+        f.op = .LessThan
+        testing.expect(t, !ps.check_single_filter(engine_inst, rec, &f),
+            "Double LessThan 1.5 vs '1.500' should fail")
+        f.op = .GreaterThan
+        rec2 := transmute([]u8)string("2.000")
+        testing.expect(t, ps.check_single_filter(engine_inst, rec2, &f),
+            "Double GreaterThan 1.5 vs '2.000' should pass")
+    }
+
+    // Float column: the f32-narrowing is observable. 0.1 has no exact f32 value;
+    // comparand is stored as f64(f32(0.1)) on the Scala side, and the field is
+    // narrowed to f32 here, so an exact-equality match holds across the narrowing.
+    {
+        narrowed := f64(f32(0.1))
+        f := bp.FilterDefinition{
+            type_code = .Float, op = .EqualTo,
+            val_long  = transmute(i64)narrowed,
+            src_offset = 0, src_length = 3,
+        }
+        rec := transmute([]u8)string("0.1")
+        testing.expect(t, ps.check_single_filter(engine_inst, rec, &f),
+            "Float EqualTo: f32-narrowed field should equal f32-narrowed comparand")
+
+        // Sanity: comparing the same input WITHOUT narrowing (as if Double) would
+        // differ from the f32 comparand — proving the narrowing actually fires.
+        full := f64(0.1)
+        testing.expect(t, full != narrowed, "f64(0.1) and f64(f32(0.1)) must differ (test premise)")
+    }
+
+    // A non-parseable Float field excludes the record.
+    {
+        f := bp.FilterDefinition{
+            type_code = .Float, op = .EqualTo,
+            val_long  = transmute(i64)f64(1.0),
+            src_offset = 0, src_length = 3,
+        }
+        rec := transmute([]u8)string("abc")
+        testing.expect(t, !ps.check_single_filter(engine_inst, rec, &f),
+            "unparseable Float field should fail the filter")
+    }
+}
+
+// H1/H2: check_decimal_filter with precision > 18 (i128 comparison path). Both
+// the field and the literal (carried as a string in val_str) are parsed to the
+// same unscaled precision/scale, so the i128 comparison is exact.
+@test
+test_filter_decimal_i128 :: proc(t: ^testing.T) {
+    engine_inst, arena_buf := make_filter_engine()
+    defer delete(arena_buf)
+
+    // precision=25, scale=4 (>18 → i128 unscaled). Literal "100.0000" → 1000000.
+    lit := transmute([]u8)string("100.0000")
+    f := bp.FilterDefinition{
+        type_code = .Decimal, op = .GreaterThan,
+        precision = 25, scale = 4,
+        val_str_ptr = raw_data(lit), val_str_len = i32(len(lit)),
+        src_offset = 0, src_length = 8,
+    }
+    // 200.0000 > 100.0000 → pass.
+    testing.expect(t, ps.check_single_filter(engine_inst, transmute([]u8)string("200.0000"), &f),
+        "Decimal i128 GreaterThan: 200 > 100 should pass")
+    // 050.0000 > 100.0000 → fail.
+    testing.expect(t, !ps.check_single_filter(engine_inst, transmute([]u8)string("050.0000"), &f),
+        "Decimal i128 GreaterThan: 50 > 100 should fail")
+
+    // EqualTo with a large value that exceeds i64 range (proves the i128 path).
+    big := transmute([]u8)string("123456789012345.6789") // unscaled 1234567890123456789 (> i32, ~i64)
+    f.op = .EqualTo
+    f.val_str_ptr = raw_data(big)
+    f.val_str_len = i32(len(big))
+    f.src_length = u32(len(big))
+    testing.expect(t, ps.check_single_filter(engine_inst, transmute([]u8)string("123456789012345.6789"), &f),
+        "Decimal i128 EqualTo on a large value should pass")
+    testing.expect(t, !ps.check_single_filter(engine_inst, transmute([]u8)string("123456789012345.6788"), &f),
+        "Decimal i128 EqualTo: off-by-one unscaled should fail")
+}
+
+// H1/H2: check_single_filter null / out-of-bounds short-circuit.
+@test
+test_filter_null_and_oob :: proc(t: ^testing.T) {
+    engine_inst, arena_buf := make_filter_engine()
+    defer delete(arena_buf)
+
+    f := bp.FilterDefinition{
+        type_code = .Int, op = .EqualTo, val_int = 42,
+        src_offset = 0, src_length = 5,
+    }
+    // Out-of-bounds: src window extends past the record → excluded.
+    testing.expect(t, !ps.check_single_filter(engine_inst, transmute([]u8)string("12"), &f),
+        "out-of-bounds field window should exclude the record")
+    // Null field (blank, blank_as_null=true) → excluded even though it'd "parse".
+    testing.expect(t, !ps.check_single_filter(engine_inst, transmute([]u8)string("     "), &f),
+        "null (blank) field should exclude the record")
+    // A matching non-null value passes.
+    testing.expect(t, ps.check_single_filter(engine_inst, transmute([]u8)string("   42"), &f),
+        "Int EqualTo 42 vs '   42' should pass")
+
+    // zero-as-null: a parsed 0 is treated as null and fails.
+    engine_inst.config.zero_numerics_as_null = true
+    f.val_int = 0
+    testing.expect(t, !ps.check_single_filter(engine_inst, transmute([]u8)string("    0"), &f),
+        "zero-as-null: a 0 Int field should be treated as null and excluded")
+}
+
+// H1/H2: check_bool_filter — only EqualTo is pushed for booleans; ordering ops
+// pass through (record kept).
+@test
+test_filter_boolean_equalto_only :: proc(t: ^testing.T) {
+    engine_inst, arena_buf := make_filter_engine()
+    defer delete(arena_buf)
+
+    f := bp.FilterDefinition{
+        type_code = .Boolean, op = .EqualTo, val_int = 1, // target = true
+        src_offset = 0, src_length = 5,
+    }
+    testing.expect(t, ps.check_single_filter(engine_inst, transmute([]u8)string("true "), &f),
+        "Boolean EqualTo true vs 'true' should pass")
+    testing.expect(t, !ps.check_single_filter(engine_inst, transmute([]u8)string("false"), &f),
+        "Boolean EqualTo true vs 'false' should fail")
+
+    f.val_int = 0 // target = false
+    testing.expect(t, ps.check_single_filter(engine_inst, transmute([]u8)string("false"), &f),
+        "Boolean EqualTo false vs 'false' should pass")
+
+    // A non-EqualTo op on a Boolean passes through (kept), regardless of value.
+    f.op = .LessThan
+    f.val_int = 1
+    testing.expect(t, ps.check_single_filter(engine_inst, transmute([]u8)string("false"), &f),
+        "Boolean LessThan (not pushed) should pass through / keep the record")
 }

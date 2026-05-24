@@ -238,19 +238,27 @@ interpret_pattern :: proc(s: []u8, format: []u8) -> (parts: DateTimeParts, ok: b
                 fi += 1
                 run += 1
             }
-            // Read exactly `run` fractional digits (cap meaningful precision at 6).
-            v, k := read_digits(s, &si, run, run)
+            // L7: a long `S...` run (≥10 digits) would overflow the i32 used to
+            // read the value before scaling. We only need the first 6 fractional
+            // digits (microsecond precision); read the value into an i32 from at
+            // most 6 leading digits, then CONSUME (but ignore) any remaining
+            // required digits so the input still has to supply exactly `run` of them.
+            //   `keep` = digits that contribute to the value (≤6, never overflows i32)
+            //   `skip` = trailing fractional digits consumed but discarded
+            keep := run
+            if keep > 6 do keep = 6
+            v, k := read_digits(s, &si, keep, keep)
             if !k do return p, false
-            // Scale the `run`-digit value to a 6-digit microsecond value.
+            // Consume the remaining (run - keep) fractional digits; they must be
+            // present and decimal, but do not affect the microsecond value.
+            if run > keep {
+                _, k2 := read_digits(s, &si, run - keep, run - keep)
+                if !k2 do return p, false
+            }
+            // Scale the `keep`-digit value (1..6 digits) up to a 6-digit micro value.
             scaled := v
-            if run < 6 {
-                for i := run; i < 6; i += 1 {
-                    scaled *= 10
-                }
-            } else if run > 6 {
-                for i := 6; i < run; i += 1 {
-                    scaled /= 10
-                }
+            for i := keep; i < 6; i += 1 {
+                scaled *= 10
             }
             p.micros = scaled
 

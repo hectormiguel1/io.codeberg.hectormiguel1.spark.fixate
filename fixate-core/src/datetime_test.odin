@@ -254,6 +254,38 @@ test_parse_timestamp_millis :: proc(t: ^testing.T) {
     testing.expect(t, micros == 123_000, fmt.tprintf("0.123s → expected 123000, got %d", micros))
 }
 
+// L7: a fractional-seconds run of ≥10 `S` would overflow the i32 accumulator
+// before scaling. With the cap, only the first 6 digits contribute (micros) and
+// the remaining digits are consumed but ignored — no overflow, no wrap.
+@test
+test_parse_timestamp_long_fraction :: proc(t: ^testing.T) {
+    // 12 fractional digits: "123456789012". Pre-cap this overflows i32
+    // (123456789012 > 2^31). Post-cap: keep "123456" → 123456 micros.
+    micros, ok := dt.parse_timestamp(
+        transmute([]u8)string("1970-01-01 00:00:00.123456789012"),
+        transmute([]u8)string("yyyy-MM-dd HH:mm:ss.SSSSSSSSSSSS"),  // 12 S's
+    )
+    testing.expect(t, ok, "parse_timestamp 12-digit fraction should succeed")
+    testing.expect(t, micros == 123_456,
+        fmt.tprintf("12-digit fraction → expected 123456 micros (first 6 digits), got %d", micros))
+
+    // 9 fractional digits (nanos): "123456789" → 123456 micros (first 6).
+    micros, ok = dt.parse_timestamp(
+        transmute([]u8)string("1970-01-01 00:00:00.123456789"),
+        transmute([]u8)string("yyyy-MM-dd HH:mm:ss.SSSSSSSSS"),  // 9 S's
+    )
+    testing.expect(t, ok, "parse_timestamp 9-digit fraction should succeed")
+    testing.expect(t, micros == 123_456,
+        fmt.tprintf("9-digit fraction → expected 123456 micros, got %d", micros))
+
+    // The full run of digits must still be present: 12 S's but only 6 digits → fail.
+    _, ok = dt.parse_timestamp(
+        transmute([]u8)string("1970-01-01 00:00:00.123456"),
+        transmute([]u8)string("yyyy-MM-dd HH:mm:ss.SSSSSSSSSSSS"),  // 12 S's
+    )
+    testing.expect(t, !ok, "12 S's with only 6 supplied digits should fail (input not fully matched)")
+}
+
 @test
 test_parse_timestamp_iso_t :: proc(t: ^testing.T) {
     // 1970-01-01T00:00:00 → 0 micros

@@ -115,6 +115,9 @@ AggState :: struct {
     acc_f64:  f64,
     // True once a non-null value has been seen (governs null output for SUM/MIN/MAX).
     seen:     bool,
+    // True once an i128 SUM addition overflowed; the aggregate then emits NULL
+    // (Spark returns NULL on decimal SUM overflow rather than wrapping silently).
+    overflowed: bool,
 }
 
 // Kernel proc types. The concrete implementation (scalar or SIMD/SWAR) is resolved ONCE
