@@ -1,0 +1,4 @@
+[submodule "fixate-core/zlib-ng"]
+	path = fixate-core/zlib-ng
+	url = https://github.com/zlib-ng/zlib-ng.git
+	ignore = dirty

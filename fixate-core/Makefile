@@ -18,7 +18,9 @@ all: libfixate_core.so fixate_generator
 zlib-ng: $(ZLIB_STATIC)
 
 $(ZLIB_STATIC):
-	@if [ ! -d "$(ZLIB_DIR)" ]; then \
+	@if [ ! -f "$(ZLIB_DIR)/CMakeLists.txt" ]; then \
+		echo "zlib-ng source missing — cloning..."; \
+		rm -rf $(ZLIB_DIR); \
 		git clone --depth 1 https://github.com/zlib-ng/zlib-ng.git $(ZLIB_DIR); \
 	fi
 	mkdir -p $(ZLIB_DIR)/build

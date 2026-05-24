@@ -14,5 +14,4 @@ out/
 *.dylib
 *.o
 *.obj
-fixate-core/zlib-ng/
 fixate-spark/src/main/resources/natives/

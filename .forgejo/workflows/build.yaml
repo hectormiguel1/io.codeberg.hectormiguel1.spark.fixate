@@ -29,8 +29,10 @@ jobs:
     container:
       image: fixate-ci:latest        # built locally on the runner from ci/Containerfile
     steps:
-      - name: Checkout
+      - name: Checkout (with zlib-ng submodule)
         uses: https://github.com/actions/checkout@v4
+        with:
+          submodules: recursive
 
       - name: Native unit tests (odin test)
         run: make -C fixate-core test
