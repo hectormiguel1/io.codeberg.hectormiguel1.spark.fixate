@@ -3,7 +3,8 @@
 #   2. Build native engine (host linux_x64) + cross-compile Windows x64 + Linux ARM64,
 #      copying each into the JAR's resources/natives/<platform>/ tree.
 #   3. Scala test suite + package the JAR (bundles linux_x64 + linux_arm64 + windows_x64).
-#   4. Upload the JAR as an artifact.
+#   4. Upload the JAR as a build artifact (every run).
+#   5. On master pushes only: publish the JAR to a rolling "latest" release.
 #
 # All build dependencies (JDK 21, Maven, Node, CMake, mingw + aarch64 cross toolchains,
 # Odin) are baked into the `fixate-ci` image (see ci/Containerfile), built locally on the
@@ -28,17 +29,46 @@ jobs:
     runs-on: docker
     container:
       image: fixate-ci:latest        # built locally on the runner from ci/Containerfile
+      volumes:
+        - /var/lib/fixate-cache:/cache   # persistent host cache (zlib-ng builds, keyed by submodule SHA)
+    permissions:
+      contents: write   # publish the rolling 'latest' release on master pushes
     steps:
       - name: Checkout (with zlib-ng submodule)
         uses: https://github.com/actions/checkout@v4
         with:
           submodules: recursive
 
+      - name: Restore zlib-ng build cache (keyed by submodule commit)
+        run: |
+          set -eu
+          SHA=$(git -C fixate-core/zlib-ng rev-parse HEAD)
+          echo "ZLIBNG_SHA=$SHA" >> "$GITHUB_ENV"
+          CACHE="/cache/zlib-ng/$SHA"
+          if [ -f "$CACHE/build/libz.a" ]; then
+            echo "zlib-ng cache HIT ($SHA) — restoring prebuilt libraries"
+            cp -r "$CACHE"/build* fixate-core/zlib-ng/
+          else
+            echo "zlib-ng cache MISS ($SHA) — building from source this run"
+          fi
+
       - name: Native unit tests (odin test)
         run: make -C fixate-core test
 
       - name: Build native engine (host + cross-compile Windows x64 / Linux ARM64)
         run: make build-native
+
+      - name: Save zlib-ng build cache (on miss)
+        run: |
+          set -eu
+          CACHE="/cache/zlib-ng/${ZLIBNG_SHA}"
+          if [ ! -f "$CACHE/build/libz.a" ]; then
+            mkdir -p "$CACHE"
+            for d in build build-arm64 build-win64; do
+              [ -d "fixate-core/zlib-ng/$d" ] && cp -r "fixate-core/zlib-ng/$d" "$CACHE/" || true
+            done
+            echo "saved zlib-ng cache for ${ZLIBNG_SHA}"
+          fi
 
       - name: Scala tests + package JAR (bundles all built native libraries)
         run: mvn -B -ntp -f fixate-spark/pom.xml package
@@ -52,3 +82,25 @@ jobs:
           name: fixate-spark-jar
           path: fixate-spark/target/*.jar
           if-no-files-found: error
+
+      # --- master only: publish the JAR to a rolling "latest" release ---
+      - name: Stage JAR for release (master only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+        run: |
+          mkdir -p release && cp fixate-spark/target/*.jar release/
+          ls -l release
+
+      - name: Publish rolling 'latest' release (master only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+        uses: https://code.forgejo.org/actions/forgejo-release@v2.12.0
+        with:
+          direction: upload
+          url: https://codeberg.org
+          repo: ${{ github.repository }}
+          tag: latest
+          sha: ${{ github.sha }}
+          release-dir: release
+          token: ${{ secrets.GITHUB_TOKEN }}
+          override: true        # replace the previous 'latest' assets each master build
+          prerelease: true      # it's a rolling dev build, not a tagged stable release
+          release-notes: "Rolling build from master @ ${{ github.sha }}"

@@ -3,11 +3,13 @@
 # runner and tagged `fixate-ci:latest`; the runner's force_pull defaults to false, so it
 # uses the local image without contacting a registry.
 #
-# Rebuild after bumping JDK/Odin/toolchain:
-#   docker build -t fixate-ci:latest -f ci/Containerfile ci/
+# Rebuild after bumping JDK/Odin/toolchain OR the pom's dependencies:
+#   cp fixate-spark/pom.xml ci/pom.xml && docker build -t fixate-ci:latest -f ci/Containerfile ci/
 #
-# Bundles: JDK 21 + Maven, Node 20 (for the JS-based checkout/upload-artifact actions),
-# CMake + C toolchain, the Windows (mingw-w64) and Linux-arm64 cross toolchains, and Odin.
+# Bundles: JDK 21 + Maven, Node 20 (for the JS checkout/upload-artifact actions), CMake +
+# C toolchain, the Windows (mingw-w64) and Linux-arm64 cross toolchains, Odin, and a
+# pre-warmed Maven repo (~/.m2) so Spark/Scala/plugin deps resolve offline at run time.
+# (zlib-ng is NOT baked here — the workflow caches its build keyed by the submodule commit.)
 FROM eclipse-temurin:21-jdk-jammy
 
 ENV DEBIAN_FRONTEND=noninteractive
@@ -31,4 +33,13 @@ RUN set -eux; \
 
 ENV ODIN_ROOT=/opt/odin
 ENV PATH="/opt/odin:${PATH}"
-RUN odin version && node --version && mvn --version && x86_64-w64-mingw32-gcc --version | head -1 && aarch64-linux-gnu-gcc --version | head -1
+RUN odin version && node --version && mvn --version | head -1 \
+ && x86_64-w64-mingw32-gcc --version | head -1 && aarch64-linux-gnu-gcc --version | head -1
+
+# Pre-warm the Maven repo (~/.m2): resolve Spark/Scala/plugin deps at image-build time so
+# CI runs go offline. Re-warmed only when ci/pom.xml changes (Docker layer cache). The pom
+# is a copy of fixate-spark/pom.xml; keep it in sync (the rebuild command above does this).
+COPY pom.xml /tmp/warm/pom.xml
+RUN cd /tmp/warm \
+ && (mvn -B -ntp dependency:go-offline -Dmaven.test.skip=true || true) \
+ && rm -rf /tmp/warm
