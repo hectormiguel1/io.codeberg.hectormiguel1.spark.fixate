@@ -108,5 +108,7 @@ jobs:
           tag: ${{ env.REL_TAG }}
           sha: ${{ github.sha }}
           release-dir: release
-          token: ${{ secrets.GITHUB_TOKEN }}
+          # Codeberg's automatic token can't create releases via the API (404). Use a PAT
+          # secret with write:repository scope — add it under repo Settings → Actions → Secrets.
+          token: ${{ secrets.RELEASE_TOKEN }}
           release-notes: "Automated build ${{ env.REL_TAG }} from master @ ${{ github.sha }}"

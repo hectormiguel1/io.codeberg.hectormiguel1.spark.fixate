@@ -591,7 +591,7 @@ fixate_wait_for_data :: proc "c" (engine_ptr: rawptr) {
 
 // fixate_set_aggregates configures aggregate mode on an already-initialized engine.
 // Must be called AFTER fixate_initialize and BEFORE the first fixate_next_rows call.
-// agg_defs points to an array of agg_count FixateAggDef (each exactly 32 bytes).
+// agg_defs points to an array of agg_count FixateAggDef (each exactly 48 bytes).
 // When agg_count == 0 the call is a no-op and agg_mode remains false.
 @(export)
 fixate_set_aggregates :: proc "c" (engine_ptr: rawptr, agg_count: i32, agg_defs: rawptr) {

@@ -470,7 +470,7 @@ All option names support both snake_case (canonical) and camelCase (legacy, depr
 
 | Option | Default | Description |
 |---|---|---|
-| `compression` | `none` | Input format: `none` (aliases `uncompressed`/`plain`/`plaintext`) reads plaintext; `gzip` (alias `gz`) inflates gzip/zlib natively. Any other value throws. A declared value that contradicts the file's magic bytes fails fast. |
+| `compression` | `none` | Input format: `none` (aliases `uncompressed`/`plain`/`plaintext`, or empty string) reads plaintext; `gzip` (alias `gz`) inflates gzip/zlib natively. Any other value throws. A declared value that contradicts the file's magic bytes fails fast. |
 | `mode` | `FAILFAST` | Parse error mode: `FAILFAST`, `PERMISSIVE`, or `DROPMALFORMED`. |
 | `blank_as_null` | `true` | Treat whitespace-only fields as null. |
 | `zero_numerics_as_null` | `false` | Treat any numeric field whose parsed value is exactly 0 as null. |

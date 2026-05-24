@@ -205,4 +205,46 @@ class FilterPushdownEdgeSpec extends FixateTestBase {
     rows.length shouldBe 1
     rows(0).getString(0) shouldBe "A"
   }
+
+  // ---- FIX: NaN/Infinity Double literals must NOT be pushed (native uses raw IEEE compares) ----
+
+  test("FIX: a NaN Double-filter literal is not pushed (falls back to Spark); finite is pushed") {
+    val path = writeGzipFile("nan_filter.gz", "002.5\n004.5\n")
+    val schema = new StructType().add("d", DoubleType, false, new MetadataBuilder().putLong("length", 5).build())
+    def read() = spark.read.format(FORMAT).option("compression", "gzip").schema(schema).load(path)
+    // NaN/±Infinity: native NaN==NaN is false, diverging from Spark — must stay in Spark.
+    planOf(read().filter(col("d") === lit(Double.NaN)))      should not include ("PushedFilters")
+    planOf(read().filter(col("d") > lit(Double.NegativeInfinity))) should not include ("PushedFilters")
+    // A finite literal IS pushed and correct.
+    val df = read().filter(col("d") > lit(3.0d))
+    planOf(df) should include("PushedFilters")
+    df.collect().map(_.getDouble(0)).toSeq shouldBe Seq(4.5d)
+  }
+
+  // ---- TEST-H2: Decimal filter on the i128 path (precision > 18) ----
+
+  test("Decimal(20,4) filter (i128 parse path) is pushed and correct across ops") {
+    // val(12): 10.5000 / 20.5000 / 30.5000 in a precision-20 column → native i128 decimal path.
+    val content = "0000010.5000\n0000020.5000\n0000030.5000\n"
+    val path = writeGzipFile("dec_i128_filter.gz", content)
+    val schema = new StructType().add("val", DecimalType(20, 4), false, new MetadataBuilder().putLong("length", 12).build())
+    def read() = spark.read.format(FORMAT).option("compression", "gzip").schema(schema).load(path)
+    def vals(df: org.apache.spark.sql.DataFrame) = df.collect().map(_.getDecimal(0).doubleValue).sorted.toSeq
+
+    val ge = read().filter(col("val") >= new java.math.BigDecimal("20.5000"))
+    planOf(ge) should include("PushedFilters")
+    vals(ge) shouldBe Seq(20.5, 30.5)
+    vals(read().filter(col("val") === new java.math.BigDecimal("20.5000"))) shouldBe Seq(20.5)
+    vals(read().filter(col("val") < new java.math.BigDecimal("20.5000"))) shouldBe Seq(10.5)
+  }
+
+  // ---- TEST-H3: the bundled linux_x64 .so statically links zlib-ng (no libz.so dependency) ----
+
+  test("static zlib-ng: the linux_x64 native lib has no dynamic libz dependency") {
+    val so = new java.io.File("src/main/resources/natives/linux_x64/libfixate_core.so")
+    assume(System.getProperty("os.name").toLowerCase.contains("linux") && so.exists())
+    val out = try scala.sys.process.Process(Seq("ldd", so.getAbsolutePath)).!! catch { case _: Throwable => "" }
+    assume(out.nonEmpty) // ldd available
+    out should not include ("libz.so")
+  }
 }
