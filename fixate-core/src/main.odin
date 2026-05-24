@@ -15,6 +15,15 @@ import wr "./writer"
 import ps "./parser"
 import ag "./aggregate"
 
+// C-ABI boundary (@(export) proc "c"). Computes the total number of bytes the Scala
+// caller must allocate for the engine's single bump arena, summing the engine struct,
+// optional null_guard copy, ring buffer 1 (+ its wrap-around temp buffer), the output
+// row buffer, batch buffer, flat parse schedule, trailer pool, filter copies, per-column
+// cycle counters, and zlib-ng inflate state. The result is passed back as arena_size to
+// fixate_initialize. Does not allocate; runs under the default context.
+//
+// Returns:
+//   The required arena size in bytes.
 @(export)
 fixate_get_required_memory_size :: proc "c" (
     blueprint: ^bp.FieldDefinition,
@@ -64,6 +73,17 @@ fixate_get_required_memory_size :: proc "c" (
     return total_size
 }
 
+// Deep-copies the caller's pushed-down filter definitions into engine-owned memory,
+// including each filter's string comparison value, so the engine does not retain pointers
+// into caller memory. When filter_count <= 0 the engine's filter list is cleared.
+//
+// Parameters:
+//   engine_inst: The engine being initialized.
+//   filter_count: Number of filters in the caller's array.
+//   filters: Pointer to the caller's FilterDefinition array (may be nil).
+//
+// Allocator behavior:
+//   Allocates the engine-owned filter array and string copies via the engine allocator.
 init_filters :: proc(engine_inst: ^eng.EngineInstance, filter_count: i32, filters: ^bp.FilterDefinition) {
     if filter_count > 0 && filters != nil {
         engine_inst.filter_count = filter_count
@@ -86,6 +106,15 @@ init_filters :: proc(engine_inst: ^eng.EngineInstance, filter_count: i32, filter
     }
 }
 
+// Allocates the fixed-capacity pool of raw-record buffers used to defer the last
+// skip_trailer_lines records (so trailing lines can be emitted as trailer rows at EOF
+// rather than parsed as data). A no-op when skip_trailer_lines is 0.
+//
+// Parameters:
+//   engine_inst: The engine being initialized (config must already be set).
+//
+// Allocator behavior:
+//   Allocates the pending pool slices and per-slot 64 KiB buffers via the engine allocator.
 init_trailer_pool :: proc(engine_inst: ^eng.EngineInstance) {
     T := int(engine_inst.config.skip_trailer_lines)
     if T > 0 {
@@ -116,6 +145,18 @@ compute_fixed_bounds_safe :: proc(engine_inst: ^eng.EngineInstance) -> bool {
     return true
 }
 
+// Initializes the per-row layout constants (null bitset size, initial var offset,
+// fixed_bounds_safe), the 1 MiB local decode buffer and per-column cycle counters, resets
+// the run-time cursors/flags, selects the SIMD char-search implementation, and — only when
+// the input is compressed — initializes the zlib decompressor (its state lives in the arena).
+//
+// Parameters:
+//   engine_inst: The engine being initialized.
+//   blueprint: The top-level data-record schema (for field_count and bounds analysis).
+//
+// Allocator behavior:
+//   Allocates local_buf and col_parse_cycles via the engine allocator; the decompressor,
+//   when initialized, allocates its inflate state from the engine arena.
 init_buffers_and_dec :: proc(engine_inst: ^eng.EngineInstance, blueprint: ^bp.FieldDefinition) {
     engine_inst.null_bitset_size = int((blueprint.field_count + 63) / 64) * 8
     engine_inst.initial_var_offset = engine_inst.null_bitset_size + int(blueprint.field_count) * 8
@@ -132,13 +173,26 @@ init_buffers_and_dec :: proc(engine_inst: ^eng.EngineInstance, blueprint: ^bp.Fi
     engine_inst.empty_stalls_time_ns = 0
     engine_inst.char_search_fn = sh.char_search_select()
     
-    if zb.decompressor_init(&engine_inst.dec, 47, &engine_inst.arena) {
-        engine_inst.dec_initialized = true
-    } else {
-        engine_inst.error_flagged = true
+    // Plaintext input is copied verbatim (see io_thread_copy_chunk), so the zlib
+    // decompressor is only initialized when the stream is actually compressed.
+    if engine_inst.config.compressed {
+        if zb.decompressor_init(&engine_inst.dec, 47, &engine_inst.arena) {
+            engine_inst.dec_initialized = true
+        } else {
+            engine_inst.error_flagged = true
+        }
     }
 }
 
+// C-ABI boundary (@(export) proc "c"). Constructs an engine inside the caller-provided
+// arena region (arena_ptr/arena_size, sized by fixate_get_required_memory_size): it inits
+// a bump arena, allocates the EngineInstance from it, then moves the arena into the engine
+// so a single live arena backs every allocation for the engine's lifetime. Compiles the
+// blueprints, copies config/filters, sets up the trailer pool, ring buffer, output buffers,
+// and (if compressed) the decompressor, optionally pre-touching the arena pages.
+//
+// Returns:
+//   An opaque pointer to the initialized EngineInstance, or nil on allocation failure.
 @(export)
 fixate_initialize :: proc "c" (
     blueprint: ^bp.FieldDefinition,
@@ -197,6 +251,9 @@ fixate_initialize :: proc "c" (
     return engine_inst
 }
 
+// C-ABI boundary (@(export) proc "c"). Tears down the engine's zlib decompressor (freeing
+// its inflate state). The arena memory itself is owned and freed by the Scala caller, so
+// this only releases the C-library inflate resources. Safe to call with a nil pointer.
 @(export)
 fixate_destroy :: proc "c" (engine_ptr: rawptr) {
     if engine_ptr == nil do return
@@ -207,6 +264,11 @@ fixate_destroy :: proc "c" (engine_ptr: rawptr) {
     }
 }
 
+// C-ABI boundary (@(export) proc "c"). Returns the address of Ring Buffer 1's header so
+// the Scala background reader can write input bytes and read/advance the shared pointers.
+//
+// Returns:
+//   The RB1 header address, or 0 if the engine is nil.
 @(export)
 fixate_get_raw_buffer_address :: proc "c" (engine_ptr: rawptr) -> uintptr {
     context = runtime.default_context()
@@ -217,6 +279,8 @@ fixate_get_raw_buffer_address :: proc "c" (engine_ptr: rawptr) -> uintptr {
     return 0
 }
 
+// C-ABI boundary (@(export) proc "c"). Posts the RB1 data semaphore to wake a parser
+// thread that may be blocked waiting for input, after the reader has pushed bytes into RB1.
 @(export)
 fixate_notify_pushed :: proc "c" (engine_ptr: rawptr) {
     context = runtime.default_context()
@@ -226,6 +290,9 @@ fixate_notify_pushed :: proc "c" (engine_ptr: rawptr) {
     }
 }
 
+// C-ABI boundary (@(export) proc "c"). Signals that the input stream has reached EOF and
+// wakes any thread waiting on RB1 data, so the engine drains remaining buffered bytes and
+// emits any deferred trailer / aggregate rows.
 @(export)
 fixate_signal_eof :: proc "c" (engine_ptr: rawptr) {
     context = runtime.default_context()
@@ -236,6 +303,11 @@ fixate_signal_eof :: proc "c" (engine_ptr: rawptr) {
     }
 }
 
+// C-ABI boundary (@(export) proc "c"). Returns the base address of the single-row output
+// buffer, into which fixate_next_row writes each emitted UnsafeRow.
+//
+// Returns:
+//   The row_buffer base address, or 0 if the engine is nil.
 @(export)
 fixate_get_output_buffer_address :: proc "c" (engine_ptr: rawptr) -> uintptr {
     context = runtime.default_context()
@@ -246,6 +318,19 @@ fixate_get_output_buffer_address :: proc "c" (engine_ptr: rawptr) -> uintptr {
     return 0
 }
 
+// Handles the case where RB1 has no unread bytes: at EOF it drains the tail via
+// handle_eof_and_skip_lines; otherwise it blocks (with stall accounting) on the RB1 data
+// semaphore until the reader pushes more input.
+//
+// Parameters:
+//   engine_inst: The active engine.
+//
+// Returns:
+//   True if the loop should continue, false if EOF processing produced a final result
+//   (or no further progress is possible).
+//
+// Allocator behavior:
+//   This procedure does not allocate dynamic memory.
 handle_zero_unread :: proc(engine_inst: ^eng.EngineInstance) -> bool {
     if engine_inst.eof_signaled {
         return handle_eof_and_skip_lines(engine_inst)
@@ -258,6 +343,20 @@ handle_zero_unread :: proc(engine_inst: ^eng.EngineInstance) -> bool {
     return true
 }
 
+// Drives end-of-stream finalization, one step per call: first parses/flushes any record
+// still in the decode buffer, then emits the deferred trailer rows one at a time, and
+// finally — in aggregate mode — emits the single partial-aggregate row. Designed to be
+// called repeatedly until it returns false.
+//
+// Parameters:
+//   engine_inst: The active engine.
+//
+// Returns:
+//   True if more EOF work remains (call again), false when a row is ready or finalization
+//   is complete.
+//
+// Allocator behavior:
+//   This procedure does not allocate dynamic memory.
 handle_eof_and_skip_lines :: proc(engine_inst: ^eng.EngineInstance) -> bool {
     if engine_inst.local_write_offset > engine_inst.local_read_offset {
         if ps.parse_next_record(engine_inst) do return true
@@ -284,6 +383,20 @@ handle_eof_and_skip_lines :: proc(engine_inst: ^eng.EngineInstance) -> bool {
     return false
 }
 
+// Performs one iteration of the parse loop: try to parse a record already in the decode
+// buffer; if none is available, either wait for / drain at EOF when RB1 is empty, or make
+// buffer space and pull more input from RB1 — inflating it (compressed) or copying it
+// verbatim (plaintext) into the decode buffer.
+//
+// Parameters:
+//   engine_inst: The active engine.
+//
+// Returns:
+//   True if the loop should continue, false to stop (row ready, EOF, batch boundary, or error).
+//
+// Allocator behavior:
+//   This procedure does not itself allocate; variable-width row writes may grow the row
+//   buffer via the engine allocator.
 fixate_next_row_loop_step :: proc(engine_inst: ^eng.EngineInstance) -> bool {
     if engine_inst.destroy_requested do return false
     if ps.parse_next_record(engine_inst) do return true
@@ -299,12 +412,29 @@ fixate_next_row_loop_step :: proc(engine_inst: ^eng.EngineInstance) -> bool {
     if !ps.io_thread_ensure_buffer_space(engine_inst, engine_inst.local_buf[:], &engine_inst.local_read_offset, &engine_inst.local_write_offset) {
         return false
     }
-    if !ps.io_thread_decompress_chunk(engine_inst, &engine_inst.dec, engine_inst.local_buf[:], &engine_inst.local_write_offset) {
-        return false
+    if engine_inst.config.compressed {
+        if !ps.io_thread_decompress_chunk(engine_inst, &engine_inst.dec, engine_inst.local_buf[:], &engine_inst.local_write_offset) {
+            return false
+        }
+    } else {
+        if !ps.io_thread_copy_chunk(engine_inst, engine_inst.local_buf[:], &engine_inst.local_write_offset) {
+            return false
+        }
     }
     return !engine_inst.error_flagged
 }
 
+// C-ABI boundary (@(export) proc "c"). Drives the parse loop until one output row is ready
+// and returns a pointer to it in the single-row output buffer, writing its byte size to
+// out_size. On error out_size is set to -1 and nil is returned; at EOF with no more rows
+// out_size is 0 and nil is returned.
+//
+// Parameters:
+//   engine_ptr: The opaque engine pointer.
+//   out_size: Out-parameter receiving the row size, -1 on error, or 0 at EOF.
+//
+// Returns:
+//   A pointer to the emitted UnsafeRow, or nil on error/EOF.
 @(export)
 fixate_next_row :: proc "c" (engine_ptr: rawptr, out_size: ^i32) -> rawptr {
     context = runtime.default_context()
@@ -332,6 +462,20 @@ fixate_next_row :: proc "c" (engine_ptr: rawptr, out_size: ^i32) -> rawptr {
     return nil
 }
 
+// C-ABI boundary (@(export) proc "c"). The batched hot path: parses up to max_rows records
+// into the contiguous batch_row_buffer, filling out_row_ptrs/out_row_sizes with each row's
+// address and size. Stops early when the batch buffer can't fit another max-size row or at
+// EOF. Marked trivial in the Scala downcall, so it must not block indefinitely.
+//
+// Parameters:
+//   engine_ptr: The opaque engine pointer.
+//   max_rows: Maximum number of rows to produce this call.
+//   out_row_ptrs: Out-array receiving each row's address.
+//   out_row_sizes: Out-array receiving each row's byte size.
+//
+// Returns:
+//   The number of rows produced (0 at EOF), -1 on parse error, or -2 when stalled with no
+//   rows yet (the caller should wait for data and retry).
 @(export)
 fixate_next_rows :: proc "c" (
     engine_ptr: rawptr,
@@ -387,6 +531,9 @@ fixate_next_rows :: proc "c" (
     return rows_parsed
 }
 
+// C-ABI boundary (@(export) proc "c"). Fills the caller's MetricsStruct with the engine's
+// stall counters (RB1 full stalls and RB2 "empty" stalls — the input-wait stalls); the RB2
+// full fields are zeroed since there is no second ring buffer.
 @(export)
 fixate_get_metrics :: proc "c" (engine_ptr: rawptr, out: ^eng.MetricsStruct) {
     context = runtime.default_context()
@@ -401,6 +548,9 @@ fixate_get_metrics :: proc "c" (engine_ptr: rawptr, out: ^eng.MetricsStruct) {
     }
 }
 
+// C-ABI boundary (@(export) proc "c"). Copies the per-column parse-cycle counters (one u64
+// per blueprint field) into the caller's buffer for the telemetry report. Counters are only
+// non-zero when the engine was built with -define:FIXATE_PROFILE=true.
 @(export)
 fixate_get_column_cycles :: proc "c" (engine_ptr: rawptr, out_cycles: ^u64) {
     context = runtime.default_context()
@@ -413,6 +563,8 @@ fixate_get_column_cycles :: proc "c" (engine_ptr: rawptr, out_cycles: ^u64) {
     }
 }
 
+// C-ABI boundary (@(export) proc "c"). Blocks the calling (reader) thread on the RB1 space
+// semaphore until the parser frees room in Ring Buffer 1.
 @(export)
 fixate_wait_for_space :: proc "c" (engine_ptr: rawptr) {
     context = runtime.default_context()
@@ -422,6 +574,9 @@ fixate_wait_for_space :: proc "c" (engine_ptr: rawptr) {
     }
 }
 
+// C-ABI boundary (@(export) proc "c"). Blocks the calling (consumer) thread on the RB1 data
+// semaphore until the reader pushes more input; used by the Scala reader after fixate_next_rows
+// returns -2 (stalled).
 @(export)
 fixate_wait_for_data :: proc "c" (engine_ptr: rawptr) {
     context = runtime.default_context()
@@ -433,7 +588,7 @@ fixate_wait_for_data :: proc "c" (engine_ptr: rawptr) {
 
 // fixate_set_aggregates configures aggregate mode on an already-initialized engine.
 // Must be called AFTER fixate_initialize and BEFORE the first fixate_next_rows call.
-// agg_defs points to an array of agg_count FixateAggDef (each exactly 16 bytes).
+// agg_defs points to an array of agg_count FixateAggDef (each exactly 32 bytes).
 // When agg_count == 0 the call is a no-op and agg_mode remains false.
 @(export)
 fixate_set_aggregates :: proc "c" (engine_ptr: rawptr, agg_count: i32, agg_defs: rawptr) {

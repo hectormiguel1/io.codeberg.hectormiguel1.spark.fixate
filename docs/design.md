@@ -18,13 +18,13 @@ flowchart LR
 
     subgraph OffHeap["Off-Heap Panama Arena"]
         direction TB
-        RB1["Ring Buffer 1\ncompressed bytes\n(atomic write_ptr / read_ptr)"]:::blue
+        RB1["Ring Buffer 1\nraw input bytes (plaintext or gzip)\n(atomic write_ptr / read_ptr)"]:::blue
         BatchBuf["4 MB Batch Row Buffer\nUnsafeRow bytes"]:::blue
     end
 
     subgraph Native["Native Odin Engine (libfixate_core)"]
         direction TB
-        ZLIB["zlib-ng decompressor\n(statically linked)"]:::orange
+        ZLIB["Decode step\ngzip → zlib-ng inflate\nelse verbatim copy"]:::orange
         SIMD["SIMD delimiter scanner\nAVX2 / SSE2 / scalar"]:::orange
         FieldParsers["Field Parsers\nint/long zero-trim\ndecimal i64/i128\nBoolean / String"]:::orange
         AggAccum["Aggregate Accumulators\nCOUNT / SUM / MIN / MAX"]:::orange
@@ -36,16 +36,16 @@ flowchart LR
     BGThread -->|"MemorySegment.copy\nwrite_ptr += n\nfixate_notify_pushed()"| RB1
     SparkThread -->|"fixate_next_rows()\nisTrivial downcall"| Panama
     Panama --> Native
-    RB1 -->|"read compressed bytes"| ZLIB
-    ZLIB -->|"decompress to local_buf"| SIMD
+    RB1 -->|"read input bytes"| ZLIB
+    ZLIB -->|"decoded bytes to local_buf"| SIMD
     SIMD -->|"record boundaries"| FieldParsers
     FieldParsers -->|"UnsafeRow bytes"| BatchBuf
     BatchBuf -->|"(addr, size) pointers\nzero copy"| SparkThread
     FieldParsers --> AggAccum
 
-    classDef green fill:#243a21,stroke:#4e9a43,color:#e6e6e6
-    classDef blue  fill:#212e3e,stroke:#4a76a8,color:#e6e6e6
-    classDef orange fill:#3e2d21,stroke:#d27b19,color:#e6e6e6
+    classDef green fill:#3b1f4f,stroke:#c084fc,stroke-width:2px,color:#f1f5f9
+    classDef blue fill:#1f3b2f,stroke:#4ade80,stroke-width:2px,color:#f1f5f9
+    classDef orange fill:#1e3a5f,stroke:#60a5fa,stroke-width:2px,color:#f1f5f9
 ```
 
 ---
@@ -108,8 +108,8 @@ Key lifecycle decisions:
 2. **Column pruning.** Only columns referenced by the query are compiled into the native blueprint tree. Unreferenced columns are never parsed.
 3. **Limit pushdown.** `pushLimit` returns `false` so Spark re-enforces the limit as a safety net after the engine.
 4. **Filter pushdown.** Comparison predicates on top-level `StringType`, `IntegerType`, and `LongType` columns are compiled into native `FilterDefinition` structs evaluated in the engine before a row is emitted.
-5. **Aggregate pushdown.** Declined when any filters are also pushed (the native accumulator path operates over all records without filtering). Each partition emits one partial-aggregate row at EOF; Spark merges across partitions. `supportCompletePushDown` returns `false`.
-6. **Memory sizing.** `fixate_get_required_memory_size` computes the exact arena footprint. A single `Arena.allocate(size, 64)` satisfies the entire request. The engine never calls `malloc`/`free` during parsing.
+5. **Aggregate pushdown.** Global COUNT/SUM/MIN/MAX with no GROUP BY. The native accumulator path applies any pushed filters before accumulating, so a pushed filter and a pushed aggregate compose correctly (only matching rows are counted/summed). Each partition emits one partial-aggregate row at EOF; Spark merges across partitions. `supportCompletePushDown` returns `false`.
+6. **Memory sizing.** `fixate_get_required_memory_size` computes the exact native footprint, and a single `arena.allocate(size, 64)` (out of a per-reader `Arena.ofShared()`) backs the whole engine region; the Odin side initializes a bump-pointer `mem.Arena` over it and never calls `malloc`/`free` during parsing. The same Panama arena also holds the small input structs (blueprint tree, config, filter defs, row-pointer/size arrays).
 7. **Partition planning.** Each matched file is mapped to exactly one `FixateInputPartition`. No intra-file splitting occurs.
 
 ---
@@ -156,13 +156,13 @@ flowchart TD
     ErrQ -->|yes| Throw
     ErrQ -->|no| PointTo --> Next
 
-    classDef green fill:#243a21,stroke:#4e9a43,color:#e6e6e6
-    classDef orange fill:#3e2d21,stroke:#d27b19,color:#e6e6e6
+    classDef green fill:#3b1f4f,stroke:#c084fc,stroke-width:2px,color:#f1f5f9
+    classDef orange fill:#1e3a5f,stroke:#60a5fa,stroke-width:2px,color:#f1f5f9
 ```
 
 **Thread 1 (FixateBackgroundReader)** opens the Hadoop `FSDataInputStream` and reads data in `io_buffer_size`-byte chunks (default 4 MB). It copies each chunk into Ring Buffer 1 using `MemorySegment.copy` with wrap-around arithmetic. When Ring Buffer 1 is full, it parks for 100 microseconds and retries, recording the stall count and duration in the off-heap RB1 header. After writing, it calls `fixate_notify_pushed` (a semaphore post) to wake the Odin loop. On EOF or exception, it calls `fixate_signal_eof`.
 
-**The Spark task thread** calls `fixate_next_rows` in a tight loop. The native engine runs cooperatively on this thread: it drains available compressed bytes from Ring Buffer 1, decompresses them, scans record boundaries via SIMD, parses fields, serializes UnsafeRows into the 4 MB batch buffer, and returns up to `MAX_BATCH_SIZE` (2048) row pointers per call. If Ring Buffer 1 is empty and EOF has not been signaled, the engine returns `-2`; the Scala layer calls `fixate_wait_for_data` (semaphore wait) before retrying. On success, `reusableRow.pointTo(null, addr, size)` gives Spark a zero-copy view into the off-heap buffer — no allocation per row.
+**The Spark task thread** calls `fixate_next_rows` in a tight loop. The native engine runs cooperatively on this thread: it drains available input bytes from Ring Buffer 1, decodes them (gzip inflate or verbatim copy), scans record boundaries via SIMD, parses fields, serializes UnsafeRows into the 4 MB batch buffer, and returns up to `MAX_BATCH_SIZE` (2048) row pointers per call. If Ring Buffer 1 is empty and EOF has not been signaled, the engine returns `-2`; the Scala layer calls `fixate_wait_for_data` (semaphore wait) before retrying. On success, `reusableRow.pointTo(null, addr, size)` gives Spark a zero-copy view into the off-heap buffer — no allocation per row.
 
 ---
 
@@ -215,9 +215,9 @@ packet-beta
 ```mermaid
 %%{init: {'theme':'dark'}}%%
 flowchart TD
-    RB1in["Ring Buffer 1\ncompressed bytes"]:::blue
+    RB1in["Ring Buffer 1\nraw input bytes"]:::blue
     Drain["rb1_unread_data()\ndrain available bytes"]:::orange
-    Decomp["zlib-ng\ndecompressor_decompress()\noutput → local_buf"]:::orange
+    Decomp["config.compressed?\ngzip → io_thread_decompress_chunk (zlib-ng)\nelse → io_thread_copy_chunk (verbatim)\noutput → local_buf"]:::orange
     ModeQ{"record_length > 0?"}:::orange
     FixedSlice["Slice exactly\nrecord_length bytes"]:::orange
     DelimScan["SIMD char_search_fn()\nscan for line_delimiter"]:::orange
@@ -251,9 +251,18 @@ flowchart TD
     AggQ -->|yes| AggAccum
     AggQ -->|no| EmitRow
 
-    classDef blue  fill:#212e3e,stroke:#4a76a8,color:#e6e6e6
-    classDef orange fill:#3e2d21,stroke:#d27b19,color:#e6e6e6
+    classDef blue fill:#1f3b2f,stroke:#4ade80,stroke-width:2px,color:#f1f5f9
+    classDef orange fill:#1e3a5f,stroke:#60a5fa,stroke-width:2px,color:#f1f5f9
 ```
+
+### Decode step (compression vs plaintext)
+
+The decode step is selected by `EngineConfig.compressed` (byte offset 6, set from the `compression` reader option; default `false`/plaintext):
+
+- **Plaintext** (`compressed == false`, default): `io_thread_copy_chunk` copies the unread Ring Buffer 1 bytes verbatim into `local_buf` (handling the ring wrap-around), advances the read pointer, and posts the space semaphore. The zlib-ng decompressor is never initialized.
+- **Gzip** (`compressed == true`): `io_thread_decompress_chunk` feeds the unread bytes to zlib-ng (`windowBits = 47`, auto GZIP/zlib/deflate header detection) and writes inflated output into `local_buf`.
+
+The Scala `FixatePartitionReader.validateCompression()` peeks the file's leading magic bytes and fails fast (clear `IllegalArgumentException`) if the declared `compression` contradicts the content, detecting gzip, zstd, xz, bzip2, lz4, and framed-snappy signatures (only gzip/zlib is supported; the rest are reported as unsupported). A weak 2-byte zlib heuristic is consulted only in the `compression=gzip` direction, since it collides with numeric plaintext.
 
 ### Record demarcation
 
@@ -312,8 +321,8 @@ flowchart TD
     StoredQ -->|yes| InlineI64
     StoredQ -->|no| BigInt
 
-    classDef orange fill:#3e2d21,stroke:#d27b19,color:#e6e6e6
-    classDef blue  fill:#212e3e,stroke:#4a76a8,color:#e6e6e6
+    classDef orange fill:#1e3a5f,stroke:#60a5fa,stroke-width:2px,color:#f1f5f9
+    classDef blue fill:#1f3b2f,stroke:#4ade80,stroke-width:2px,color:#f1f5f9
 ```
 
 The decimal parser uses a generic procedure parametric over the accumulator type (`i64` for precision ≤ 18, `i128` for precision > 18). A precomputed `POWERS_OF_10[39]` table avoids per-digit multiplication for scale adjustment. For precision > 18, `i128_to_biginteger_bytes` converts the result to Java `BigInteger` format (big-endian two's-complement, minimal sign-extension byte) for storage in the UnsafeRow variable-width section.
@@ -326,43 +335,41 @@ The decimal parser uses a generic procedure parametric over the accumulator type
 %%{init: {'theme':'dark'}}%%
 flowchart TD
     AggReq["Spark requests aggregate pushdown\npushAggregation(aggregation)"]:::green
-    FilterQ{"pushedFilters\nnon-empty?"}:::green
-    Decline1["decline pushdown\n(agg path ignores row filters)"]:::green
     GroupQ{"groupByExpressions\nnon-empty?"}:::green
     Decline2["decline pushdown\n(no GROUP BY support)"]:::green
     Compile["FixateAggregateCompiler.compile()\nfor each AggregateFunc"]:::green
     SupportQ{"Supported?\nCOUNT★ / COUNT(col)\nSUM / MIN / MAX\nnumeric columns only"}:::green
     Accept["return Some(FixateAggSpec)\npushedAgg = Some(spec)"]:::green
     Decline3["return None\naggregation stays in Spark"]:::green
-    SetAgg["fixate_set_aggregates()\nwrite 16-byte FixateAggDef array\nto off-heap"]:::orange
-    Scan["engine scans entire file\nagg_update_record() per DATA record\nno individual rows emitted"]:::orange
+    SetAgg["fixate_set_aggregates()\nwrite 32-byte FixateAggDef array\n(incl. per-column null sentinel)\nto off-heap"]:::orange
+    Scan["engine scans entire file\napply pushed filters → matching rows\nagg_update_record() per matching DATA record\nno individual rows emitted"]:::orange
     EOFEmit["agg_emit_partial()\none partial UnsafeRow at EOF\n(per partition)"]:::orange
     SparkMerge["Spark merges partial aggregates\nacross partitions (final result)"]:::green
 
-    AggReq --> FilterQ
-    FilterQ -->|yes| Decline1
-    FilterQ -->|no| GroupQ
+    AggReq --> GroupQ
     GroupQ -->|yes| Decline2
     GroupQ -->|no| Compile
     Compile --> SupportQ
     SupportQ -->|yes| Accept --> SetAgg --> Scan --> EOFEmit --> SparkMerge
     SupportQ -->|no| Decline3
 
-    classDef green fill:#243a21,stroke:#4e9a43,color:#e6e6e6
-    classDef orange fill:#3e2d21,stroke:#d27b19,color:#e6e6e6
+    classDef green fill:#3b1f4f,stroke:#c084fc,stroke-width:2px,color:#f1f5f9
+    classDef orange fill:#1e3a5f,stroke:#60a5fa,stroke-width:2px,color:#f1f5f9
 ```
 
 When aggregate pushdown is accepted, the engine switches to accumulator mode. For each DATA record it calls `agg_update_record`, which updates the `AggState` for each aggregate definition:
 
 | Op | Accumulator field | Condition |
 |---|---|---|
-| `COUNT_STAR` (0) | `acc_i64 += 1` | Always |
+| `COUNT_STAR` (0) | `acc_i64 += 1` | Always (counts every DATA record, including all-null rows) |
 | `SUM` (1) | `acc_i64`, `acc_i128`, or `acc_f64` | Field is non-null |
 | `MIN` (2) | Same, with `seen` guard | Field is non-null, value is less than current |
 | `MAX` (3) | Same, with `seen` guard | Field is non-null, value is greater than current |
 | `COUNT(col)` (4) | `acc_i64 += 1` | Field is non-null |
 
-At EOF, `agg_emit_partial` writes one `UnsafeRow` with the partial results into `batch_row_buffer`. SUM/MIN/MAX emit null when no non-null values were seen. Decimal SUM uses output precision `min(38, source_precision + 10)` to match Spark's own partial-sum schema. Spark receives this single row per partition and performs the final cross-partition merge.
+**Null parity with the full-parse path.** `agg_update_record` applies the *same* three null conditions the field parser applies, in order: (1) global `blank_as_null` / `null_guard` via `is_field_null`, (2) the per-column `null_value` sentinel carried in `FixateAggDef.null_value_ptr/_len` (offsets 16 / 12 in the 32-byte struct), and (3) `zero_numerics_as_null` (a parsed numeric `0` is treated as null). So a pushed aggregate ignores exactly the rows Spark would see as null.
+
+At EOF, `agg_emit_partial` writes one `UnsafeRow` with the partial results into `batch_row_buffer`. `COUNT(*)` / `COUNT(col)` always emit a non-null long (0 if no rows). `SUM` / `MIN` / `MAX` emit **NULL** (not 0) when `state.seen == false`, i.e. when zero non-null values were seen. Decimal SUM uses output precision `min(38, source_precision + 10)` to match Spark's own partial-sum schema. Spark receives this single row per partition and performs the final cross-partition merge (`supportCompletePushDown = false`).
 
 ---
 
@@ -396,6 +403,14 @@ packet-beta
 | `ArrayType` | packed `(offset:32 | length:32)` → UnsafeArrayData in var-len section |
 
 **Latin-1 encoding.** When `encoding = ISO-8859-1`, `latin1_to_utf8_size` first calculates the expanded byte size (each byte ≥ 128 becomes a 2-byte UTF-8 sequence), then `latin1_to_utf8_copy` performs the translation before writing to the var-len section.
+
+### Null-bitset invariant (write-exactly-once)
+
+`row_writer_init` zeroes the entire null bitset once (nested arrays via `write_nested_array_init`). Building on that, **every field in a row is written exactly once — a value OR a null, never both** — and the typed `row_writer_write_*` procedures **do not clear the per-field null bit** (it is already 0 from init). Only `row_writer_write_null` ever *sets* a bit. This removes a per-field read-modify-write on a hot cache line (measurable at 100+ columns/row) and the write-after-write hazard between adjacent same-word field writes.
+
+The corollary for the header/trailer row builders: they must null only the fields a record type does **not** populate — never "null all fields then overwrite". Pre-nulling a field that is subsequently given a value would leave its null bit set after the value write, silently nulling a populated column (this was a real bug, since fixed). `write_header_row` / `write_trailer_row` therefore skip the `record_type` and header/trailer struct fields when nulling the remainder.
+
+A related parser micro-optimization: `parse_long_fast` skips the per-digit overflow-guard divide for ≤18-digit inputs (10^18 − 1 cannot overflow i64), keeping the precise per-digit guard only for 19+ digit inputs.
 
 ---
 

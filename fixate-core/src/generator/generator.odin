@@ -17,10 +17,31 @@ foreign zlib_imp {
     deflateEnd    :: proc(strm: ^zlib.z_stream) -> c.int ---
 }
 
+// Convenience wrapper over the C deflateInit2_ macro that fixes method=deflate, memLevel=8,
+// and the default strategy, supplying the zlib version and stream size.
+//
+// Parameters:
+//   strm: The z_stream to initialize for compression.
+//   level: The deflate compression level.
+//   windowBits: The zlib window-bits parameter (e.g. 31 for gzip).
+//
+// Returns:
+//   A zlib return code (0 on success).
 deflateInit2 :: proc(strm: ^zlib.z_stream, level, windowBits: int) -> c.int {
     return deflateInit2_(strm, c.int(level), 8, c.int(windowBits), 8, 0, zlib.ZLIB_VERSION, size_of(zlib.z_stream))
 }
 
+// Writes a string into buf at offset, truncated or right-padded with spaces to exactly
+// `width` bytes, and advances offset by width.
+//
+// Parameters:
+//   buf: The destination buffer.
+//   offset: In/out write cursor into buf.
+//   val: The string value to write.
+//   width: The fixed field width in bytes.
+//
+// Allocator behavior:
+//   This procedure does not allocate dynamic memory.
 write_padded_str :: proc(buf: []u8, offset: ^int, val: string, width: int) {
     len_to_copy := min(len(val), width)
     mem.copy(&buf[offset^], raw_data(val), len_to_copy)
@@ -31,18 +52,50 @@ write_padded_str :: proc(buf: []u8, offset: ^int, val: string, width: int) {
     }
 }
 
+// Formats an integer as decimal and writes it into buf as a fixed-width, space-padded field.
+//
+// Parameters:
+//   buf: The destination buffer.
+//   offset: In/out write cursor into buf.
+//   val: The integer value to write.
+//   width: The fixed field width in bytes.
+//
+// Allocator behavior:
+//   This procedure does not allocate dynamic memory.
 write_padded_int :: proc(buf: []u8, offset: ^int, val: int, width: int) {
     temp_buf: [32]u8
     val_str := fmt.bprintf(temp_buf[:], "%d", val)
     write_padded_str(buf, offset, val_str, width)
 }
 
+// Formats a float with 6 decimal places and writes it into buf as a fixed-width,
+// space-padded field.
+//
+// Parameters:
+//   buf: The destination buffer.
+//   offset: In/out write cursor into buf.
+//   val: The float value to write.
+//   width: The fixed field width in bytes.
+//
+// Allocator behavior:
+//   This procedure does not allocate dynamic memory.
 write_padded_float :: proc(buf: []u8, offset: ^int, val: f64, width: int) {
     temp_buf: [64]u8
     val_str := fmt.bprintf(temp_buf[:], "%.6f", val)
     write_padded_str(buf, offset, val_str, width)
 }
 
+// Formats a value with 4 decimal places and writes it into buf as a fixed-width,
+// space-padded decimal field.
+//
+// Parameters:
+//   buf: The destination buffer.
+//   offset: In/out write cursor into buf.
+//   val: The value to write.
+//   width: The fixed field width in bytes.
+//
+// Allocator behavior:
+//   This procedure does not allocate dynamic memory.
 write_padded_decimal :: proc(buf: []u8, offset: ^int, val: f64, width: int) {
     temp_buf: [64]u8
     val_str := fmt.bprintf(temp_buf[:], "%.4f", val)
@@ -73,6 +126,23 @@ generate_record :: proc(buf: []u8, offset: ^int, row_idx: int, flat: bool) {
     offset^ += 1
 }
 
+// Deflates `input` through the zlib stream and writes the compressed output to fd, looping
+// until the input is consumed (or the stream finishes for Z_FINISH). Accumulates the number
+// of compressed bytes written.
+//
+// Parameters:
+//   fd: The output file.
+//   strm: The deflate stream.
+//   input: The uncompressed input bytes (may be empty when flushing).
+//   out_buf: Scratch buffer for compressed output.
+//   total_written: In/out accumulator of compressed bytes written.
+//   flush: The zlib flush mode (Z_NO_FLUSH while streaming, Z_FINISH to end).
+//
+// Returns:
+//   False on a fatal deflate error, true otherwise.
+//
+// Allocator behavior:
+//   This procedure does not allocate dynamic memory.
 compress_and_write :: proc(fd: ^os.File, strm: ^zlib.z_stream, input: []u8, out_buf: []u8, total_written: ^i64, flush: c.int) -> bool {
     strm.next_in = len(input) > 0 ? transmute([^]u8)raw_data(input) : nil
     strm.avail_in = u32(len(input))
@@ -94,6 +164,17 @@ compress_and_write :: proc(fd: ^os.File, strm: ^zlib.z_stream, input: []u8, out_
     return true
 }
 
+// Generates and gzip-compresses benchmark records until the compressed output reaches
+// target_size, then finalizes the stream. Records are produced in ~64 KiB input batches.
+//
+// Parameters:
+//   fd: The output file.
+//   strm: The deflate stream.
+//   target_size: Target compressed output size in bytes.
+//   flat: When true, generates the flat (scalar-only) schema; otherwise the wide schema.
+//
+// Allocator behavior:
+//   Allocates and frees temporary input/output buffers (via make/delete).
 write_loop :: proc(fd: ^os.File, strm: ^zlib.z_stream, target_size: i64, flat: bool) {
     in_buf := make([]u8, 64 * 1024)
     defer delete(in_buf)
@@ -117,6 +198,13 @@ write_loop :: proc(fd: ^os.File, strm: ^zlib.z_stream, target_size: i64, flat: b
     compress_and_write(fd, strm, nil, out_buf, &total_written, zlib.Z_FINISH)
 }
 
+// Entry point for the benchmark data generator CLI. Usage:
+//   fixate_generator <output_path> <target_size_bytes> [flat]
+// Opens the output file, initializes a gzip deflate stream, and writes generated records
+// until the compressed size reaches the target. Exits non-zero on argument or I/O errors.
+//
+// Allocator behavior:
+//   Uses the default context allocator for temporary buffers.
 main :: proc() {
     args := os.args
     if len(args) < 3 {

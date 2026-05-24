@@ -11,7 +11,8 @@ object BenchmarkPhaseRunner {
 
   case class PhaseResult(
       avgFixateSec: Double,
-      avgBaselineSec: Double
+      avgBaselineSec: Double,
+      avgBaseline2Sec: Double = 0.0
   )
 
   /** Executes a benchmark phase comparing Fixate Panama against a baseline.
@@ -40,6 +41,7 @@ object BenchmarkPhaseRunner {
       phaseName: String,
       mkFixateDf: () => DataFrame,
       mkBaselineDf: () => Option[DataFrame],
+      mkBaseline2Df: () => Option[DataFrame],
       numRuns: Int,
       spark: SparkSession,
       listener: BenchmarkMetricListener
@@ -48,8 +50,10 @@ object BenchmarkPhaseRunner {
     runFixateWarmup(mkFixateDf, spark, listener)
     val avgFixate = runFixateMeasurement(mkFixateDf, numRuns, spark, listener)
     val avgBaseline =
-      if (mkBaselineDf().isDefined) runBaselineMeasurement(mkBaselineDf, numRuns) else 0.0
-    PhaseResult(avgFixate, avgBaseline)
+      if (mkBaselineDf().isDefined) runBaselineMeasurement(mkBaselineDf, numRuns, "Baseline 1 (Naive)") else 0.0
+    val avgBaseline2 =
+      if (mkBaseline2Df().isDefined) runBaselineMeasurement(mkBaseline2Df, numRuns, "Baseline 2 (Optimized JVM)") else 0.0
+    PhaseResult(avgFixate, avgBaseline, avgBaseline2)
   }
 
   private def runFixateWarmup(
@@ -92,8 +96,8 @@ object BenchmarkPhaseRunner {
     totalFixate / numRuns
   }
 
-  private def runBaselineMeasurement(mkDf: () => Option[DataFrame], numRuns: Int): Double = {
-    println("Warmup Naive Baseline...")
+  private def runBaselineMeasurement(mkDf: () => Option[DataFrame], numRuns: Int, label: String): Double = {
+    println(s"Warmup $label...")
     mkDf().foreach(_.foreach(_ => ()))
 
     var totalBase = 0.0
@@ -105,7 +109,7 @@ object BenchmarkPhaseRunner {
       val endTime = System.nanoTime()
       val durationSec = (endTime - startTime) / 1e9
       totalBase += durationSec
-      println(f"  Baseline Run $run: $durationSec%.3f seconds")
+      println(f"  $label Run $run: $durationSec%.3f seconds")
     }
     totalBase / numRuns
   }

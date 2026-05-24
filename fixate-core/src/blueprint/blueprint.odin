@@ -1,5 +1,8 @@
 package blueprint
 
+// FieldType enumerates the column data types the engine can parse. The integer
+// values are part of the FFI contract: the Scala FixateFieldType object maps
+// Spark DataTypes to these exact codes, and FixateAggDef.type_code carries one.
 FieldType :: enum u8 {
     String = 0,
     Int = 1,
@@ -16,6 +19,25 @@ FieldType :: enum u8 {
     Timestamp = 12,
 }
 
+// FieldDefinition is the tree-shaped schema node passed in from the Scala caller
+// (off-heap, built by FixateSchemaCompiler) describing one column. The flat
+// ParseSchedule is derived from this tree; the engine reads it but never mutates it.
+//
+// Fields:
+//   type_code: The column's FieldType.
+//   precision: Decimal precision (Decimal columns only).
+//   scale: Decimal scale (Decimal columns only).
+//   offset: Byte offset of the field within its parent (record or struct).
+//   length: Byte length of the field in the source record.
+//   nested_fields: Child definitions for a Struct (count = field_count).
+//   field_count: Number of nested struct fields.
+//   array_element: Element definition for an Array.
+//   array_count: Number of fixed array elements.
+//   true_value_ptr/true_value_len: Custom boolean "true" literal (Boolean columns).
+//   null_value_ptr/null_value_len: Per-column null sentinel string.
+//   format_ptr/format_len: Date/Timestamp format string.
+//
+// The 96-byte size is asserted below and must match the Scala FieldDefinitionLayout.
 FieldDefinition :: struct {
     type_code:      FieldType,
     precision:      u8,
@@ -38,6 +60,17 @@ FieldDefinition :: struct {
 // Compile-time layout assertion: Scala FieldDefinitionLayout must match this.
 #assert(size_of(FieldDefinition) == 96)
 
+// Returns the byte width of one fixed-section slot for an array element of the
+// given definition (8 for nil/variable-width/64-bit types, 4/2/1 for narrower ones).
+//
+// Parameters:
+//   def: The array element FieldDefinition (may be nil).
+//
+// Returns:
+//   The per-element fixed slot size in bytes.
+//
+// Allocator behavior:
+//   This procedure does not allocate dynamic memory.
 get_array_element_size :: proc(def: ^FieldDefinition) -> int {
     if def == nil {
         return 8
@@ -73,6 +106,18 @@ get_array_element_size :: proc(def: ^FieldDefinition) -> int {
     return 8
 }
 
+// Computes the worst-case UnsafeRow byte size for a Struct definition: the null
+// bitset, the fixed 8-byte-per-field section, and a padded variable section sized
+// from each child's max length (strings) or recursive nested size.
+//
+// Parameters:
+//   def: A Struct FieldDefinition.
+//
+// Returns:
+//   The maximum number of bytes the struct's encoded row can occupy.
+//
+// Allocator behavior:
+//   This procedure does not allocate dynamic memory.
 calculate_struct_max_size :: proc(def: ^FieldDefinition) -> int {
     null_bitset_size := int((def.field_count + 63) / 64) * 8
     fixed_section_size := int(def.field_count) * 8
@@ -89,6 +134,18 @@ calculate_struct_max_size :: proc(def: ^FieldDefinition) -> int {
     return null_bitset_size + fixed_section_size + var_section_size
 }
 
+// Computes the worst-case UnsafeArray byte size for an Array definition: the 8-byte
+// length header, null bitset, fixed per-element section, and a padded variable section
+// sized from the element's max string length or recursive nested size.
+//
+// Parameters:
+//   def: An Array FieldDefinition.
+//
+// Returns:
+//   The maximum number of bytes the array's encoded form can occupy.
+//
+// Allocator behavior:
+//   This procedure does not allocate dynamic memory.
 calculate_array_max_size :: proc(def: ^FieldDefinition) -> int {
     null_bitset_size := int((def.array_count + 63) / 64) * 8
     elem_size := get_array_element_size(def.array_element)
@@ -108,6 +165,17 @@ calculate_array_max_size :: proc(def: ^FieldDefinition) -> int {
     return 8 + null_bitset_size + fixed_section_size + var_section_size
 }
 
+// Returns the worst-case encoded byte size for a Struct or Array definition,
+// dispatching to the matching helper; returns 0 for scalar definitions.
+//
+// Parameters:
+//   def: A FieldDefinition (typically the top-level Struct or a nested container).
+//
+// Returns:
+//   The maximum encoded size in bytes, or 0 for scalar types.
+//
+// Allocator behavior:
+//   This procedure does not allocate dynamic memory.
 calculate_max_row_size :: proc(def: ^FieldDefinition) -> int {
     if def.type_code == .Struct {
         return calculate_struct_max_size(def)
@@ -117,6 +185,8 @@ calculate_max_row_size :: proc(def: ^FieldDefinition) -> int {
     return 0
 }
 
+// FilterType enumerates the comparison operators for a pushed-down filter.
+// The integer values are part of the FFI contract with the Scala filter compiler.
 FilterType :: enum u8 {
     EqualTo = 0,
     LessThan = 1,
@@ -125,6 +195,20 @@ FilterType :: enum u8 {
     GreaterThanOrEqual = 4,
 }
 
+// FilterDefinition is the 48-byte FFI struct describing one pushed-down filter
+// (built by the Scala FixateFilterCompiler). Its src_offset/src_length are resolved
+// from the ORIGINAL schema so the filter still locates its bytes when the column is
+// pruned from the output blueprint. The 48-byte size is asserted below and must match
+// the Scala FilterDefinitionLayout.
+//
+// Fields:
+//   field_idx: Column index in the pruned schema.
+//   type_code: FieldType of the filtered column (String/Int/Long supported).
+//   op: The comparison operator.
+//   val_int: Comparison value for Int filters.
+//   val_long: Comparison value for Long filters.
+//   val_str_ptr/val_str_len: Comparison value for String filters.
+//   src_offset/src_length: Byte window of the field within the raw record.
 FilterDefinition :: struct {
     field_idx:      i32,
     type_code:      FieldType,

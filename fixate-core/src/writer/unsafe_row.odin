@@ -49,6 +49,15 @@ row_writer_init :: proc(writer: ^UnsafeRowWriter, buffer: []u8, field_count: u32
     }
 }
 
+// INVARIANT (null bitset): row_writer_init zeros the entire null bitset above, and every
+// field in a row is written exactly once — either a value OR a null, never both. So the
+// typed row_writer_write_* procs do NOT clear the null bit: it is already 0 from init.
+// Only row_writer_write_null ever *sets* a bit. This removes a per-field read-modify-write
+// on a hot cache line (measurable at 100+ columns/row) and the write-after-write hazard it
+// created between adjacent same-word field writes. Every UnsafeRowWriter is created through
+// row_writer_init (and nested arrays through write_nested_array_init, which also zeros its
+// bitset), so the invariant holds on every write path.
+
 // Sets the null bit for the given field index and zeros its slot.
 //
 // Parameters:
@@ -93,7 +102,6 @@ row_writer_clear_null :: proc(writer: ^UnsafeRowWriter, field_idx: u32) {
 // Allocator behavior:
 //   This procedure does not allocate dynamic memory.
 row_writer_write_boolean :: proc(writer: ^UnsafeRowWriter, field_idx: u32, value: bool) {
-    row_writer_clear_null(writer, field_idx)
     slot_offset := writer.null_bitset_size + int(field_idx) * 8
     slot_ptr := transmute(^i64)&writer.buffer[slot_offset]
     slot_ptr^ = value ? 1 : 0
@@ -109,7 +117,6 @@ row_writer_write_boolean :: proc(writer: ^UnsafeRowWriter, field_idx: u32, value
 // Allocator behavior:
 //   This procedure does not allocate dynamic memory.
 row_writer_write_int :: proc(writer: ^UnsafeRowWriter, field_idx: u32, value: i32) {
-    row_writer_clear_null(writer, field_idx)
     slot_offset := writer.null_bitset_size + int(field_idx) * 8
     slot_ptr := transmute(^i64)&writer.buffer[slot_offset]
     slot_ptr^ = i64(value)
@@ -125,7 +132,6 @@ row_writer_write_int :: proc(writer: ^UnsafeRowWriter, field_idx: u32, value: i3
 // Allocator behavior:
 //   This procedure does not allocate dynamic memory.
 row_writer_write_long :: proc(writer: ^UnsafeRowWriter, field_idx: u32, value: i64) {
-    row_writer_clear_null(writer, field_idx)
     slot_offset := writer.null_bitset_size + int(field_idx) * 8
     slot_ptr := transmute(^i64)&writer.buffer[slot_offset]
     slot_ptr^ = value
@@ -141,7 +147,6 @@ row_writer_write_long :: proc(writer: ^UnsafeRowWriter, field_idx: u32, value: i
 // Allocator behavior:
 //   This procedure does not allocate dynamic memory.
 row_writer_write_short :: proc(writer: ^UnsafeRowWriter, field_idx: u32, value: i16) {
-    row_writer_clear_null(writer, field_idx)
     slot_offset := writer.null_bitset_size + int(field_idx) * 8
     slot_ptr := transmute(^i64)&writer.buffer[slot_offset]
     slot_ptr^ = i64(value)
@@ -157,7 +162,6 @@ row_writer_write_short :: proc(writer: ^UnsafeRowWriter, field_idx: u32, value: 
 // Allocator behavior:
 //   This procedure does not allocate dynamic memory.
 row_writer_write_byte :: proc(writer: ^UnsafeRowWriter, field_idx: u32, value: u8) {
-    row_writer_clear_null(writer, field_idx)
     slot_offset := writer.null_bitset_size + int(field_idx) * 8
     slot_ptr := transmute(^i64)&writer.buffer[slot_offset]
     slot_ptr^ = i64(value)
@@ -173,7 +177,6 @@ row_writer_write_byte :: proc(writer: ^UnsafeRowWriter, field_idx: u32, value: u
 // Allocator behavior:
 //   This procedure does not allocate dynamic memory.
 row_writer_write_float :: proc(writer: ^UnsafeRowWriter, field_idx: u32, value: f32) {
-    row_writer_clear_null(writer, field_idx)
     slot_offset := writer.null_bitset_size + int(field_idx) * 8
     slot_ptr := transmute(^i64)&writer.buffer[slot_offset]
     bits := transmute(u32)value
@@ -190,7 +193,6 @@ row_writer_write_float :: proc(writer: ^UnsafeRowWriter, field_idx: u32, value: 
 // Allocator behavior:
 //   This procedure does not allocate dynamic memory.
 row_writer_write_double :: proc(writer: ^UnsafeRowWriter, field_idx: u32, value: f64) {
-    row_writer_clear_null(writer, field_idx)
     slot_offset := writer.null_bitset_size + int(field_idx) * 8
     slot_ptr := transmute(^f64)&writer.buffer[slot_offset]
     slot_ptr^ = value
@@ -289,7 +291,6 @@ row_writer_write_string :: proc(writer: ^UnsafeRowWriter, field_idx: u32, value:
         return
     }
     
-    row_writer_clear_null(writer, field_idx)
     offset := writer.current_var_offset
     slot_offset := writer.null_bitset_size + int(field_idx) * 8
     (transmute(^u64)&writer.buffer[slot_offset])^ = (u64(offset) << 32) | u64(u32(length))
@@ -322,7 +323,6 @@ row_writer_write_decimal_large :: proc(writer: ^UnsafeRowWriter, field_idx: u32,
         return
     }
     
-    row_writer_clear_null(writer, field_idx)
     offset := writer.current_var_offset
     slot_offset := writer.null_bitset_size + int(field_idx) * 8
     (transmute(^u64)&writer.buffer[slot_offset])^ = (u64(offset) << 32) | u64(u32(length))

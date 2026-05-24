@@ -1,6 +1,7 @@
 package aggregate
 
 import "core:strconv"
+import "core:mem"
 
 import bp "../blueprint"
 import eng "../engine"
@@ -35,11 +36,13 @@ agg_is_float :: proc(tc: bp.FieldType) -> bool {
 // Called from parse_normal_record when agg_mode is active.
 agg_update_record :: proc(engine: ^eng.EngineInstance, record: []u8) {
     rounding := int(engine.config.decimal_rounding_mode)
+    zero_as_null := engine.config.zero_numerics_as_null
     for i in 0..<int(engine.agg_count) {
         def := &engine.agg_defs[i]
         state := &engine.agg_states[i]
         op := AggOp(def.op)
 
+        // COUNT(*) counts every record (including all-null rows), like Spark.
         if op == .CountStar {
             state.acc_i64 += 1
             continue
@@ -53,10 +56,14 @@ agg_update_record :: proc(engine: ^eng.EngineInstance, record: []u8) {
         raw := record[off : off + length]
         trimmed := wr.trim_space_bytes(raw)
 
+        // Null definition must match the full-parse path (field_parsers_flat.odin):
+        //   1) global blank_as_null / null_guard (is_field_null)
+        //   2) per-column null_value sentinel
+        //   3) zero_numerics_as_null (a parsed numeric 0 becomes null) — applied below
+        // so a pushed aggregate ignores exactly the rows Spark would see as null.
         if wr.is_field_null(engine, trimmed) do continue
-
-        if op == .CountCol {
-            state.acc_i64 += 1
+        if def.null_value_len > 0 &&
+           mem.compare(trimmed, def.null_value_ptr[:int(def.null_value_len)]) == 0 {
             continue
         }
 
@@ -65,7 +72,10 @@ agg_update_record :: proc(engine: ^eng.EngineInstance, record: []u8) {
         if agg_is_integral(tc) {
             val, ok := wr.parse_long_fast(trimmed)
             if !ok do continue
+            if zero_as_null && val == 0 do continue
             switch op {
+            case .CountCol:
+                state.acc_i64 += 1
             case .Sum:
                 state.seen = true
                 state.acc_i64 += val
@@ -79,13 +89,16 @@ agg_update_record :: proc(engine: ^eng.EngineInstance, record: []u8) {
                     state.seen = true
                     state.acc_i64 = val
                 }
-            case .CountStar, .CountCol:
+            case .CountStar:
                 // handled above
             }
         } else if tc == .Decimal {
             val, ok := dec.parse_decimal_fast(trimmed, int(def.precision), int(def.scale), rounding)
             if !ok do continue
+            if zero_as_null && val == 0 do continue
             switch op {
+            case .CountCol:
+                state.acc_i64 += 1
             case .Sum:
                 state.seen = true
                 state.acc_i128 += val
@@ -99,13 +112,16 @@ agg_update_record :: proc(engine: ^eng.EngineInstance, record: []u8) {
                     state.seen = true
                     state.acc_i128 = val
                 }
-            case .CountStar, .CountCol:
+            case .CountStar:
                 // handled above
             }
         } else if agg_is_float(tc) {
             val, ok := strconv.parse_f64(string(trimmed))
             if !ok do continue
+            if zero_as_null && val == 0.0 do continue
             switch op {
+            case .CountCol:
+                state.acc_i64 += 1
             case .Sum:
                 state.seen = true
                 state.acc_f64 += val
@@ -119,11 +135,15 @@ agg_update_record :: proc(engine: ^eng.EngineInstance, record: []u8) {
                     state.seen = true
                     state.acc_f64 = val
                 }
-            case .CountStar, .CountCol:
+            case .CountStar:
                 // handled above
             }
+        } else if op == .CountCol {
+            // String / Boolean / other non-numeric: not summable, but COUNT(col)
+            // still counts every non-null value (zero-as-null does not apply).
+            state.acc_i64 += 1
         }
-        // String / Boolean / Struct / Array: not aggregatable; silently skip.
+        // Other non-numeric SUM/MIN/MAX: not aggregatable; silently skip.
     }
 }
 

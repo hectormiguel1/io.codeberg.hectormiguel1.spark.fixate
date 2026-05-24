@@ -19,6 +19,7 @@ object PerformanceBenchmark {
       spark: SparkSession,
       listener: BenchmarkMetricListener,
       runBaseline: Boolean,
+      runBaseline2: Boolean,
       numFiles: Int,
       typeDir: File,
       flat: Boolean
@@ -102,8 +103,12 @@ object PerformanceBenchmark {
 
     val sizeGB = System.getProperty("benchmark.size.gb", "0.5").toDouble
     val targetSize = (sizeGB * 1024.0 * 1024.0 * 1024.0).toLong
+    // Baseline 1 (naive substring .map) and Baseline 2 (optimized JVM parser) are toggled
+    // independently, so a run can compare Fixate against either, both, or neither.
     val runBaseline =
       System.getProperty("benchmark.run.baseline", "true").toBoolean
+    val runBaseline2 =
+      System.getProperty("benchmark.run.baseline2", "false").toBoolean
     val numFiles = System.getProperty("benchmark.num.files", "5").toInt
 
     // Layout selects the record shape: "flat" (110 scalar columns) or "nested"
@@ -117,7 +122,8 @@ object PerformanceBenchmark {
     val typeDir = new File(benchmarkDir, layout)
 
     println(
-      s"Benchmark Target: $numFiles files, each >= $sizeGB GB, Layout: $layout (${schema.fields.length} columns), Run Baseline: $runBaseline"
+      s"Benchmark Target: $numFiles files, each >= $sizeGB GB, Layout: $layout (${schema.fields.length} columns), " +
+        s"Baseline1 (naive): $runBaseline, Baseline2 (optimized JVM): $runBaseline2"
     )
     BenchmarkOdinGenerator.generateFilesIfMissing(
       benchmarkDir,
@@ -137,11 +143,17 @@ object PerformanceBenchmark {
     } else {
       None
     }
+    val baseline2DfOpt = if (runBaseline2) {
+      Some(BenchmarkBaseline2.buildBaseline(spark, schema, typeDir, flat))
+    } else {
+      None
+    }
 
     executeBenchmark(
       readDf,
       baselineDfOpt,
-      BenchmarkContext(spark, listener, runBaseline, numFiles, typeDir, flat)
+      baseline2DfOpt,
+      BenchmarkContext(spark, listener, runBaseline, runBaseline2, numFiles, typeDir, flat)
     )
   }
 
@@ -153,6 +165,7 @@ object PerformanceBenchmark {
     val path = new File(typeDir, "benchmark_*.gz").getAbsolutePath
     val readDf = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
       .schema(schema)
       .option("io_buffer_size", (2 * 1024 * 1024).toString)
       .load(path)
@@ -165,6 +178,7 @@ object PerformanceBenchmark {
   private def executeBenchmark(
       readDf: DataFrame,
       baselineDfOpt: Option[DataFrame],
+      baseline2DfOpt: Option[DataFrame],
       ctx: BenchmarkContext
   ): Unit = {
     // 11 columns; the wide layout swaps in a nested struct column, the flat layout
@@ -191,74 +205,34 @@ object PerformanceBenchmark {
     val sumExprs = sumCols.map(c => sum(col(c)))
     val colCount = readDf.schema.fields.length
 
-    // (id, label, mkFixateDf, mkBaselineDf). DataFrames are thunks rebuilt per run
-    // (see runPhase: defeats shuffle-output reuse for the aggregate phases). The naive
-    // baseline parses the full record once into a DataFrame (as a typical pipeline does)
-    // and runs each query on it — no per-query hand-tuned column pruning, which is the
-    // realistic real-world comparison.
-    val phases: Seq[(Int, String, () => DataFrame, () => Option[DataFrame])] =
+    // (id, label, op). Each phase is a single query op applied identically to the Fixate
+    // source and to whichever baselines are enabled. DataFrames are rebuilt per run via
+    // thunks (see runPhase: defeats shuffle-output reuse for the aggregate phases). The
+    // baselines parse the full record once into a DataFrame (as a typical pipeline does)
+    // and run each query on it — no per-query hand-tuned column pruning, the realistic
+    // real-world comparison.
+    val phases: Seq[(Int, String, DataFrame => DataFrame)] =
       Seq(
-        (
-          1,
-          s"PHASE 1: FULL SCHEMA ($colCount COLUMNS)",
-          () => readDf,
-          () => baselineDfOpt
-        ),
-        (
-          2,
-          "PHASE 2: COLUMN PRUNING (11 COLUMNS SELECT)",
-          () => readDf.select(prunedColumns.map(col): _*),
-          () => baselineDfOpt.map(_.select(prunedColumns.map(col): _*))
-        ),
-        (
-          3,
-          "PHASE 3: LIMIT QUERY (100,000 ROWS)",
-          () => readDf.limit(100000),
-          () => baselineDfOpt.map(_.limit(100000))
-        ),
-        (
-          4,
-          "PHASE 4: PREDICATE PUSHDOWN (str_1 = 'str_val')",
-          () => readDf.filter("str_1 = 'str_val'"),
-          () => baselineDfOpt.map(_.filter("str_1 = 'str_val'"))
-        ),
-        (
-          5,
-          "PHASE 5: COUNT(*) AGGREGATE",
-          () => readDf.agg(countAgg.head, countAgg.tail: _*),
-          () => baselineDfOpt.map(_.agg(countAgg.head, countAgg.tail: _*))
-        ),
-        (
-          6,
-          "PHASE 6: SUM AGGREGATE (7 NUMERIC COLUMNS)",
-          () => readDf.agg(sumExprs.head, sumExprs.tail: _*),
-          () => baselineDfOpt.map(_.agg(sumExprs.head, sumExprs.tail: _*))
-        ),
+        (1, s"PHASE 1: FULL SCHEMA ($colCount COLUMNS)", (df: DataFrame) => df),
+        (2, "PHASE 2: COLUMN PRUNING (11 COLUMNS SELECT)",
+          (df: DataFrame) => df.select(prunedColumns.map(col): _*)),
+        (3, "PHASE 3: LIMIT QUERY (100,000 ROWS)",
+          (df: DataFrame) => df.limit(100000)),
+        (4, "PHASE 4: PREDICATE PUSHDOWN (str_1 = 'str_val')",
+          (df: DataFrame) => df.filter("str_1 = 'str_val'")),
+        (5, "PHASE 5: COUNT(*) AGGREGATE",
+          (df: DataFrame) => df.agg(countAgg.head, countAgg.tail: _*)),
+        (6, "PHASE 6: SUM AGGREGATE (7 NUMERIC COLUMNS)",
+          (df: DataFrame) => df.agg(sumExprs.head, sumExprs.tail: _*)),
         // int_1 = rowIdx+1 (ascending, unique per row) -> int_1 < 500000 is selective.
-        (
-          7,
-          "PHASE 7: PROJECTION + PREDICATE (4 cols, int_1 < 500000)",
-          () => readDf.select("str_1", "str_2", "int_1", "int_2").filter(col("int_1") < 500000),
-          () => baselineDfOpt.map(_.select("str_1", "str_2", "int_1", "int_2").filter(col("int_1") < 500000))
-        ),
-        (
-          8,
-          "PHASE 8: FILTER + SUM AGGREGATE (sum(int_2) where int_1 < 500000)",
-          () => readDf.filter(col("int_1") < 500000).agg(sum(col("int_2"))),
-          () => baselineDfOpt.map(_.filter(col("int_1") < 500000).agg(sum(col("int_2"))))
-        ),
-        (
-          9,
-          "PHASE 9: SELECTIVE PREDICATE (int_1 < 500000)",
-          () => readDf.filter(col("int_1") < 500000),
-          () => baselineDfOpt.map(_.filter(col("int_1") < 500000))
-        ),
-        (
-          10,
-          "PHASE 10: FILTER ON PRUNED COLUMN (select str_1,str_2 where int_1 < 500000)",
-          () => readDf.select("str_1", "str_2").filter(col("int_1") < 500000),
-          () => baselineDfOpt.map(_.select("str_1", "str_2").filter(col("int_1") < 500000))
-        )
+        (7, "PHASE 7: PROJECTION + PREDICATE (4 cols, int_1 < 500000)",
+          (df: DataFrame) => df.select("str_1", "str_2", "int_1", "int_2").filter(col("int_1") < 500000)),
+        (8, "PHASE 8: FILTER + SUM AGGREGATE (sum(int_2) where int_1 < 500000)",
+          (df: DataFrame) => df.filter(col("int_1") < 500000).agg(sum(col("int_2")))),
+        (9, "PHASE 9: SELECTIVE PREDICATE (int_1 < 500000)",
+          (df: DataFrame) => df.filter(col("int_1") < 500000)),
+        (10, "PHASE 10: FILTER ON PRUNED COLUMN (select str_1,str_2 where int_1 < 500000)",
+          (df: DataFrame) => df.select("str_1", "str_2").filter(col("int_1") < 500000))
       )
 
     // -Dbenchmark.phases=5,6 runs a subset (e.g. to perf-profile the aggregate
@@ -272,13 +246,14 @@ object PerformanceBenchmark {
       .toSet
 
     val results = phases.filter(p => selected.contains(p._1)).map {
-      case (_, label, mkFixate, mkBaseline) =>
+      case (_, label, op) =>
         (
           label,
           BenchmarkPhaseRunner.runPhase(
             label,
-            mkFixate,
-            mkBaseline,
+            () => op(readDf),
+            () => baselineDfOpt.map(op),
+            () => baseline2DfOpt.map(op),
             3,
             ctx.spark,
             ctx.listener
@@ -289,12 +264,13 @@ object PerformanceBenchmark {
     val exactBytes = (1 to ctx.numFiles)
       .map(i => new File(ctx.typeDir, s"benchmark_$i.gz").length())
       .sum
-    printComprehensiveResults(exactBytes, ctx.runBaseline, results)
+    printComprehensiveResults(exactBytes, ctx.runBaseline, ctx.runBaseline2, results)
   }
 
   private def printComprehensiveResults(
       exactBytes: Long,
       runBaseline: Boolean,
+      runBaseline2: Boolean,
       results: Seq[(String, PhaseResult)]
   ): Unit = {
     val sizeGB = exactBytes.toDouble / (1024 * 1024 * 1024)
@@ -312,7 +288,7 @@ object PerformanceBenchmark {
       f"-----------------------------------------------------------------"
     )
     results.foreach { case (label, res) =>
-      printPhaseReport(label, runBaseline, res)
+      printPhaseReport(label, runBaseline, runBaseline2, res)
     }
     println(
       f"================================================================="
@@ -322,20 +298,22 @@ object PerformanceBenchmark {
   private def printPhaseReport(
       phaseName: String,
       runBaseline: Boolean,
+      runBaseline2: Boolean,
       res: PhaseResult
   ): Unit = {
     println(phaseName)
     if (runBaseline) {
-      println(
-        f"  - Naive Substring Baseline: ${res.avgBaselineSec}%.3f seconds"
-      )
-      println(f"  - Fixate Panama (Native):   ${res.avgFixateSec}%.3f seconds")
-      println(
-        f"  - Speedup Factor:           ${res.avgBaselineSec / res.avgFixateSec}%.2f x faster!"
-      )
-    } else {
-      println(f"  - Naive Substring Baseline: DISABLED")
-      println(f"  - Fixate Panama (Native):   ${res.avgFixateSec}%.3f seconds")
+      println(f"  - Baseline 1 (Naive Substring):  ${res.avgBaselineSec}%.3f seconds")
+    }
+    if (runBaseline2) {
+      println(f"  - Baseline 2 (Optimized JVM):    ${res.avgBaseline2Sec}%.3f seconds")
+    }
+    println(f"  - Fixate Panama (Native):        ${res.avgFixateSec}%.3f seconds")
+    if (runBaseline) {
+      println(f"  - Speedup vs Baseline 1:         ${res.avgBaselineSec / res.avgFixateSec}%.2f x faster!")
+    }
+    if (runBaseline2) {
+      println(f"  - Speedup vs Baseline 2:         ${res.avgBaseline2Sec / res.avgFixateSec}%.2f x faster!")
     }
     println(
       f"-----------------------------------------------------------------"

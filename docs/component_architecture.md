@@ -82,7 +82,7 @@ classDiagram
     FixatePartitionReaderFactory --> FixatePartitionReader
     FixatePartitionReader --> FixateBackgroundReader
 
-    classDef green fill:#243a21,stroke:#4e9a43,color:#e6e6e6
+    classDef green fill:#3b1f4f,stroke:#c084fc,stroke-width:2px,color:#f1f5f9
 ```
 
 ### 1.2 FixateDataSource
@@ -96,7 +96,7 @@ Implements all four pushdown interfaces. Key decisions:
 - **Column pruning**: the pruned schema is stored and later forwarded to both the schema compiler and the native engine. Only pruned columns are compiled into the blueprint.
 - **Limit**: `pushLimit` stores the value and returns `false` so Spark re-enforces the limit as a safety net.
 - **Filters**: `isFilterSupported` accepts comparisons (`EqualTo`, `LessThan`, `LessThanOrEqual`, `GreaterThan`, `GreaterThanOrEqual`) on top-level `StringType`, `IntegerType`, and `LongType` columns only. All other filter shapes are returned unsupported to Spark.
-- **Aggregates**: delegates to `FixateAggregateCompiler.compile`. Immediately declines (returns `false`) when any filters are already pushed, because the native aggregate accumulator path processes all records without filter evaluation.
+- **Aggregates**: delegates to `FixateAggregateCompiler.compile`. Composes with filter pushdown — the native aggregate accumulator path evaluates any pushed filters before accumulating, so a pushed filter and a pushed aggregate operate over the same matching-row set. Declines (returns `false`) only when the aggregation has a GROUP BY or an unsupported function.
 
 ### 1.4 FixateBatch
 
@@ -136,9 +136,9 @@ Column lengths are resolved as:
 2. `col.<fieldName>.length` reader option.
 3. `0` — causes a validation error for non-struct/non-array leaf fields.
 
-Supported types: `StringType`, `IntegerType`, `LongType`, `StructType`, `ArrayType`, `DecimalType`, `BooleanType`, `DoubleType`, `FloatType`, `ShortType`, `ByteType`. `DateType` and `TimestampType` throw `UnsupportedOperationException`.
+Supported types: `StringType`, `IntegerType`, `LongType`, `StructType`, `ArrayType`, `DecimalType`, `BooleanType`, `DoubleType`, `FloatType`, `ShortType`, `ByteType`, `DateType`, `TimestampType`. Any other type throws `UnsupportedOperationException`.
 
-Boolean fields read an optional `true_value` from field metadata and allocate an off-heap copy of those bytes for the native engine to compare against.
+Boolean fields read an optional `true_value` from field metadata and allocate an off-heap copy of those bytes for the native engine to compare against. Every leaf field also carries optional `null_value` (per-column null sentinel) and `format` (Date/Timestamp parse pattern) strings copied off-heap. `DateType` / `TimestampType` are parsed with `fixdatetime` (`datetime/datetime.odin`) using the `format` pattern, falling back to integer epoch parsing when no `format` is supplied.
 
 ### 1.8 FixateAggregateCompiler
 
@@ -149,6 +149,8 @@ Translates a `Aggregation` (DSv2 aggregate expression) into a `FixateAggSpec`, o
 - The source column must have a numeric type (Integer, Long, Decimal, Float, Double, Short, Byte).
 
 The partial-aggregate output schema follows Spark's own rules for intermediate types (e.g., `SUM(IntegerType)` → `LongType`; `SUM(DecimalType(p,s))` → `DecimalType(min(38, p+10), s)`) so that Spark's final-merge step lines up correctly.
+
+Each `FixateAggDef` also carries the source column's `null_value` field metadata (a per-column null sentinel). `FixatePartitionReader.setupAggregates()` serializes these into the 32-byte `FixateAggDef` array (`null_value_len` at offset 12, `null_value_ptr` at offset 16, each sentinel copied to its own arena segment), so the native accumulator applies the same null definition as the full-parse path.
 
 ### 1.9 FixateFilterCompiler
 
@@ -174,12 +176,15 @@ Panama `StructLayout` definitions that exactly mirror the Odin structs:
 
 | Layout constant | Odin struct | Size |
 |---|---|---|
-| `FieldDefinitionLayout` | `FieldDefinition` | 64 bytes |
+| `FieldDefinitionLayout` | `FieldDefinition` | 96 bytes |
 | `EngineConfigLayout` | `EngineConfig` | 64 bytes |
 | `OutputRowSlotLayout` | _(output row slot)_ | 16 bytes |
 | `RingBuffer1HeaderLayout` | `RingBuffer1Header` | 152 bytes (cache-line padded) |
 | `RingBuffer2HeaderLayout` | _(legacy)_ | 64 bytes |
-| `FilterDefinitionLayout` | `FilterDefinition` | 40 bytes |
+| `FilterDefinitionLayout` | `FilterDefinition` | 48 bytes |
+| _(no dedicated layout; serialized inline at 32-byte stride)_ | `FixateAggDef` | 32 bytes |
+
+`EngineConfigLayout` carries `compressed` (`JAVA_BOOLEAN`) at byte offset 6 — formerly a padding byte — followed by one padding byte; the struct remains 64 bytes. `FixatePartitionReader.setupBlueprintsAndConfig()` writes it from the `compression` reader option, and `FixateAggDef`'s `null_value_ptr` (offset 16) / `null_value_len` (offset 12) carry the per-column null sentinel for aggregate null-parity.
 
 ---
 
@@ -212,7 +217,7 @@ flowchart LR
         gcc["fixate_get_column_cycles()"]:::orange
     end
 
-    classDef orange fill:#3e2d21,stroke:#d27b19,color:#e6e6e6
+    classDef orange fill:#1e3a5f,stroke:#60a5fa,stroke-width:2px,color:#f1f5f9
 ```
 
 | Export | Purpose |
@@ -228,7 +233,7 @@ flowchart LR
 | `fixate_wait_for_space` | Semaphore wait until Ring Buffer 1 has write capacity. |
 | `fixate_get_metrics` | Reads stall counters into a `MetricsStruct`. |
 | `fixate_get_column_cycles` | Reads per-column CPU cycle profiling counters. |
-| `fixate_set_aggregates` | Configures aggregate mode. Must be called after `fixate_initialize` and before the first `fixate_next_rows`. |
+| `fixate_set_aggregates` | Configures aggregate mode (copies the 32-byte `FixateAggDef` array, incl. per-column null sentinels, into the inline `MAX_AGGS`-capacity state). Must be called after `fixate_initialize` and before the first `fixate_next_rows`. |
 
 ### 2.2 EngineInstance (`engine/engine.odin`)
 
@@ -246,7 +251,7 @@ The central state struct. All memory pointed to by its fields lives within the s
 | `local_buf` | 1 MB decompression output buffer |
 | `row_buffer` | Single-row scratch buffer (`max_row_size + 64 KB`) |
 | `batch_row_buffer` | 4 MB batch buffer; UnsafeRows written contiguously, 8-byte aligned |
-| `dec` / `dec_initialized` | zlib-ng decompressor state |
+| `dec` / `dec_initialized` | zlib-ng decompressor state; initialized only when `config.compressed` (gzip). Plaintext input copies bytes verbatim and never sets these up. |
 | `fixed_bounds_safe` | When `true`, per-field bounds checks are skipped on the hot path |
 | `filters` / `filter_count` | Compiled pushed filter array |
 | `agg_mode` / `agg_defs` / `agg_states` | Aggregate accumulator state |
@@ -267,9 +272,13 @@ The central state struct. All memory pointed to by its fields lives within the s
 - `HalfEven = 1` — Banker's rounding; round half to even.
 - `Down = 2` — truncate towards zero.
 
+**Compression** (`EngineConfig.compressed: bool`, byte offset 6 — formerly a padding byte, struct stays 64 bytes):
+- `false` (default) — input is plaintext; bytes are copied verbatim through `io_thread_copy_chunk`.
+- `true` — input is gzip/zlib; bytes are inflated through `io_thread_decompress_chunk` (zlib-ng, `windowBits = 47`).
+
 ### 2.3 Blueprint & ParseSchedule (`blueprint/blueprint.odin`)
 
-`FieldDefinition` is the recursive schema tree. Each node carries `type_code`, `offset`, `length`, and type-specific fields (`nested_fields` + `field_count` for structs; `array_element` + `array_count` for arrays; `precision` + `scale` for decimals; `true_value_ptr` + `true_value_len` for booleans).
+`FieldDefinition` (96 bytes, `#assert`-enforced) is the recursive schema tree. Each node carries `type_code`, `offset`, `length`, and type-specific fields (`nested_fields` + `field_count` for structs; `array_element` + `array_count` for arrays; `precision` + `scale` for decimals; `true_value_ptr` + `true_value_len` for booleans), plus the common `null_value_ptr` + `null_value_len` (per-column null sentinel) and `format_ptr` + `format_len` (Date/Timestamp parse pattern) carried on every leaf.
 
 `build_parse_schedule` flattens the tree into a sequential `ParseInstruction` slice. Each instruction contains the same fields as `FieldDefinition` plus `nested_start` and `nested_count` indices to locate child instructions within the same flat slice. The hot path iterates this flat array rather than recursing, improving branch predictability and cache locality.
 
@@ -277,7 +286,10 @@ The central state struct. All memory pointed to by its fields lives within the s
 
 ### 2.4 Parser Loop (`parser/`)
 
-**`io_thread_decompress_chunk`** — drains available bytes from Ring Buffer 1 using `rb1_unread_data`, copies them into the engine's `rb1_temp_buf` handling wrap-around, then feeds them to `zlib-ng`. Decompressed bytes accumulate in `local_buf` up to `local_write_offset`.
+**Decode step (compression-aware).** `fixate_next_row_loop_step` branches on `config.compressed`:
+
+- **`io_thread_decompress_chunk`** (gzip) — drains available bytes from Ring Buffer 1 using `rb1_unread_data`, copies them into the engine's `rb1_temp_buf` handling wrap-around, then feeds them to `zlib-ng`. Decompressed bytes accumulate in `local_buf` up to `local_write_offset`.
+- **`io_thread_copy_chunk`** (plaintext, default) — the bytes in Ring Buffer 1 *are* the records, so they are copied verbatim into `local_buf` (handling the ring wrap-around) instead of inflated. The read pointer is advanced and the space semaphore posted exactly as in the inflate path. The decompressor is never initialized when `config.compressed == false`.
 
 **`io_thread_ensure_buffer_space`** — when `local_buf` is nearly full, shifts the unprocessed portion (from `local_read_offset` to `local_write_offset`) to the front.
 
@@ -291,18 +303,19 @@ The central state struct. All memory pointed to by its fields lives within the s
 
 `parse_field_flat` is the hot-path entry point driven by the flat `ParseSchedule`. It executes a single `#partial switch` on `inst.type_code`, then:
 
-1. Calls `is_field_null` (blank-as-null + null guard check) after trimming.
+1. Calls `is_field_null` (blank-as-null + global null guard) after trimming, then checks the per-column `null_value` sentinel.
 2. For numerics: calls `parse_long_fast`, validates bounds, optionally applies `zero_numerics_as_null`.
 3. For float/double: calls `strconv.parse_f64`.
 4. For decimal: calls `decimal.parse_decimal_fast` with precision, scale, and rounding mode.
-5. For struct: delegates to `write_nested_struct_flat`.
-6. For array: delegates to `write_nested_array_flat`.
+5. For date/timestamp: when `format_len > 0`, calls the `fixdatetime` parser with the pattern (producing epoch-days `i32` / epoch-micros `i64`); otherwise parses the field as an integer epoch value.
+6. For struct: delegates to `write_nested_struct_flat`.
+7. For array: delegates to `write_nested_array_flat`.
 
 When `fixed_bounds_safe` is `true`, the per-field `start + length > len(record)` check is skipped.
 
 ### 2.6 Integer Parser (`writer/integer_parser.odin`)
 
-`parse_int_fast` and `parse_long_fast` skip leading spaces and accumulate ASCII digit values in a single pass. They return `{0, false}` immediately on any non-digit non-space character. The caller falls back to `trim_space_bytes` only when the fast parse fails.
+`parse_int_fast` and `parse_long_fast` skip leading spaces and accumulate ASCII digit values in a single pass. They return `{0, false}` immediately on any non-digit non-space character. The caller falls back to `trim_space_bytes` only when the fast parse fails. `parse_long_fast` also **skips the per-digit overflow-guard divide for ≤18-digit inputs** (10^18 − 1 < i64 max cannot overflow), keeping the precise per-digit guard only for 19+ digit inputs — the common fixed-width numeric case avoids a hardware divide per digit.
 
 ### 2.7 Decimal Parser (`decimal/decimal_parser.odin`)
 
@@ -317,6 +330,8 @@ Generic over the accumulator type via Odin's parametric procedures (`T = i64` fo
 - **Primitive writers** (`row_writer_write_int`, `row_writer_write_long`, etc.) write directly into the 8-byte fixed slot at `null_bitset_size + fieldIndex * 8`.
 - **Variable-length writers** (`row_writer_write_string`, `row_writer_write_decimal_large`) append data to the variable-width section and store a packed `(offset:32 | length:32)` word in the fixed slot. Each variable-width block is padded to an 8-byte boundary.
 - `row_writer_write_null` sets bit `fieldIndex` in the null bitset and writes zero to the fixed slot.
+
+**Null-bitset invariant (write-exactly-once).** `row_writer_init` zeroes the entire null bitset once (nested arrays via `write_nested_array_init`). **Every field is written exactly once — a value OR a null, never both** — and the typed `row_writer_write_*` procedures therefore **do not clear the per-field null bit** (it is already 0). Only `row_writer_write_null` *sets* a bit. This removed a per-field read-modify-write on a hot cache line (measurable at 100+ columns/row) and the write-after-write hazard between adjacent same-word field writes. The corollary: row builders must null only the fields a record type does **not** populate, never "null all then overwrite" — pre-nulling a field that is later given a value would leave it marked null (a real bug, since fixed, in `write_header_row` / `write_trailer_row`).
 
 `UnsafeArrayWriter` follows Spark's `UnsafeArrayData` layout: an 8-byte element count header, a null bitset, fixed element slots, and a variable-width section.
 
@@ -346,9 +361,11 @@ Wraps zlib-ng (a high-performance fork of zlib) via Odin's `foreign import` syst
 
 ### 2.12 Aggregate Accumulators (`aggregate/aggregate.odin`)
 
-`agg_update_record` is called from `parse_next_record` for each DATA record when `agg_mode` is active. It iterates the `agg_defs` array and updates the corresponding `AggState` accumulator, using the decimal parser for `Decimal` type columns and `strconv.parse_f64` for float/double columns.
+`agg_update_record` is called from `parse_next_record` for each DATA record when `agg_mode` is active. It iterates the `agg_defs` array and updates the corresponding `AggState` accumulator, using the decimal parser for `Decimal` type columns and `strconv.parse_f64` for float/double columns. It applies the **same null definition as the full-parse path** before accumulating, in order: global `blank_as_null` / `null_guard` (`is_field_null`), the per-column `null_value` sentinel (`def.null_value_ptr/_len`), and `zero_numerics_as_null` (a parsed numeric `0` becomes null). `COUNT(*)` counts every DATA record (including all-null rows); `COUNT(col)` and `SUM/MIN/MAX` ignore nulls.
 
-`agg_emit_partial` is called exactly once at EOF. It builds a single `UnsafeRow` with the partial aggregate results: `COUNT*` and `COUNT(col)` use `row_writer_write_long` (always non-null, even for zero counts); `SUM/MIN/MAX` write null when `state.seen == false`. Decimal SUM output precision is `min(38, source_precision + 10)`. The completed row pointer is returned to Spark as the sole output of the partition.
+The accumulator state lives inline in `EngineInstance` (`agg_defs` / `agg_states`, fixed capacity `MAX_AGGS = 64`), so it is part of the one-shot arena allocation and `fixate_set_aggregates` performs no heap allocation.
+
+`agg_emit_partial` is called exactly once at EOF. It builds a single `UnsafeRow` with the partial aggregate results: `COUNT*` and `COUNT(col)` use `row_writer_write_long` (always non-null, even for zero counts); `SUM/MIN/MAX` write **NULL** (not 0) when `state.seen == false`, i.e. over zero non-null values. Decimal SUM output precision is `min(38, source_precision + 10)`. The completed row pointer is returned to Spark as the sole output of the partition; Spark merges partials across partitions (`supportCompletePushDown = false`).
 
 ---
 
@@ -383,4 +400,4 @@ The zlib-ng repository is cloned with `--depth 1` and built via CMake with `-DZL
 | `benchmark` | Runs `PerformanceBenchmark` main class with full Panama / preview JVM flags |
 | `clean` | Clean both modules |
 
-Benchmark variables: `BENCHMARK_SIZE` (default `0.5` GB), `BENCHMARK_FILES` (default `5`), `BENCHMARK_BASELINE` (default `true`).
+Benchmark variables: `BENCHMARK_SIZE` (default `0.5` GB), `BENCHMARK_FILES` (default `5`), `BENCHMARK_BASELINE` (default `true`, wired to `-Dbenchmark.run.baseline` — Baseline 1, naive substring). `PerformanceBenchmark` also reads `-Dbenchmark.run.baseline2` (default `false`, Baseline 2 — optimized hand-rolled `.mapPartitions` JVM parser), `-Dbenchmark.layout` (`flat` / `nested`), and `-Dbenchmark.phases` (default `1,2,3,4,5,6,7,8,9,10`). The two baseline flags are independent.

@@ -48,18 +48,32 @@ parse_long_fast :: proc(s: []u8) -> (val: i64, ok: bool) {
         idx = 1
     }
     if idx >= len(s) do return 0, false
-    
+
     accum: u64 = 0
-    limit: u64 = neg ? 9223372036854775808 : 9223372036854775807
-    
+    num_digits := len(s) - idx
+
     #no_bounds_check {
-        for idx < len(s) {
-            c := s[idx]
-            if !intrinsics.expect(c >= '0' && c <= '9', true) do return 0, false
-            digit := u64(c - '0')
-            if accum > (limit - digit) / 10 do return 0, false
-            accum = accum * 10 + digit
-            idx += 1
+        if num_digits <= 18 {
+            // Up to 18 digits cannot overflow i64 (max value 10^18 - 1 < 9.22e18), so the
+            // per-digit overflow guard (a hardware divide) is statically unnecessary. This
+            // is the common case for fixed-width numeric columns.
+            for idx < len(s) {
+                c := s[idx]
+                if !intrinsics.expect(c >= '0' && c <= '9', true) do return 0, false
+                accum = accum * 10 + u64(c - '0')
+                idx += 1
+            }
+        } else {
+            // 19+ digits may overflow: keep the precise per-digit guard.
+            limit: u64 = neg ? 9223372036854775808 : 9223372036854775807
+            for idx < len(s) {
+                c := s[idx]
+                if !intrinsics.expect(c >= '0' && c <= '9', true) do return 0, false
+                digit := u64(c - '0')
+                if accum > (limit - digit) / 10 do return 0, false
+                accum = accum * 10 + digit
+                idx += 1
+            }
         }
     }
     return neg ? -i64(accum) : i64(accum), true

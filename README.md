@@ -7,19 +7,21 @@ Fixate is an Apache Spark **DataSource V2** connector that reads fixed-width (an
 ## Table of Contents
 
 1. [Architecture Overview](#architecture-overview)
-2. [Threading Model](#threading-model)
-3. [Off-Heap Memory Layout](#off-heap-memory-layout)
-4. [DataSource V2 Class Flow](#datasource-v2-class-flow)
-5. [Supported Spark Types](#supported-spark-types)
-6. [Schema Definition & Column Mapping](#schema-definition--column-mapping)
-7. [Query Pushdowns](#query-pushdowns)
-8. [Reader Options](#reader-options)
-9. [Null Handling](#null-handling)
-10. [Parse Modes](#parse-modes)
-11. [Build Instructions](#build-instructions)
-12. [Testing](#testing)
-13. [Performance Benchmark](#performance-benchmark)
-14. [Known Limitations](#known-limitations)
+2. [Compression / Input Format](#compression--input-format)
+3. [Threading Model](#threading-model)
+4. [Off-Heap Memory Layout](#off-heap-memory-layout)
+5. [DataSource V2 Class Flow](#datasource-v2-class-flow)
+6. [Supported Spark Types](#supported-spark-types)
+7. [Schema Definition & Column Mapping](#schema-definition--column-mapping)
+8. [Query Pushdowns](#query-pushdowns)
+9. [Reader Options](#reader-options)
+10. [Null Handling](#null-handling)
+11. [Parse Modes](#parse-modes)
+12. [UnsafeRow Writer Invariant](#unsaferow-writer-invariant)
+13. [Build Instructions](#build-instructions)
+14. [Testing](#testing)
+15. [Performance Benchmark](#performance-benchmark)
+16. [Known Limitations](#known-limitations)
 
 ---
 
@@ -30,9 +32,9 @@ Fixate is an Apache Spark **DataSource V2** connector that reads fixed-width (an
 flowchart TD
     FS["Hadoop FileSystem\n(local / HDFS / S3 / GCS)"]:::blue
     BGReader["FixateBackgroundReader\nScala daemon thread\nreads io_buffer_size chunks"]:::green
-    RB1["Ring Buffer 1\noff-heap compressed bytes\nPanama Arena"]:::blue
+    RB1["Ring Buffer 1\noff-heap raw input bytes\n(plaintext or gzip)\nPanama Arena"]:::blue
     NativeEngine["Native Odin Engine\nruns on Spark task thread\nvia fixate_next_rows downcall"]:::orange
-    ZLIB["zlib-ng\nstatically linked\nauto GZIP/zlib detection"]:::orange
+    ZLIB["zlib-ng (if compression=gzip)\nstatically linked\nauto GZIP/zlib detection\nelse verbatim copy"]:::orange
     SIMD["SIMD Delimiter Scanner\nAVX2 → SSE2 → scalar\nchosen at init"]:::orange
     Parser["Field Parser\nzero-trim int/long\ndecimal i64/i128 fast path\nUnsafeRow serialization"]:::orange
     BatchBuf["4 MB Batch Row Buffer\noff-heap UnsafeRow bytes"]:::blue
@@ -40,7 +42,7 @@ flowchart TD
     Catalyst["Catalyst Execution Engine\nWhole-Stage Code Generation"]:::green
 
     FS --> BGReader
-    BGReader -->|"writes compressed bytes\natomic write_ptr"| RB1
+    BGReader -->|"writes raw input bytes\natomic write_ptr"| RB1
     RB1 --> NativeEngine
     NativeEngine --> ZLIB
     NativeEngine --> SIMD
@@ -49,9 +51,9 @@ flowchart TD
     BatchBuf -->|"(addr, size) array\nisTrivial Panama downcall"| SparkTask
     SparkTask --> Catalyst
 
-    classDef green fill:#243a21,stroke:#4e9a43,color:#e6e6e6
-    classDef blue  fill:#212e3e,stroke:#4a76a8,color:#e6e6e6
-    classDef orange fill:#3e2d21,stroke:#d27b19,color:#e6e6e6
+    classDef green fill:#3b1f4f,stroke:#c084fc,stroke-width:2px,color:#f1f5f9
+    classDef blue fill:#1f3b2f,stroke:#4ade80,stroke-width:2px,color:#f1f5f9
+    classDef orange fill:#1e3a5f,stroke:#60a5fa,stroke-width:2px,color:#f1f5f9
 ```
 
 ### Key design principles
@@ -60,7 +62,55 @@ flowchart TD
 - **Batch pull API.** The Spark task thread calls `fixate_next_rows(engine, 2048, ptrArray, sizeArray)` and receives up to `MAX_BATCH_SIZE` (2048) UnsafeRow pointers per downcall. The downcall is annotated `Linker.Option.isTrivial()` — no GC safepoint transition, no stop-the-world overhead.
 - **SIMD delimiter scanning.** The Odin engine selects AVX2 (32-byte vectors) or SSE2 (16-byte vectors) at initialization based on CPU feature flags, with a scalar fallback for tail bytes.
 - **Zero-trim numeric parsing.** Integer and long parsers skip leading spaces and accumulate digits in one pass, avoiding an explicit whitespace-strip phase for well-formed numeric fields.
-- **zlib-ng decompression.** Statically linked. Initialized with `windowBits = 47` (= 15 + 32) for automatic GZIP/zlib/deflate header detection.
+- **zlib-ng decompression.** Statically linked. Initialized with `windowBits = 47` (= 15 + 32) for automatic GZIP/zlib/deflate header detection. **Only initialized when the input is gzip** (`compression=gzip`).
+- **Plaintext fast path.** The default `compression=none` reads uncompressed input: bytes drained from Ring Buffer 1 are copied verbatim into the decode buffer (`io_thread_copy_chunk`) with no inflate step, and the decompressor is never set up.
+
+---
+
+## Compression / Input Format
+
+Fixate reads either plaintext or gzip-compressed input. The `compression` reader option selects the path; **the default is `none` (plaintext)** — gzip input must opt in with `.option("compression", "gzip")`.
+
+```mermaid
+%%{init: {'theme':'dark'}}%%
+flowchart TD
+    Opt["compression option\n(default: none)"]:::green
+    Validate["validateCompression()\npeek leading magic bytes"]:::green
+    Conflict{"declared format\nmatches content?"}:::green
+    FailFast["throw IllegalArgumentException\nclear mismatch / unsupported-format message"]:::green
+    SetCfg["EngineConfig.compressed\n(byte offset 6)"]:::blue
+    Drain["drain bytes from Ring Buffer 1"]:::orange
+    PathQ{"compressed?"}:::orange
+    Copy["io_thread_copy_chunk\nverbatim memcpy → decode buffer\n(decompressor never initialized)"]:::orange
+    Inflate["io_thread_decompress_chunk\nzlib-ng inflate (windowBits 47)\n→ decode buffer"]:::orange
+    Parse["record demarcation + field parsing"]:::orange
+
+    Opt --> Validate --> Conflict
+    Conflict -->|"mismatch / unsupported"| FailFast
+    Conflict -->|ok| SetCfg
+    SetCfg --> Drain --> PathQ
+    PathQ -->|"false (plaintext)"| Copy --> Parse
+    PathQ -->|"true (gzip)"| Inflate --> Parse
+
+    classDef green fill:#3b1f4f,stroke:#c084fc,stroke-width:2px,color:#f1f5f9
+    classDef blue fill:#1f3b2f,stroke:#4ade80,stroke-width:2px,color:#f1f5f9
+    classDef orange fill:#1e3a5f,stroke:#60a5fa,stroke-width:2px,color:#f1f5f9
+```
+
+### Compression-mismatch fail-fast
+
+Before opening the stream, `FixatePartitionReader.validateCompression()` peeks the file's leading bytes and throws a clear `IllegalArgumentException` if the declared `compression` contradicts the content, instead of silently emitting garbage (gzip read as plaintext) or hitting a cryptic inflate error. It recognizes these magic numbers via `detectCompression`:
+
+| Format | Magic bytes | Engine support |
+|---|---|---|
+| gzip | `1f 8b` | supported (inflated) |
+| zstd | `28 b5 2f fd` / `37 a4 30 ec` (dictionary) | unsupported → error |
+| xz | `fd 37 7a 58 5a 00` | unsupported → error |
+| bzip2 | `42 5a 68` (`BZh`) | unsupported → error |
+| lz4 | `04 22 4d 18` | unsupported → error |
+| snappy (framed) | `ff 06 00 00` | unsupported → error |
+
+The engine only supports gzip/zlib, so any other recognized format is reported as unsupported. A weak 2-byte zlib heuristic (`looksLikeZlib`) — deflate method with a header that is a multiple of 31 — is consulted **only** in the `compression=gzip` direction, because it collides with numeric plaintext (e.g. a field starting with `80…`).
 
 ---
 
@@ -83,8 +133,8 @@ sequenceDiagram
 
     loop batch pull
         S->>OE: fixate_next_rows(engine, 2048, ptrs, sizes)
-        OE->>RB: read compressed bytes [readPtr advance]
-        OE->>OE: zlib-ng decompress → local_buf
+        OE->>RB: read input bytes [readPtr advance]
+        OE->>OE: gzip → zlib-ng inflate, else copy verbatim → local_buf
         OE->>OE: SIMD scan for delimiter
         OE->>OE: parse fields → UnsafeRow in batch_row_buffer
         OE-->>S: returns row count (or -2 if stalled)
@@ -228,8 +278,8 @@ classDiagram
     FixatePartitionReader --> FixateBackgroundReader
     FixatePartitionReader --> NativeOdinEngine
 
-    classDef green fill:#243a21,stroke:#4e9a43,color:#e6e6e6
-    classDef orange fill:#3e2d21,stroke:#d27b19,color:#e6e6e6
+    classDef green fill:#3b1f4f,stroke:#c084fc,stroke-width:2px,color:#f1f5f9
+    classDef orange fill:#1e3a5f,stroke:#60a5fa,stroke-width:2px,color:#f1f5f9
 ```
 
 ---
@@ -251,8 +301,8 @@ classDiagram
 | `FloatType` | 8 | inline `f32` | `strconv.parse_f64`, cast to f32 |
 | `ShortType` | 9 | inline `i16` | Bounds-checked integer |
 | `ByteType` | 10 | inline `u8` | Bounds-checked integer |
-| `DateType` | 11 | inline `i32` (epoch-days) | **Not wired in FixateSchemaCompiler** — throws UnsupportedOperationException |
-| `TimestampType` | 12 | inline `i64` (epoch-µs) | **Not wired in FixateSchemaCompiler** — throws UnsupportedOperationException |
+| `DateType` | 11 | inline `i32` (epoch-days) | Parsed via `format` metadata (`yyyy-MM-dd`, `yyyyMMdd`, `MM/dd/yyyy`); falls back to integer epoch-days when no format is given |
+| `TimestampType` | 12 | inline `i64` (epoch-µs) | Parsed via `format` metadata (`yyyy-MM-dd HH:mm:ss[.SSS]`, ISO-8601 `'T'` variant); falls back to integer epoch-micros when no format is given |
 
 **Boolean parsing rules.** A field is `true` if (after whitespace trimming):
 - The trimmed value exactly matches the string in schema metadata key `true_value`.
@@ -274,6 +324,8 @@ Fixate **requires** an explicit schema. `FixateDataSource.inferSchema` always th
 | `array_count` | `Long` | Number of fixed elements in an `ArrayType` field. Required. |
 | `element_length` | `Long` | Byte length of each array element. Required for arrays. |
 | `true_value` | `String` | Custom string that evaluates to `true` for `BooleanType` fields. |
+| `null_value` | `String` | Per-column null sentinel. When the trimmed field exactly matches this string, the column is null. Applies to any leaf field type. |
+| `format` | `String` | Date/timestamp parse pattern for `DateType` / `TimestampType` (see Supported Types). When absent, the field is parsed as an integer epoch value. |
 
 ### Example
 
@@ -292,6 +344,7 @@ spark.read
   .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
   .schema(schema)
   .option("record_length", "55")
+  .option("compression", "gzip")   // omit (or "none") for plaintext input
   .load("/data/input/*.gz")
 ```
 
@@ -323,8 +376,8 @@ flowchart TD
     FilterQ{"Filter on top-level\nString / Int / Long?"}:::green
     Filter["pushFilters()\nEqualTo, LessThan, LessThanOrEqual\nGreaterThan, GreaterThanOrEqual\npassed to native FilterDefinition"]:::green
     FilterFB["Unsupported filters\nreturned to Spark"]:::green
-    AggQ{"Global aggregate\nno GROUP BY\nno pushed filters?"}:::green
-    Agg["pushAggregation()\nCOUNT★, COUNT(col), SUM, MIN, MAX\nEngine accumulates; one partial row/partition\nSpark merges across partitions"]:::green
+    AggQ{"Global aggregate\nno GROUP BY?"}:::green
+    Agg["pushAggregation()\nCOUNT★, COUNT(col), SUM, MIN, MAX\nApplies any pushed filters, then accumulates\none partial row/partition; Spark merges"]:::green
     AggFB["Aggregation stays\nin Spark"]:::green
     Scan["FixateScan\n(build)"]:::green
 
@@ -339,12 +392,12 @@ flowchart TD
     FilterQ -->|unsupported| FilterFB
     Filter --> AggQ
     FilterFB --> AggQ
-    AggQ -->|"accepted\n(no filters pushed)"| Agg
-    AggQ -->|"declined\n(filters present or unsupported)"| AggFB
+    AggQ -->|"accepted\n(COUNT/SUM/MIN/MAX)"| Agg
+    AggQ -->|"declined\n(GROUP BY or unsupported func)"| AggFB
     Agg --> Scan
     AggFB --> Scan
 
-    classDef green fill:#243a21,stroke:#4e9a43,color:#e6e6e6
+    classDef green fill:#3b1f4f,stroke:#c084fc,stroke-width:2px,color:#f1f5f9
 ```
 
 `FixateScanBuilder` implements four DSv2 pushdown interfaces:
@@ -354,7 +407,7 @@ flowchart TD
 | `SupportsPushDownRequiredColumns` | Only columns referenced by the query are compiled into the native blueprint and parsed. |
 | `SupportsPushDownLimit` | The limit value is forwarded to the native engine. `pushLimit` returns `false` so Spark re-enforces the limit as a safety net. |
 | `SupportsPushDownFilters` | `EqualTo`, `LessThan`, `LessThanOrEqual`, `GreaterThan`, `GreaterThanOrEqual` on top-level `StringType`, `IntegerType`, and `LongType` columns. All other predicates are returned to Spark for post-scan evaluation. |
-| `SupportsPushDownAggregates` | Global COUNT(\*), COUNT(col), SUM, MIN, MAX with no GROUP BY. Aggregate pushdown is **declined when any filters are also pushed** (the native aggregate path scans all records without applying filters). Each partition emits one partial-aggregate row; Spark performs the final merge. `supportCompletePushDown` returns `false`. |
+| `SupportsPushDownAggregates` | Global COUNT(\*), COUNT(col), SUM, MIN, MAX with no GROUP BY. Aggregate pushdown **composes with filter pushdown** — the native accumulator path applies any pushed filters before accumulating, so only matching rows are counted/summed. Each partition emits one partial-aggregate row; Spark performs the final merge. `supportCompletePushDown` returns `false`. |
 
 ---
 
@@ -364,6 +417,7 @@ All option names support both snake_case (canonical) and camelCase (legacy, depr
 
 | Option | Default | Description |
 |---|---|---|
+| `compression` | `none` | Input format: `none` (aliases `uncompressed`/`plain`/`plaintext`) reads plaintext; `gzip` (alias `gz`) inflates gzip/zlib natively. Any other value throws. A declared value that contradicts the file's magic bytes fails fast. |
 | `mode` | `FAILFAST` | Parse error mode: `FAILFAST`, `PERMISSIVE`, or `DROPMALFORMED`. |
 | `blank_as_null` | `true` | Treat whitespace-only fields as null. |
 | `zero_numerics_as_null` | `false` | Treat any numeric field whose parsed value is exactly 0 as null. |
@@ -400,11 +454,22 @@ For best CPU utilization, set `spark.task.cpus = 2` so the Scala I/O daemon and 
 
 ## Null Handling
 
-Three independent null mechanisms can be combined:
+Four independent null mechanisms can be combined:
 
 1. **Blank-as-null** (`blank_as_null = true`, default) — A field that is entirely whitespace after positional slicing is treated as null. This is the primary mechanism for space-padded fixed-width files.
-2. **Null guard sentinel** (`null_guard`) — A specific string that, when matched exactly after trimming, marks any field null. Applied globally to all columns; per-column sentinels are not supported.
-3. **Zero-as-null** (`zero_numerics_as_null = false`, default) — When enabled, any numeric field whose parsed value is `0` is treated as null.
+2. **Null guard sentinel** (`null_guard`) — A specific string that, when matched exactly after trimming, marks any field null. Applied globally to all columns.
+3. **Per-column null sentinel** (`null_value` field metadata) — A sentinel string scoped to a single column. When the trimmed field exactly matches the column's `null_value`, that column is null. This composes with the global `null_guard`.
+4. **Zero-as-null** (`zero_numerics_as_null = false`, default) — When enabled, any numeric field whose parsed value is `0` is treated as null.
+
+### Null parity in pushed aggregates
+
+Pushed `COUNT(col)` / `SUM` / `MIN` / `MAX` apply **the same null definition as the full-parse path**: global `blank_as_null` / `null_guard`, the per-column `null_value` sentinel (carried into the native `FixateAggDef`), and `zero_numerics_as_null`. So an aggregate ignores exactly the rows Spark would see as null. Specifically:
+
+- `COUNT(*)` counts every DATA record (including all-null rows) and is never null.
+- `COUNT(col)` counts only non-null values; the result is never null (0 if none).
+- `SUM` / `MIN` / `MAX` ignore nulls and return **NULL** (not `0`) when there were zero non-null values.
+
+Each partition emits one partial-aggregate row; Spark performs the final cross-partition merge (`supportCompletePushDown = false`).
 
 ---
 
@@ -420,6 +485,20 @@ A record is considered malformed if:
 - In fixed-length mode (`record_length > 0`): the record byte count does not equal `record_length`.
 - A field fails a bounds check (parsed integer outside the target type's range).
 - A decimal parse fails entirely.
+
+---
+
+## UnsafeRow Writer Invariant
+
+The native UnsafeRow writers are built around a hard invariant that contributors must preserve:
+
+> **Every field in a row is written exactly once — a value OR a null, never both.**
+
+`row_writer_init` zeroes the entire null bitset once up front (and nested-array writers do the same via `write_nested_array_init`). Because the bitset starts all-zero, the typed `row_writer_write_*` procedures **no longer clear the per-field null bit** — only `row_writer_write_null` ever *sets* a bit. This removed a per-field read-modify-write on a hot cache line (measurable at 100+ columns/row) and the write-after-write hazard it created between adjacent same-word field writes.
+
+The consequence for record builders: **null only the fields a record type does NOT populate; never "null all fields then overwrite".** Pre-nulling a field that is later written a value would leave its null bit set after the value write, silently nulling a populated column. (This was a real bug in the header/trailer row builders — `write_header_row` / `write_trailer_row` now skip the fields they populate and null only the rest.)
+
+A secondary parser optimization: `parse_long_fast` skips the per-digit overflow-guard divide for inputs of ≤18 digits, since 10^18 − 1 < i64 max cannot overflow; the precise per-digit guard is kept only for 19+ digit inputs.
 
 ---
 
@@ -487,7 +566,10 @@ The Panama FFI and Spark internals require these flags (already set in the Makef
 --add-opens=java.base/sun.nio.cs=ALL-UNNAMED
 --add-opens=java.base/sun.security.action=ALL-UNNAMED
 --add-opens=java.base/java.security=ALL-UNNAMED
+--add-opens=java.base/sun.util.calendar=ALL-UNNAMED
 ```
+
+The `sun.util.calendar` open is required by Spark's date/time conversion path, which is exercised when `DateType` / `TimestampType` columns are produced.
 
 ---
 
@@ -508,12 +590,23 @@ make test
 
 ## Performance Benchmark
 
-The benchmark compares Fixate against a naive JVM baseline that reads each file as plain text and parses columns using `substring` + `trim` + `.toInt` / `.toBigDecimal`.
+The benchmark (`PerformanceBenchmark`) compares Fixate against **two** independently-toggled JVM baselines:
+
+- **Baseline 1 — naive substring `.map`.** Reads each file as text and parses columns with `substring` + `trim` + `.toInt` / `.toBigDecimal`. Toggle with `-Dbenchmark.run.baseline` (default `true`).
+- **Baseline 2 — optimized hand-rolled JVM parser.** Uses `.mapPartitions` with a reused `Row` and scratch buffer, index slicing instead of `substring`, and a fall-through integer parse. Toggle with `-Dbenchmark.run.baseline2` (default `false`).
+
+The two flags are independent — you can run either, both, or neither.
 
 ```bash
-# 0.5 GB per file, 5 files, nested layout, with baseline comparison
+# 0.5 GB per file, 5 files, nested layout, with Baseline 1 (naive) comparison
 make benchmark BENCHMARK_SIZE=0.5 BENCHMARK_FILES=5 BENCHMARK_BASELINE=true
 ```
+
+`make benchmark` wires `BENCHMARK_BASELINE` to `-Dbenchmark.run.baseline`. To enable Baseline 2 (or other system properties), pass them via `MAVEN_OPTS` / the `exec:java` invocation directly.
+
+### Honest finding
+
+Baseline 2 is roughly **1.5× faster than the naive substring baseline** — the JVM-side parser optimizations are real. Against Baseline 2, Fixate still runs about **1.7–2.5× faster on full-work phases** (full scan, projection, filter that produces rows) and **far higher on the pushdown phases** (column pruning, `COUNT(*)`, selective predicates, aggregates), where a row-producing JVM parser cannot avoid materializing work that Fixate skips in the native engine.
 
 ### Benchmark system properties
 
@@ -521,9 +614,10 @@ make benchmark BENCHMARK_SIZE=0.5 BENCHMARK_FILES=5 BENCHMARK_BASELINE=true
 |---|---|---|
 | `benchmark.size.gb` | `0.5` | Target uncompressed size per file in GB. |
 | `benchmark.num.files` | `5` | Number of benchmark files to generate / read. |
-| `benchmark.run.baseline` | `true` | Whether to run the naive substring baseline. |
+| `benchmark.run.baseline` | `true` | Run Baseline 1 (naive substring `.map`). |
+| `benchmark.run.baseline2` | `false` | Run Baseline 2 (optimized hand-rolled JVM parser). |
 | `benchmark.layout` | `nested` | Record shape: `flat` (110 scalar columns, record length 1151) or `nested` (110 scalar + 30 struct/array columns, record length 1391). |
-| `benchmark.phases` | `1,2,3,4,5,6` | Comma-separated list of phases to run. |
+| `benchmark.phases` | `1,2,3,4,5,6,7,8,9,10` | Comma-separated list of phases to run. |
 
 ### Benchmark phases
 
@@ -535,6 +629,10 @@ make benchmark BENCHMARK_SIZE=0.5 BENCHMARK_FILES=5 BENCHMARK_BASELINE=true
 | 4 | Predicate pushdown — `str_1 = 'str_val'`. |
 | 5 | `COUNT(*)` aggregate — no columns parsed, pure row-iteration cost. |
 | 6 | `SUM` aggregate over 7 numeric columns (`int_1`, `int_2`, `int_3`, `long_1`, `long_2`, `dec_1`, `dec_2`). |
+| 7 | Projection + predicate — `select(str_1, str_2, int_1, int_2).filter(int_1 < 500000)`. |
+| 8 | Filter + SUM aggregate — `sum(int_2)` where `int_1 < 500000`. |
+| 9 | Selective predicate — `filter(int_1 < 500000)`. |
+| 10 | Filter on a pruned column — `select(str_1, str_2).filter(int_1 < 500000)`. |
 
 Benchmark data files are stored under `benchmark_data/<layout>/benchmark_N.gz` and regenerated only when missing.
 
@@ -542,10 +640,9 @@ Benchmark data files are stored under `benchmark_data/<layout>/benchmark_N.gz` a
 
 ## Known Limitations
 
-- **`DateType` and `TimestampType` are not supported.** The native engine has numeric type codes for both, but `FixateSchemaCompiler.compileDataType` does not handle them and throws `UnsupportedOperationException`. Use `StringType` and perform conversion downstream.
-- **Null sentinel is global, not per-column.** The `null_guard` option applies the same sentinel string to every column. Per-column null sentinels are not supported.
+- **`DateType` / `TimestampType` use a fixed set of format patterns.** Parsing is driven by the `format` field metadata; only the patterns listed in the Supported Types section are recognized. With no `format`, the field is parsed as an integer epoch value (epoch-days for Date, epoch-micros for Timestamp). Time-zone offsets in the input are not parsed.
 - **Filter pushdown is limited to top-level scalar columns.** Filters on nested `StructType` or `ArrayType` columns, or on `DecimalType`, `BooleanType`, or float/double columns, are not pushed to the native engine and are evaluated by Spark.
-- **Aggregate pushdown is declined when filters are also pushed.** The native aggregate path scans all records without applying row-level filters, so the two pushdowns are mutually exclusive.
+- **Aggregate pushdown is partial only.** Each partition emits one partial-aggregate row and Spark performs the final cross-partition merge; `supportCompletePushDown` returns `false`. (Pushed filters and a pushed aggregate do compose — filtered rows are excluded from the accumulation.)
 - **No schema inference.** A schema must be supplied via `.schema(...)`.
 - **One partition per file.** Each matched file maps to exactly one `InputPartition`. There is no intra-file splitting.
 - **Fixed-width `ArrayType` only.** Arrays are read as a fixed-count slice of the record. Variable-length or delimited arrays are not supported.

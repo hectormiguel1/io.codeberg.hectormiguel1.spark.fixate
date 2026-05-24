@@ -108,9 +108,23 @@ io_thread_inflate_and_post_progress :: proc(
     return true
 }
 
+// io_thread_decompress_chunk pulls the unread RB1 bytes through the zlib decompressor into
+// local_buf, advancing local_write_offset by the produced output. It wires up the stream
+// inputs (handling RB1 wrap-around) via io_thread_setup_stream_inputs and runs the inflate
+// step via io_thread_inflate_and_post_progress. A no-op (returns true) when RB1 is empty.
+// No dynamic memory allocations are made by this procedure.
+//
+// Parameters:
+// - engine: Pointer to the active EngineInstance.
+// - dec: Pointer to the zlib Decompressor wrapper.
+// - local_buf: The decode output buffer.
+// - local_write_offset: In/out write cursor into local_buf.
+//
+// Returns:
+// - ok: False when the output buffer is full or inflation hit a fatal error; true otherwise.
 io_thread_decompress_chunk :: proc(
-    engine: ^engine.EngineInstance, 
-    dec: ^zb.Decompressor, 
+    engine: ^engine.EngineInstance,
+    dec: ^zb.Decompressor,
     local_buf: []u8, 
     local_write_offset: ^int,
 ) -> (ok: bool) {
@@ -129,9 +143,59 @@ io_thread_decompress_chunk :: proc(
     return io_thread_inflate_and_post_progress(engine, dec, chunk_len, avail_out, curr_read_ptr, local_write_offset)
 }
 
+// io_thread_copy_chunk is the plaintext counterpart to io_thread_decompress_chunk:
+// when the input is not compressed, the bytes already sitting in Ring Buffer 1 are the
+// records themselves, so they are copied verbatim into local_buf instead of inflated.
+// Handles the RB1 wrap-around (the unread span may straddle the ring boundary), advances
+// the read pointer, and posts the space semaphore exactly like the inflate path.
+// No dynamic memory allocations are made by this procedure.
+io_thread_copy_chunk :: proc(
+    engine: ^engine.EngineInstance,
+    local_buf: []u8,
+    local_write_offset: ^int,
+) -> (ok: bool) {
+    unread := rb.rb1_unread_data(engine.rb1_header)
+    if unread == 0 do return true
+
+    avail_out := len(local_buf) - local_write_offset^
+    if avail_out == 0 do return false
+
+    to_copy := int(unread)
+    if to_copy > avail_out do to_copy = avail_out
+
+    curr_read_ptr := intrinsics.atomic_load_explicit(&engine.rb1_header.read_ptr, .Acquire)
+    read_idx := int(curr_read_ptr % engine.rb1_header.capacity)
+    capacity := int(engine.rb1_header.capacity)
+    dst := &local_buf[local_write_offset^]
+
+    if read_idx + to_copy > capacity {
+        // Wrap-around: copy the tail of the ring, then the head.
+        part1_len := capacity - read_idx
+        mem.copy(dst, transmute(rawptr)(uintptr(engine.rb1_data_ptr) + uintptr(read_idx)), part1_len)
+        mem.copy(&local_buf[local_write_offset^ + part1_len], engine.rb1_data_ptr, to_copy - part1_len)
+    } else {
+        mem.copy(dst, transmute(rawptr)(uintptr(engine.rb1_data_ptr) + uintptr(read_idx)), to_copy)
+    }
+
+    intrinsics.atomic_store_explicit(&engine.rb1_header.read_ptr, curr_read_ptr + i64(to_copy), .Release)
+    sync.sema_post(&engine.rb1_space_sem)
+    local_write_offset^ += to_copy
+    return true
+}
+
+// io_thread_handle_eof flushes whatever remains in the decode buffer at end-of-stream. In
+// delimited mode (record_length == 0) the trailing unterminated bytes are parsed as a final
+// record; in fixed-width mode a leftover partial record is routed through the malformed-record
+// handler. No dynamic memory allocations are made by this procedure.
+//
+// Parameters:
+// - engine: Pointer to the active EngineInstance.
+// - local_buf: The decode output buffer.
+// - local_read_offset: Read cursor into local_buf.
+// - local_write_offset: Write cursor into local_buf (end of valid data).
 io_thread_handle_eof :: proc(
-    engine: ^engine.EngineInstance, 
-    local_buf: []u8, 
+    engine: ^engine.EngineInstance,
+    local_buf: []u8,
     local_read_offset, local_write_offset: int,
 ) {
     if engine.config.record_length == 0 {
@@ -147,6 +211,20 @@ io_thread_handle_eof :: proc(
     }
 }
 
+// io_thread_ensure_buffer_space compacts the decode buffer before the next fill: any
+// unconsumed bytes are moved to the front and the read/write cursors reset, reclaiming the
+// already-parsed prefix. If the buffer is still completely full afterward, the engine is
+// flagged with an error (a single record exceeds the decode buffer). No dynamic memory
+// allocations are made by this procedure.
+//
+// Parameters:
+// - engine: Pointer to the active EngineInstance.
+// - local_buf: The decode output buffer.
+// - read_offset: In/out read cursor (reset to 0 after compaction).
+// - write_offset: In/out write cursor (reduced by the reclaimed prefix).
+//
+// Returns:
+// - ok: False if the buffer has no free space after compaction (error flagged), true otherwise.
 io_thread_ensure_buffer_space :: proc(
     engine: ^engine.EngineInstance,
     local_buf: []u8,

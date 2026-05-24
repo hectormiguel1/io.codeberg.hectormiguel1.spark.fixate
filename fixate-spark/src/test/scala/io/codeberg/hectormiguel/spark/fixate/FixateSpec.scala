@@ -59,6 +59,28 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
   }
 
   /**
+   * Helper to write a file from raw bytes (e.g. to forge a compressed-format magic header).
+   */
+  private def writeRawFile(filename: String, bytes: Array[Byte]): String = {
+    val file = new File(tempDir, filename)
+    val fos = new FileOutputStream(file)
+    fos.write(bytes)
+    fos.close()
+    file.getAbsolutePath
+  }
+
+  /** Concatenates the messages of an exception and all of its causes for assertion. */
+  private def messageChain(t: Throwable): String = {
+    val sb = new StringBuilder
+    var cur: Throwable = t
+    while (cur != null) {
+      if (cur.getMessage != null) sb.append(cur.getMessage).append(" | ")
+      cur = cur.getCause
+    }
+    sb.toString
+  }
+
+  /**
    * Helper to write a gzip compressed file.
    */
   private def writeGzipFile(filename: String, content: String): String = {
@@ -124,6 +146,7 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
 
     val df = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
       .schema(schema)
       .option("recordLength", "10")
       .load(path)
@@ -155,6 +178,7 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
 
     val df = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
       .schema(schema)
       .option("lineDelimiter", "\n")
       .load(path)
@@ -172,6 +196,124 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
     rows(2).getInt(1) shouldBe 8200
   }
 
+  test("Plaintext (uncompressed) input parses by default") {
+    // No compression option -> default is plaintext; the file is NOT gzipped.
+    val content = "0019500\n002 985\n0038200\n"
+    val path = writeTextFile("plaintext_default.txt", content)
+
+    val schema = new StructType()
+      .add("id", IntegerType, false, new MetadataBuilder().putLong("length", 3).build())
+      .add("score", IntegerType, false, new MetadataBuilder().putLong("length", 4).build())
+
+    val df = spark.read
+      .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .schema(schema)
+      .option("lineDelimiter", "\n")
+      .load(path)
+
+    val rows = df.collect()
+    rows.length shouldBe 3
+    rows(0).getInt(0) shouldBe 1
+    rows(0).getInt(1) shouldBe 9500
+    rows(1).getInt(0) shouldBe 2
+    rows(1).getInt(1) shouldBe 985
+    rows(2).getInt(0) shouldBe 3
+    rows(2).getInt(1) shouldBe 8200
+  }
+
+  test("Plaintext input parses with explicit compression=none") {
+    val content = "100200300\n400500600\n"
+    val path = writeTextFile("plaintext_none.txt", content)
+
+    val schema = new StructType()
+      .add("f1", IntegerType, false, new MetadataBuilder().putLong("length", 3).build())
+      .add("f2", IntegerType, false, new MetadataBuilder().putLong("length", 3).build())
+      .add("f3", IntegerType, false, new MetadataBuilder().putLong("length", 3).build())
+
+    val df = spark.read
+      .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "none")
+      .schema(schema)
+      .load(path)
+
+    val rows = df.select("f1", "f3").collect()
+    rows.length shouldBe 2
+    rows(0).getInt(0) shouldBe 100
+    rows(0).getInt(1) shouldBe 300
+    rows(1).getInt(0) shouldBe 400
+    rows(1).getInt(1) shouldBe 600
+  }
+
+  test("Unsupported compression value is rejected") {
+    val path = writeTextFile("bad_compression.txt", "0019500\n")
+    val schema = new StructType()
+      .add("id", IntegerType, false, new MetadataBuilder().putLong("length", 3).build())
+      .add("score", IntegerType, false, new MetadataBuilder().putLong("length", 4).build())
+
+    val ex = intercept[Exception] {
+      spark.read
+        .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+        .option("compression", "snappy")
+        .schema(schema)
+        .load(path)
+        .collect()
+    }
+    // The IllegalArgumentException may be wrapped by Spark; assert the message surfaces.
+    ex.getMessage should include("compression")
+  }
+
+  test("Compression mismatch: gzip file read as plaintext fails fast") {
+    val path = writeGzipFile("mismatch_gzip_as_plain.gz", "0019500\n")
+    val schema = new StructType()
+      .add("id", IntegerType, false, new MetadataBuilder().putLong("length", 3).build())
+      .add("score", IntegerType, false, new MetadataBuilder().putLong("length", 4).build())
+
+    val ex = intercept[Exception] {
+      spark.read
+        .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+        // No compression option -> default 'none', but the file is gzip.
+        .schema(schema)
+        .load(path)
+        .collect()
+    }
+    messageChain(ex).toLowerCase should include("gzip")
+  }
+
+  test("Compression mismatch: plaintext file read as gzip fails fast") {
+    val path = writeTextFile("mismatch_plain_as_gzip.txt", "0019500\n")
+    val schema = new StructType()
+      .add("id", IntegerType, false, new MetadataBuilder().putLong("length", 3).build())
+      .add("score", IntegerType, false, new MetadataBuilder().putLong("length", 4).build())
+
+    val ex = intercept[Exception] {
+      spark.read
+        .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+        .option("compression", "gzip")
+        .schema(schema)
+        .load(path)
+        .collect()
+    }
+    messageChain(ex).toLowerCase should include("does not look compressed")
+  }
+
+  test("Compression mismatch: unsupported format (zstd) is reported by name") {
+    // Forge a zstd magic header (0x28 0xb5 0x2f 0xfd) followed by arbitrary bytes.
+    val zstdBytes = Array(0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x01, 0x02, 0x03).map(_.toByte)
+    val path = writeRawFile("fake.zst", zstdBytes)
+    val schema = new StructType()
+      .add("id", IntegerType, false, new MetadataBuilder().putLong("length", 3).build())
+      .add("score", IntegerType, false, new MetadataBuilder().putLong("length", 4).build())
+
+    val ex = intercept[Exception] {
+      spark.read
+        .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+        .schema(schema)
+        .load(path)
+        .collect()
+    }
+    messageChain(ex).toLowerCase should include("zstd")
+  }
+
   test("Column Pruning: only parse requested fields") {
     val content = "100200300\n400500600\n"
     val path = writeGzipFile("pruning.gz", content)
@@ -183,6 +325,7 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
 
     val df = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
       .schema(schema)
       .load(path)
 
@@ -209,6 +352,7 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
 
     val df = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
       .schema(schema)
       .option("mode", "FAILFAST")
       .load(path)
@@ -229,6 +373,7 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
 
     val df = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
       .schema(schema)
       .option("mode", "DROPMALFORMED")
       .load(path)
@@ -254,6 +399,7 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
 
     val df = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
       .schema(schema)
       .option("mode", "PERMISSIVE")
       .load(path)
@@ -286,6 +432,7 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
 
     val df = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
       .schema(schema)
       .option("blankAsNull", "true")
       .option("nullGuard", "NULL")
@@ -312,6 +459,7 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
 
     val df = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
       .schema(schema)
       .load(path)
 
@@ -341,6 +489,7 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
 
     val df = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
       .schema(schema)
       .option("rb1_size", "512")
       .option("rb2_slots", "4")
@@ -362,6 +511,7 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
 
     val df = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
       .schema(schema)
       .option("skipHeaderLines", "1")
       .option("skipTrailerLines", "2")
@@ -395,6 +545,7 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
 
     val df = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
       .schema(schema)
       .option("recordLength", "10")
       .option("skipHeaderLines", "1")
@@ -437,6 +588,7 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
 
     val df = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
       .schema(schema)
       .load(path)
 
@@ -489,6 +641,7 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
 
     val df = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
       .schema(schema)
       .option("recordTypeColumn", "record_type")
       .option("headerIndicator", "H")
@@ -547,6 +700,7 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
 
     val df = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
       .schema(schema)
       .option("encoding", "ISO-8859-1")
       .load(path)
@@ -567,6 +721,7 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
 
     val df = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
       .schema(schema)
       .option("encoding", "US-ASCII")
       .load(path)
@@ -594,6 +749,7 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
     // 1. EqualTo String filter
     val df1 = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
       .schema(schema)
       .load(path)
       .filter("name = 'Bob'")
@@ -605,6 +761,7 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
     // 2. GreaterThan Int filter
     val df2 = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
       .schema(schema)
       .load(path)
       .filter("id > 2")
@@ -615,6 +772,7 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
     // 3. LessThan Long filter
     val df3 = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
       .schema(schema)
       .load(path)
       .filter("score < 2000")
@@ -638,6 +796,7 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
 
     val df = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
       .schema(schema)
       .load(path)
       .limit(10)
@@ -664,6 +823,7 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
 
     val df = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
       .schema(schema)
       .load(path)
       .filter("score >= 2000")
@@ -687,6 +847,7 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
 
     val df = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
       .schema(schema)
       .load(path)
       .select(input_file_name(), col("name"))
@@ -712,6 +873,7 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
 
     val df = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
       .schema(schema)
       .load(path)
 
@@ -745,6 +907,7 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
 
     val df = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
       .schema(schema)
       .load(path)
 
@@ -775,6 +938,7 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
       .add("id", IntegerType, false, new MetadataBuilder().putLong("length", 3).build())
     val df = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
       .schema(schema)
       .load(path)
 
@@ -800,6 +964,7 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
 
     val df = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
       .schema(schema)
       .load(path)
       .select("id", "amt")        // cat is NOT in the projection
@@ -825,6 +990,7 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
 
     val df = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
       .schema(schema)
       .load(path)
       .filter(col("grp") === "AAA")
@@ -837,6 +1003,64 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
     // Sum of v over only the AAA rows = 10 + 30 = 40 (NOT 60); proves the filter was
     // applied natively before aggregation.
     df.collect()(0).getLong(0) shouldBe 40L
+  }
+
+  test("Aggregate pushdown honors per-column null_value sentinel (parity with full parse)") {
+    import org.apache.spark.sql.functions.{sum, count, col, lit}
+    // id(3) amt(3). Row 2's amt is the sentinel "XX" -> null.
+    val content = "001010\n002XX \n003030\n"
+    val path = writeGzipFile("agg_null_sentinel.gz", content)
+    val schema = new StructType()
+      .add("id", IntegerType, false, new MetadataBuilder().putLong("length", 3).build())
+      .add("amt", IntegerType, true,
+        new MetadataBuilder().putLong("length", 3).putString("null_value", "XX").build())
+
+    val df = spark.read
+      .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
+      .schema(schema)
+      .load(path)
+
+    // Full-parse path sees the sentinel row as null.
+    val amts = df.select("amt").collect().map(r => if (r.isNullAt(0)) null else Int.box(r.getInt(0)))
+    amts.toSeq shouldBe Seq(Int.box(10), null, Int.box(30))
+
+    // Pushed aggregates must ignore exactly that null row, matching Spark over the parsed rows.
+    val aggDf = df.agg(sum(col("amt")), count(col("amt")), count(lit(1)))
+    val plan = aggDf.queryExecution.explainString(org.apache.spark.sql.execution.ExplainMode.fromString("simple"))
+    plan should include("PushedAggregation")
+    val r = aggDf.collect()(0)
+    r.getLong(0) shouldBe 40L   // SUM(amt) ignores the null
+    r.getLong(1) shouldBe 2L    // COUNT(amt) excludes the null
+    r.getLong(2) shouldBe 3L    // COUNT(*) counts every row
+  }
+
+  test("Aggregate pushdown honors zero_numerics_as_null (parity with full parse)") {
+    import org.apache.spark.sql.functions.{sum, count, col, lit}
+    // id(3) amt(3). Row 2's amt is 000 -> null under zero_numerics_as_null.
+    val content = "001010\n002000\n003030\n"
+    val path = writeGzipFile("agg_zero_null.gz", content)
+    val schema = new StructType()
+      .add("id", IntegerType, false, new MetadataBuilder().putLong("length", 3).build())
+      .add("amt", IntegerType, true, new MetadataBuilder().putLong("length", 3).build())
+
+    val df = spark.read
+      .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
+      .option("zero_numerics_as_null", "true")
+      .schema(schema)
+      .load(path)
+
+    val amts = df.select("amt").collect().map(r => if (r.isNullAt(0)) null else Int.box(r.getInt(0)))
+    amts.toSeq shouldBe Seq(Int.box(10), null, Int.box(30))
+
+    val aggDf = df.agg(sum(col("amt")), count(col("amt")), count(lit(1)))
+    val plan = aggDf.queryExecution.explainString(org.apache.spark.sql.execution.ExplainMode.fromString("simple"))
+    plan should include("PushedAggregation")
+    val r = aggDf.collect()(0)
+    r.getLong(0) shouldBe 40L   // SUM ignores the zero-as-null row
+    r.getLong(1) shouldBe 2L    // COUNT(amt) excludes it
+    r.getLong(2) shouldBe 3L    // COUNT(*) counts every row
   }
 
   test("Support FixateMemoryEstimator reporting and recommendations") {
@@ -878,6 +1102,7 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
     // Try to read with a massive rb1_size that exceeds executor memory size
     val dfHugeRb1 = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
       .schema(schema)
       .option("rb1_size", "100000000000000") // 100 Terabytes!
       .load(path)
@@ -891,6 +1116,7 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
     // Try to read with an invalid rb2_slots that overflows Int.MaxValue
     val dfHugeRb2 = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
       .schema(schema)
       .option("rb2_slots", "3000000000") // 3 billion (exceeds Int.MaxValue)
       .load(path)
@@ -919,6 +1145,7 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
 
     val df = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
       .schema(schema)
       .load(path)
 
@@ -948,6 +1175,7 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
     val path = writeGzipFile("missing_metadata.gz", "123\n")
     val df = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
       .schema(schema)
       .load(path)
 
@@ -967,6 +1195,7 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
 
     val df = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
       .schema(schema)
       // use blankasnull (legacy) instead of blank_as_null (canonical)
       .option("blankasnull", "false")
@@ -1008,6 +1237,7 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
 
     val df = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
       .schema(schema)
       .load(path)
 
@@ -1030,6 +1260,7 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
 
     val df = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
       .schema(schema)
       .load(path)
 
@@ -1055,6 +1286,7 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
 
     val df = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
       .schema(schema)
       .load(path)
       .filter(col("id") > 1)
@@ -1080,6 +1312,7 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
 
     val df = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
       .schema(schema)
       .load(path)
 
@@ -1105,6 +1338,7 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
 
     val df = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
       .schema(schema)
       .load(path)
 
@@ -1140,6 +1374,7 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
 
     val df = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
       .schema(schema)
       .load(path)
       .filter(org.apache.spark.sql.functions.col("name").contains("lic"))
@@ -1165,6 +1400,7 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
 
     val df = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
       .schema(schema)
       .load(path)
       .filter(col("rate") > 1.0)
@@ -1193,6 +1429,7 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
 
     val df = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
       .schema(schema)
       .load(path)
       .filter(col("cat") === "AAA" && col("val") > 100)
@@ -1220,6 +1457,7 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
 
     val rows = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
       .schema(schema)
       .load(path)
       .filter(col("cat") === "EVN")
@@ -1244,6 +1482,7 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
 
     val rows = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
       .schema(schema)
       .load(path)
       .select("id", "val")
@@ -1292,6 +1531,7 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
 
     val df = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
       .schema(schema)
       .load(dirPath)
 
@@ -1318,6 +1558,7 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
 
     val df = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
       .schema(schema)
       .load(dirPath)
 
@@ -1338,6 +1579,7 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
 
     val df = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
       .schema(schema)
       .load(path)
 
@@ -1364,6 +1606,7 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
 
     val df = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
       .schema(schema)
       .load(path)
 
@@ -1383,6 +1626,7 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
 
     val df = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
       .schema(schema)
       .option("decimal_rounding_mode", "HALF_UP")
       .load(path)
@@ -1404,6 +1648,7 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
 
     def readVal(p: String): java.math.BigDecimal = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
       .schema(schema)
       .option("decimal_rounding_mode", "HALF_EVEN")
       .load(p)
@@ -1424,6 +1669,7 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
 
     val df = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
       .schema(schema)
       .option("decimal_rounding_mode", "DOWN")
       .load(path)
@@ -1442,6 +1688,7 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
 
     val df = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
       .schema(schema)
       .option("mode", "FAILFAST")
       .load(path)
@@ -1462,6 +1709,7 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
 
     val df = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
       .schema(schema)
       .load(path)
 
@@ -1481,6 +1729,7 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
 
     val df = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
       .schema(schema)
       .option("mode", "FAILFAST")
       .load(path)
@@ -1501,6 +1750,7 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
 
     val df = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
       .schema(schema)
       .load(path)
 
@@ -1521,6 +1771,7 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
 
     val df = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
       .schema(schema)
       .option("null_guard", "NULLA")
       .load(path)
@@ -1543,6 +1794,7 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
 
     val df = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
       .schema(schema)
       .option("blank_as_null", "true")
       .load(path)
@@ -1562,6 +1814,7 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
 
     val df = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
       .schema(schema)
       .option("blank_as_null", "false")
       .load(path)
@@ -1586,6 +1839,7 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
 
     val df = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
       .schema(schema)
       .option("zero_numerics_as_null", "true")
       .load(path)
@@ -1622,6 +1876,7 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
 
     val df = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
       .schema(schema)
       .option("blank_as_null", "true")
       .load(path)
@@ -1657,6 +1912,7 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
 
     val df = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
       .schema(schema)
       .option("record_length", "8")
       .load(path)
@@ -1679,6 +1935,7 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
 
     val df = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
       .schema(schema)
       .option("line_delimiter", "\n")
       .load(path)
@@ -1704,6 +1961,7 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
 
     val df = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
       .schema(schema)
       .load(path)
 
@@ -1724,6 +1982,7 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
 
     val df = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
       .schema(schema)
       .option("mode", "FAILFAST")
       .load(path)
@@ -1744,6 +2003,7 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
 
     val df = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
       .schema(schema)
       .option("mode", "PERMISSIVE")
       .load(path)
@@ -1774,6 +2034,7 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
 
     val df = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
       .schema(schema)
       .option("mode", "DROPMALFORMED")
       .load(path)
@@ -1800,6 +2061,7 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
 
     val df = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
       .schema(schema)
       .option("encoding", "ISO-8859-1")
       .load(path)

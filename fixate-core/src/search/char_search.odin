@@ -4,8 +4,25 @@ import "core:simd"
 import "core:sys/info"
 import "base:intrinsics"
 
+// CharSearchProc is the signature for a byte-search routine: find the first occurrence of
+// byte c within the first n bytes at s, returning its index or -1. The engine stores the
+// best implementation for the host CPU (selected by char_search_select) and calls it to
+// locate the record delimiter.
 CharSearchProc :: #type proc(s: ^byte, c: u8, n: int) -> int
 
+// AVX2 implementation of the byte search: scans 32 bytes per iteration with a vector compare
+// and trailing-zero scan, falling back to a scalar tail. Requires the avx2 target feature.
+//
+// Parameters:
+//   s: Pointer to the bytes to search.
+//   c: The byte to find.
+//   n: Number of bytes to scan.
+//
+// Returns:
+//   The index of the first match, or -1 if c is not present.
+//
+// Allocator behavior:
+//   This procedure does not allocate dynamic memory.
 @(enable_target_feature = "avx2")
 char_search_avx2 :: proc(s: ^byte, c: u8, n: int) -> int {
     i := 0
@@ -32,6 +49,19 @@ char_search_avx2 :: proc(s: ^byte, c: u8, n: int) -> int {
     return -1
 }
 
+// 128-bit SIMD implementation of the byte search: scans 16 bytes per iteration with a vector
+// compare and trailing-zero scan, falling back to a scalar tail. Used on SSE2 (x86) and arm64.
+//
+// Parameters:
+//   s: Pointer to the bytes to search.
+//   c: The byte to find.
+//   n: Number of bytes to scan.
+//
+// Returns:
+//   The index of the first match, or -1 if c is not present.
+//
+// Allocator behavior:
+//   This procedure does not allocate dynamic memory.
 char_search_simd128 :: proc(s: ^byte, c: u8, n: int) -> int {
     i := 0
     c_vec: simd.u8x16 = c
@@ -57,6 +87,18 @@ char_search_simd128 :: proc(s: ^byte, c: u8, n: int) -> int {
     return -1
 }
 
+// Scalar byte-by-byte fallback search, used when no SIMD path is available.
+//
+// Parameters:
+//   s: Pointer to the bytes to search.
+//   c: The byte to find.
+//   n: Number of bytes to scan.
+//
+// Returns:
+//   The index of the first match, or -1 if c is not present.
+//
+// Allocator behavior:
+//   This procedure does not allocate dynamic memory.
 char_search_scalar :: proc(s: ^byte, c: u8, n: int) -> int {
     for i in 0..<n {
         if ([^]u8)(s)[i] == c {
@@ -66,6 +108,14 @@ char_search_scalar :: proc(s: ^byte, c: u8, n: int) -> int {
     return -1
 }
 
+// Picks the fastest byte-search implementation for the host CPU at runtime: AVX2 or SSE2 on
+// amd64, the 128-bit SIMD path on arm64, else the scalar fallback. Called once at engine init.
+//
+// Returns:
+//   A CharSearchProc suitable for the current architecture/features.
+//
+// Allocator behavior:
+//   This procedure does not allocate dynamic memory.
 char_search_select :: proc() -> CharSearchProc {
     features := info.cpu_features()
     when ODIN_ARCH == .amd64 {
@@ -81,6 +131,20 @@ char_search_select :: proc() -> CharSearchProc {
     return char_search_scalar
 }
 
+// Convenience byte search that picks AVX2 or 128-bit SIMD per call by querying CPU features
+// inline (unlike char_search_select, which resolves the implementation once). Returns the
+// index of the first occurrence of c within the first n bytes at s, or -1.
+//
+// Parameters:
+//   s: Pointer to the bytes to search.
+//   c: The byte to find.
+//   n: Number of bytes to scan.
+//
+// Returns:
+//   The index of the first match, or -1 if c is not present.
+//
+// Allocator behavior:
+//   This procedure does not allocate dynamic memory.
 char_search_dispatch :: proc(s: ^byte, c: u8, n: int) -> int {
     features := info.cpu_features()
     if .avx2 in features {

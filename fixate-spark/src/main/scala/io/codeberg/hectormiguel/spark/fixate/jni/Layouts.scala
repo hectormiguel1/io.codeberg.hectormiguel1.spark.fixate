@@ -65,7 +65,8 @@ object Layouts {
     ValueLayout.JAVA_BYTE.withName("encoding"),
     ValueLayout.JAVA_BYTE.withName("decimal_rounding_mode"),
     ValueLayout.JAVA_BOOLEAN.withName("pre_touch_arena"),
-    MemoryLayout.paddingLayout(2), // Alignment padding for address (8-byte)
+    ValueLayout.JAVA_BOOLEAN.withName("compressed"), // offset 6: false = plaintext (default), true = gzip
+    MemoryLayout.paddingLayout(1), // Alignment padding for address (8-byte)
     ValueLayout.ADDRESS.withName("null_guard"),
     ValueLayout.JAVA_LONG.withName("null_guard_len"),
     ValueLayout.JAVA_INT.withName("corrupt_field_idx"),

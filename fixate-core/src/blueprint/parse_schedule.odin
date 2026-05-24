@@ -48,7 +48,18 @@ ParseSchedule :: struct {
     top_level_count: u32,
 }
 
-// Recursively counts the total number of instructions needed for a field.
+// Recursively counts the total number of flat ParseInstruction entries needed to
+// represent a field: 1 for a scalar, 1 + sum of children for a Struct, and
+// 1 + array_count * per-element count for an Array.
+//
+// Parameters:
+//   def: The FieldDefinition to count (nil counts as 0).
+//
+// Returns:
+//   The number of instructions the field expands to in the flat schedule.
+//
+// Allocator behavior:
+//   This procedure does not allocate dynamic memory.
 count_field_instructions :: proc(def: ^FieldDefinition) -> int {
     if def == nil do return 0
     
@@ -72,7 +83,21 @@ count_field_instructions :: proc(def: ^FieldDefinition) -> int {
     }
 }
 
-// Recursively populates the instruction array.
+// Recursively flattens one FieldDefinition (and its descendants) into the pre-sized
+// instruction array. The node's own instruction is written at write_idx with absolute
+// src_offset (parent_offset + def.offset); children are appended at next_free_idx, which
+// is advanced as space is reserved so the whole tree packs into a single contiguous array.
+//
+// Parameters:
+//   def: The FieldDefinition to flatten.
+//   parent_offset: Absolute byte offset of the parent within the record.
+//   dst_field: Destination field index (or array element index) for this node.
+//   instructions: The destination instruction array (sized by count_field_instructions).
+//   write_idx: Index in instructions where this node's instruction is written.
+//   next_free_idx: Cursor (in/out) into instructions for appending children.
+//
+// Allocator behavior:
+//   This procedure does not allocate dynamic memory; it writes into a caller-owned slice.
 populate_field_instructions :: proc(
     def: ^FieldDefinition,
     parent_offset: u32,
@@ -140,7 +165,20 @@ populate_field_instructions :: proc(
     }
 }
 
-// Builds a flat ParseSchedule from a top-level FieldDefinition.
+// Builds a flat ParseSchedule from a top-level Struct FieldDefinition. The top-level
+// fields occupy instruction indices 0..field_count, with their nested instructions packed
+// after them, so the hot parse loop can iterate top-level columns by index without tree walks.
+//
+// Parameters:
+//   def: The top-level Struct FieldDefinition (must be a Struct).
+//   allocator: Allocator for the instruction array (the engine arena).
+//
+// Returns:
+//   schedule: The compiled flat schedule (empty instructions if the struct has no fields).
+//   ok: False if def is nil or not a Struct.
+//
+// Allocator behavior:
+//   Allocates the instruction array via the supplied allocator.
 build_parse_schedule :: proc(def: ^FieldDefinition, allocator: mem.Allocator) -> (schedule: ParseSchedule, ok: bool) {
     if def == nil || def.type_code != .Struct do return {}, false
     

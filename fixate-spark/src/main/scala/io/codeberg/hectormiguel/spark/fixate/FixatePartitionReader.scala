@@ -84,6 +84,7 @@ class FixatePartitionReader(
   private var telemetryLogger: FixateTelemetryLogger = _
   private var fsStats: org.apache.hadoop.fs.FileSystem.Statistics = _
 
+  validateCompression()
   setupBlueprintsAndConfig()
   initializeNativeEngine()
   setupAggregates()
@@ -125,6 +126,7 @@ class FixatePartitionReader(
     configSegment.set(ValueLayout.JAVA_BYTE, 3, config.encoding)
     configSegment.set(ValueLayout.JAVA_BYTE, 4, config.decimalRoundingMode)
     configSegment.set(ValueLayout.JAVA_BOOLEAN, 5, config.preTouchArena)
+    configSegment.set(ValueLayout.JAVA_BOOLEAN, 6, config.compressed)
     configSegment.set(ValueLayout.ADDRESS, 8, nullGuardPtr)
     configSegment.set(ValueLayout.JAVA_LONG, 16, nullGuardLen)
     configSegment.set(ValueLayout.JAVA_INT, 24, config.corruptFieldIdx)
@@ -280,23 +282,36 @@ class FixatePartitionReader(
 
   /**
    * In aggregate-pushdown mode, encodes the aggregate definitions into an off-heap
-   * 16-byte-per-entry array (matching the native FixateAggDef #packed layout) and
-   * registers them with the engine, switching it into native aggregate mode.
+   * 32-byte-per-entry array (matching the native FixateAggDef #packed layout) and
+   * registers them with the engine, switching it into native aggregate mode. Any
+   * per-column null sentinel is written to its own arena segment and referenced by
+   * pointer, mirroring the blueprint's null_value handling.
    */
   private def setupAggregates(): Unit = {
     aggSpec.foreach { spec =>
       val n = spec.defs.length
-      val seg = arena.allocate(16L * n, 8)
+      val seg = arena.allocate(32L * n, 8)
       for (i <- 0 until n) {
         val d = spec.defs(i)
-        val base = i * 16L
+        val base = i * 32L
         seg.set(ValueLayout.JAVA_BYTE, base + 0, d.op)
         seg.set(ValueLayout.JAVA_BYTE, base + 1, d.typeCode)
         seg.set(ValueLayout.JAVA_BYTE, base + 2, d.precision)
         seg.set(ValueLayout.JAVA_BYTE, base + 3, d.scale)
         seg.set(ValueLayout.JAVA_INT, base + 4, d.srcOffset)
         seg.set(ValueLayout.JAVA_INT, base + 8, d.srcLength)
-        seg.set(ValueLayout.JAVA_INT, base + 12, 0)
+        d.nullValue.filter(_.nonEmpty) match {
+          case Some(sentinel) =>
+            val bytes = sentinel.getBytes("UTF-8")
+            val nvSeg = arena.allocate(bytes.length.toLong)
+            MemorySegment.copy(bytes, 0, nvSeg, ValueLayout.JAVA_BYTE, 0L, bytes.length)
+            seg.set(ValueLayout.JAVA_INT, base + 12, bytes.length)
+            seg.set(ValueLayout.ADDRESS, base + 16, nvSeg)
+          case None =>
+            seg.set(ValueLayout.JAVA_INT, base + 12, 0)
+            seg.set(ValueLayout.ADDRESS, base + 16, MemorySegment.NULL)
+        }
+        seg.set(ValueLayout.JAVA_LONG, base + 24, 0L)
       }
       NativeLibLoader.fixate_set_aggregates.invoke(engineHandle, JInteger.valueOf(n), seg)
     }
@@ -351,6 +366,74 @@ class FixatePartitionReader(
     recordsEmitted += 1
     batchIdx += 1
     true
+  }
+
+  /**
+   * Fails fast when the declared `compression` option contradicts the file's actual
+   * content, instead of silently emitting garbage rows (treating gzip as plaintext) or
+   * hitting a cryptic inflate error. Detection is by leading magic bytes. The native
+   * engine only understands gzip/zlib; other recognized compressed formats (zstd, xz,
+   * bzip2, lz4, snappy) are reported as unsupported with a clear message.
+   */
+  private def validateCompression(): Unit = {
+    val pathObj = new org.apache.hadoop.fs.Path(filePath)
+    val magic = new Array[Byte](8)
+    var n = 0
+    try {
+      val in = pathObj.getFileSystem(serializableConf.value).open(pathObj)
+      try {
+        var r = 0
+        while (n < magic.length && r != -1) {
+          r = in.read(magic, n, magic.length - n)
+          if (r != -1) n += r
+        }
+      } finally {
+        in.close()
+      }
+    } catch {
+      // Let the background reader surface the real I/O failure (missing file, perms, ...).
+      case _: java.io.IOException => return
+    }
+
+    if (n <= 0) return // empty file: nothing to mis-decode either way
+
+    // Strong, non-textual signatures only (safe in both directions). The 2-byte zlib
+    // header is a weak heuristic that collides with numeric plaintext (e.g. "80..."),
+    // so it is consulted only when the caller already asked for decompression.
+    val detected = FixatePartitionReader.detectCompression(magic, n)
+    val magicStr = (0 until math.min(n, 4)).map(i => f"0x${magic(i) & 0xff}%02x").mkString(" ")
+
+    if (config.compressed) {
+      detected match {
+        case Some("gzip") => // engine inflates gzip directly
+        case Some(other) =>
+          throw new IllegalArgumentException(
+            s"compression='gzip' was requested, but '$filePath' looks like '$other'-compressed data " +
+            s"(leading bytes $magicStr). Fixate only supports gzip/zlib; recompress as gzip or use the appropriate reader."
+          )
+        case None =>
+          if (!FixatePartitionReader.looksLikeZlib(magic, n)) {
+            throw new IllegalArgumentException(
+              s"compression='gzip' was requested, but '$filePath' does not look compressed " +
+              s"(leading bytes $magicStr). Set compression='none' for plaintext."
+            )
+          } // else: a raw zlib stream, which the engine's inflate path handles.
+      }
+    } else {
+      detected match {
+        case Some("gzip") =>
+          throw new IllegalArgumentException(
+            s"'$filePath' is gzip-compressed (magic $magicStr) but compression='none' (the default). " +
+            s"""Set .option("compression", "gzip") to decompress it."""
+          )
+        case Some(other) =>
+          throw new IllegalArgumentException(
+            s"'$filePath' looks like '$other'-compressed data (leading bytes $magicStr) but compression='none' " +
+            s"(the default). Fixate only supports gzip/zlib, so '$other' input cannot be read directly."
+          )
+        case None => // plaintext, as declared (weak zlib heuristic intentionally ignored here)
+      }
+    }
   }
 
   private def initializeFileSystemStatistics(): Unit = {
@@ -430,5 +513,43 @@ class FixatePartitionReader(
       }
       engineHandle = MemorySegment.NULL
     }
+  }
+}
+
+object FixatePartitionReader {
+
+  /**
+   * Identifies common compressed-container formats from their leading magic bytes, used to
+   * fail fast on a `compression` option that contradicts the file content. Only formats
+   * with strong, non-textual signatures are reported here (so it never false-positives on
+   * plaintext); the weak 2-byte zlib header is handled separately by [[looksLikeZlib]].
+   *
+   * @param magic Buffer holding the file's leading bytes.
+   * @param n     Number of valid bytes in `magic` (the file may be shorter than requested).
+   * @return The detected format name (e.g. "gzip", "zstd", "xz", "bzip2", "lz4", "snappy"),
+   *         or None when the bytes do not match a known compressed container.
+   */
+  def detectCompression(magic: Array[Byte], n: Int): Option[String] = {
+    def b(i: Int): Int = if (i < n) magic(i) & 0xff else -1
+    if (b(0) == 0x1f && b(1) == 0x8b) Some("gzip")                                   // gzip
+    else if (b(0) == 0x28 && b(1) == 0xb5 && b(2) == 0x2f && b(3) == 0xfd) Some("zstd") // zstandard frame
+    else if (b(0) == 0x37 && b(1) == 0xa4 && b(2) == 0x30 && b(3) == 0xec) Some("zstd") // zstd dictionary
+    else if (b(0) == 0xfd && b(1) == 0x37 && b(2) == 0x7a && b(3) == 0x58 && b(4) == 0x5a && b(5) == 0x00) Some("xz") // xz
+    else if (b(0) == 0x42 && b(1) == 0x5a && b(2) == 0x68) Some("bzip2")             // bzip2 "BZh"
+    else if (b(0) == 0x04 && b(1) == 0x22 && b(2) == 0x4d && b(3) == 0x18) Some("lz4") // lz4 frame
+    else if (b(0) == 0xff && b(1) == 0x06 && b(2) == 0x00 && b(3) == 0x00) Some("snappy") // snappy framed stream id
+    else None
+  }
+
+  /**
+   * Heuristic for a raw zlib (RFC 1950) stream: deflate compression method with a header
+   * whose 16-bit big-endian value is a multiple of 31. This collides with some numeric
+   * plaintext, so callers must only use it when decompression was explicitly requested.
+   */
+  def looksLikeZlib(magic: Array[Byte], n: Int): Boolean = {
+    if (n < 2) return false
+    val b0 = magic(0) & 0xff
+    val b1 = magic(1) & 0xff
+    (b0 & 0x0f) == 0x08 && (((b0 << 8) | b1) % 31) == 0
   }
 }

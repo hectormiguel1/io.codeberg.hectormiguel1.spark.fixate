@@ -28,7 +28,6 @@ write_nested_struct_flat :: proc(
     }
     
     nested_size := row_writer_get_size(&nested_writer)
-    row_writer_clear_null(parent_writer, inst.dst_field)
     slot_offset := parent_writer.null_bitset_size + int(inst.dst_field) * 8
     (transmute(^u64)&parent_writer.buffer[slot_offset])^ = (u64(offset) << 32) | u64(u32(nested_size))
     
@@ -216,7 +215,6 @@ write_nested_array_flat :: proc(
     }
     
     array_size := array_writer.current_var_offset
-    row_writer_clear_null(parent_writer, inst.dst_field)
     slot_offset := parent_writer.null_bitset_size + int(inst.dst_field) * 8
     (transmute(^u64)&parent_writer.buffer[slot_offset])^ = (u64(offset) << 32) | u64(u32(array_size))
     

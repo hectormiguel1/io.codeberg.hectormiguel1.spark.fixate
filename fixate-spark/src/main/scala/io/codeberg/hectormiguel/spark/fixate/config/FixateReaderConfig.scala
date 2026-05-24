@@ -27,6 +27,7 @@ import org.apache.spark.sql.types.StructType
  * @param rb2Slots Output queue slots capacity.
  * @param rb1Size Decompression ring buffer size.
  * @param lineDelimiter Byte representation of the line delimiter.
+ * @param compressed If true the input is gzip and is inflated natively; if false (default) it is read as plaintext.
  */
 case class FixateReaderConfig(
     mode: Byte,
@@ -49,7 +50,8 @@ case class FixateReaderConfig(
     ioBufferSize: Int,
     rb2Slots: Int,
     rb1Size: Long,
-    lineDelimiter: Byte
+    lineDelimiter: Byte,
+    compressed: Boolean
 )
 
 /**
@@ -94,6 +96,17 @@ object FixateReaderConfig {
     val delimStr = FixateOptionHelper.getOption(options, "line_delimiter", "linedelimiter", "\n")
     val lineDelimiter = delimStr.getBytes("UTF-8").headOption.getOrElse('\n'.toByte)
 
+    // Compression defaults to "none": the input is read as plaintext unless the caller
+    // opts into gzip via .option("compression", "gzip").
+    val compressed = FixateOptionHelper.getOption(options, "compression", "compression", "none").toLowerCase match {
+      case "gzip" | "gz"                                          => true
+      case "none" | "uncompressed" | "plain" | "plaintext" | "" => false
+      case other =>
+        throw new IllegalArgumentException(
+          s"Unsupported 'compression' value: '$other' (supported: 'gzip', 'none')"
+        )
+    }
+
     FixateReaderConfig(
       mode = basic._1,
       blankAsNull = basic._2,
@@ -115,7 +128,8 @@ object FixateReaderConfig {
       ioBufferSize = basic._8,
       rb2Slots = rb2Slots,
       rb1Size = rb1Size,
-      lineDelimiter = lineDelimiter
+      lineDelimiter = lineDelimiter,
+      compressed = compressed
     )
   }
 

@@ -9,24 +9,34 @@ import rb "../ring_buffer"
 import zb "../zlib"
 import sh "../search"
 
+// ParseMode controls how malformed records are handled. Values match the FFI mode byte
+// set by the Scala caller (FAILFAST/PERMISSIVE/DROPMALFORMED).
 ParseMode :: enum u8 {
     FailFast = 0,
     Permissive = 1,
     DropMalformed = 2,
 }
 
+// EncodingType selects how raw string bytes are interpreted/transcoded. Values match the
+// FFI encoding byte; Latin1 triggers Latin1->UTF-8 transcoding in the string writers.
 EncodingType :: enum u8 {
     Utf8 = 0,
     UsAscii = 1,
     Latin1 = 2,
 }
 
+// RoundingMode selects decimal rounding behavior. Values match the FFI rounding byte and
+// the rounding_mode codes consumed by the decimal parser.
 RoundingMode :: enum u8 {
     HalfUp = 0,
     HalfEven = 1,
     Down = 2,
 }
 
+// EngineConfig is the FFI configuration struct populated by the Scala caller (see the
+// Scala EngineConfigLayout). It carries parse mode, null handling, encoding, rounding,
+// compression, record framing (delimited vs fixed-width), and header/trailer/record-type
+// indicators. Its field order and offsets must match the JVM layout exactly.
 EngineConfig :: struct {
     mode:                  ParseMode,
     blank_as_null:         bool,
@@ -34,7 +44,10 @@ EngineConfig :: struct {
     encoding:              EncodingType,
     decimal_rounding_mode: RoundingMode,
     pre_touch_arena:       bool,
-    _padding:              [2]u8,
+    // When true the input stream is gzip/zlib and must be inflated; when false
+    // (the default) the input is read as plaintext and copied through verbatim.
+    compressed:            bool,
+    _padding:              [1]u8,
     null_guard:            [^]u8,
     null_guard_len:        int,
     corrupt_field_idx:     i32,
@@ -49,26 +62,32 @@ EngineConfig :: struct {
     data_indicator:        u8,
 }
 
-// FixateAggDef is the 16-byte FFI struct passed by the Scala caller to describe
+// FixateAggDef is the 32-byte FFI struct passed by the Scala caller to describe
 // one aggregate operation.  Fields are ordered to match the JVM memory layout
 // documented in the Scala caller:
-//   [0]  op:         u8   — 0=COUNT_STAR,1=SUM,2=MIN,3=MAX,4=COUNT(col)
-//   [1]  type_code:  u8   — source column FieldType (blueprint.FieldType values)
-//   [2]  precision:  u8   — decimal precision of the source column
-//   [3]  scale:      u8   — decimal scale of the source column
-//   [4]  src_offset: u32  — byte offset of the field within the raw record
-//   [8]  src_length: u32  — byte length of the field within the raw record
-//   [12] _padding:   u32  — reserved, must be zero
+//   [0]  op:             u8    — 0=COUNT_STAR,1=SUM,2=MIN,3=MAX,4=COUNT(col)
+//   [1]  type_code:      u8    — source column FieldType (blueprint.FieldType values)
+//   [2]  precision:      u8    — decimal precision of the source column
+//   [3]  scale:          u8    — decimal scale of the source column
+//   [4]  src_offset:     u32   — byte offset of the field within the raw record
+//   [8]  src_length:     u32   — byte length of the field within the raw record
+//   [12] null_value_len: u32   — length of the per-column null sentinel (0 = none)
+//   [16] null_value_ptr: [^]u8 — pointer to the per-column null sentinel bytes
+//   [24] _padding:       u64   — reserved, must be zero
+// The sentinel + zero-as-null handling mirror the full-parse path so a pushed
+// COUNT/SUM/MIN/MAX produces the same value Spark would over the parsed rows.
 FixateAggDef :: struct #packed {
-    op:         u8,
-    type_code:  u8,
-    precision:  u8,
-    scale:      u8,
-    src_offset: u32,
-    src_length: u32,
-    _padding:   u32,
+    op:             u8,
+    type_code:      u8,
+    precision:      u8,
+    scale:          u8,
+    src_offset:     u32,
+    src_length:     u32,
+    null_value_len: u32,
+    null_value_ptr: [^]u8,
+    _padding:       u64,
 }
-#assert(size_of(FixateAggDef) == 16)
+#assert(size_of(FixateAggDef) == 32)
 
 // MAX_AGGS bounds the number of pushed aggregates so their state can live inline
 // in EngineInstance (part of the single arena allocation) — no post-init allocation.
@@ -87,6 +106,12 @@ AggState :: struct {
     seen:     bool,
 }
 
+// EngineInstance is the single, arena-backed state object for one parsing engine. It is
+// allocated (along with all its buffers and inline aggregate state) from one bump arena
+// in fixate_initialize and lives for the engine's lifetime. It owns the compiled
+// blueprint/schedule, the input ring buffer (RB1) and its decode buffer, the output row
+// buffer(s), the zlib decompressor, pushed filters, profiling counters, and aggregate
+// mode state. The opaque pointer returned across the FFI boundary points at this struct.
 EngineInstance :: struct {
     allocator:          mem.Allocator,
     arena:              mem.Arena,
@@ -160,6 +185,9 @@ EngineInstance :: struct {
     agg_states:         [MAX_AGGS]AggState,
 }
 
+// MetricsStruct is the FFI output struct filled by fixate_get_metrics with stall counters
+// reported back to the Scala telemetry logger. (RB2 fields are retained for ABI stability;
+// the engine no longer uses a second ring buffer, so the RB2 "full" fields read as zero.)
 MetricsStruct :: struct {
     rb1_full_stalls_count:   i64,
     rb1_full_stalls_time_ns: i64,
@@ -169,8 +197,20 @@ MetricsStruct :: struct {
     rb2_empty_stalls_time_ns: i64,
 }
 
+// Stores the caller-provided blueprints on the engine and compiles the main blueprint
+// into the flat ParseSchedule. The optional header/trailer blueprints are recorded with
+// their has_*_bp presence flags.
+//
+// Parameters:
+//   engine: The engine being initialized.
+//   blueprint: The top-level data-record schema (compiled into the schedule).
+//   header_blueprint: Optional header-record schema (nil if absent).
+//   trailer_blueprint: Optional trailer-record schema (nil if absent).
+//
+// Allocator behavior:
+//   Allocates the flat parse schedule via the engine allocator (build_parse_schedule).
 engine_blueprint_init :: proc(
-    engine: ^EngineInstance, 
+    engine: ^EngineInstance,
     blueprint: ^bp.FieldDefinition,
     header_blueprint: ^bp.FieldDefinition,
     trailer_blueprint: ^bp.FieldDefinition,
@@ -197,6 +237,17 @@ engine_blueprint_init :: proc(
     }
 }
 
+// Copies the caller's EngineConfig into the engine. When a null_guard sentinel is present,
+// it is deep-copied into an engine-owned slice and config.null_guard is repointed at it so
+// the engine does not retain a pointer into caller memory.
+//
+// Parameters:
+//   engine: The engine being initialized.
+//   config: The caller-provided configuration (copied by value).
+//
+// Allocator behavior:
+//   Allocates an engine-owned copy of the null_guard bytes via the engine allocator
+//   when null_guard_len > 0; otherwise does not allocate.
 engine_config_init :: proc(engine: ^EngineInstance, config: ^EngineConfig) {
     engine.config = config^
     if config.null_guard_len > 0 {
@@ -225,6 +276,15 @@ engine_queues_init :: proc(engine: ^EngineInstance, rb1_size: int) {
     engine.rb1_temp_buf, _ = mem.alloc_bytes(rb1_size, 8, engine.allocator)
 }
 
+// Allocates the output buffers: the single-row row_buffer (max row size plus 64 KiB
+// slack, used by fixate_next_row and as the resize target for variable-width writers)
+// and the 4 MiB batch_row_buffer used by fixate_next_rows.
+//
+// Parameters:
+//   engine: The engine being initialized (blueprint must already be set).
+//
+// Allocator behavior:
+//   Allocates row_buffer and batch_row_buffer via the engine allocator.
 engine_row_buffer_init :: proc(engine: ^EngineInstance) {
     calculated := bp.calculate_max_row_size(engine.blueprint)
     engine.max_row_size = calculated + 65536
@@ -232,6 +292,15 @@ engine_row_buffer_init :: proc(engine: ^EngineInstance) {
     engine.batch_row_buffer, _ = mem.alloc_bytes(4 * 1024 * 1024, 8, engine.allocator)
 }
 
+// Touches one byte per page across the arena to fault in (commit) every page up front,
+// avoiding minor page faults on the hot path. Each byte is written back unchanged.
+//
+// Parameters:
+//   arena_ptr: Base pointer of the arena region.
+//   arena_size: Size of the arena region in bytes.
+//
+// Allocator behavior:
+//   This procedure does not allocate dynamic memory; it only reads/writes existing pages.
 pre_touch_arena :: proc(arena_ptr: rawptr, arena_size: int) {
     page_size :: 4096
     p := transmute([^]u8)arena_ptr

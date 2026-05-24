@@ -76,6 +76,7 @@ test_end_to_end_decompression_and_parsing :: proc(t: ^testing.T) {
         mode = .FailFast,
         blank_as_null = true,
         zero_numerics_as_null = false,
+        compressed = true,
         null_guard = nil,
         null_guard_len = 0,
         corrupt_field_idx = -1,
@@ -131,6 +132,85 @@ test_end_to_end_decompression_and_parsing :: proc(t: ^testing.T) {
         testing.expect(t, f1_val == 67890, fmt.tprintf("Expected 67890, got %d", f1_val))
     }
     
+    fixate_destroy(engine_ptr)
+    context = saved_context
+}
+
+@test
+test_end_to_end_plaintext_parsing :: proc(t: ^testing.T) {
+    // Mirrors the decompression test but with compressed = false: the raw record bytes
+    // are pushed directly into RB1 and copied through verbatim (no zlib). The decompressed
+    // payload of the gzip test is the record "1234567890\n".
+    saved_context := context
+
+    children := [2]bp.FieldDefinition {
+        { type_code = .String, offset = 0, length = 5 },
+        { type_code = .Int, offset = 5, length = 5 },
+    }
+
+    blueprint := bp.FieldDefinition {
+        type_code = .Struct,
+        offset = 0,
+        length = 10,
+        nested_fields = transmute([^]bp.FieldDefinition)&children[0],
+        field_count = 2,
+    }
+
+    config := eng.EngineConfig {
+        mode = .FailFast,
+        blank_as_null = true,
+        zero_numerics_as_null = false,
+        compressed = false, // plaintext: copy path, decompressor never initialized
+        null_guard = nil,
+        null_guard_len = 0,
+        corrupt_field_idx = -1,
+        record_length = 0,
+        header_field_idx = -1,
+        trailer_field_idx = -1,
+        record_type_col_idx = -1,
+    }
+
+    plain_data := transmute([]u8)string("1234567890\n")
+
+    size := fixate_get_required_memory_size(&blueprint, nil, nil, &config, 4, 1024, 4, 0, 0, nil)
+    arena_buf := make([]u8, size)
+    defer delete(arena_buf)
+
+    engine_ptr := fixate_initialize(&blueprint, nil, nil, &config, 4, 1024, 4, '\n', raw_data(arena_buf), len(arena_buf), 0, 0, nil)
+    context = saved_context
+    testing.expect(t, engine_ptr != nil, "Expected non-nil engine handle")
+
+    rb1_addr := fixate_get_raw_buffer_address(engine_ptr)
+    rb1_hdr := transmute(^rb.RingBuffer1Header)rb1_addr
+    rb1_data_ptr := rawptr(uintptr(rb1_addr) + uintptr(size_of(rb.RingBuffer1Header)))
+
+    mem.copy(rb1_data_ptr, &plain_data[0], len(plain_data))
+    rb1_hdr.write_ptr = i64(len(plain_data))
+
+    fixate_notify_pushed(engine_ptr)
+    fixate_signal_eof(engine_ptr)
+
+    out_size: i32
+    row_addr := fixate_next_row(engine_ptr, &out_size)
+    testing.expect(t, row_addr != nil, "Expected non-nil row address")
+    testing.expect(t, out_size > 0, fmt.tprintf("Expected size > 0, got %d", out_size))
+
+    if row_addr != nil && out_size > 0 {
+        row_mem := (transmute([^]u8)row_addr)[:out_size]
+
+        f0_val := (transmute(^u64)&row_mem[8])^
+        offset := f0_val >> 32
+        length := f0_val & 0xFFFFFFFF
+        testing.expect(t, offset == 24, fmt.tprintf("Expected offset 24, got %d", offset))
+        testing.expect(t, length == 5, fmt.tprintf("Expected length 5, got %d", length))
+
+        str_val := string(row_mem[24:29])
+        testing.expect(t, str_val == "12345", fmt.tprintf("Expected '12345', got '%s'", str_val))
+
+        f1_val := (transmute(^i64)&row_mem[16])^
+        testing.expect(t, f1_val == 67890, fmt.tprintf("Expected 67890, got %d", f1_val))
+    }
+
     fixate_destroy(engine_ptr)
     context = saved_context
 }
@@ -254,20 +334,22 @@ make_agg_engine :: proc(defs: []eng.FixateAggDef) -> (engine_inst: ^eng.EngineIn
 }
 
 // ---------------------------------------------------------------------------
-// Test: FixateAggDef layout is exactly 16 bytes.
+// Test: FixateAggDef layout is exactly 32 bytes (matches the Scala FFI writer).
 // ---------------------------------------------------------------------------
 @test
 test_agg_def_size :: proc(t: ^testing.T) {
-    testing.expect(t, size_of(eng.FixateAggDef) == 16,
-        fmt.tprintf("Expected FixateAggDef size 16, got %d", size_of(eng.FixateAggDef)))
+    testing.expect(t, size_of(eng.FixateAggDef) == 32,
+        fmt.tprintf("Expected FixateAggDef size 32, got %d", size_of(eng.FixateAggDef)))
     // Verify field offsets using offset_of.
-    testing.expect(t, offset_of(eng.FixateAggDef, op)         == 0,  "op offset != 0")
-    testing.expect(t, offset_of(eng.FixateAggDef, type_code)  == 1,  "type_code offset != 1")
-    testing.expect(t, offset_of(eng.FixateAggDef, precision)  == 2,  "precision offset != 2")
-    testing.expect(t, offset_of(eng.FixateAggDef, scale)      == 3,  "scale offset != 3")
-    testing.expect(t, offset_of(eng.FixateAggDef, src_offset) == 4,  "src_offset offset != 4")
-    testing.expect(t, offset_of(eng.FixateAggDef, src_length) == 8,  "src_length offset != 8")
-    testing.expect(t, offset_of(eng.FixateAggDef, _padding)   == 12, "_padding offset != 12")
+    testing.expect(t, offset_of(eng.FixateAggDef, op)             == 0,  "op offset != 0")
+    testing.expect(t, offset_of(eng.FixateAggDef, type_code)      == 1,  "type_code offset != 1")
+    testing.expect(t, offset_of(eng.FixateAggDef, precision)      == 2,  "precision offset != 2")
+    testing.expect(t, offset_of(eng.FixateAggDef, scale)          == 3,  "scale offset != 3")
+    testing.expect(t, offset_of(eng.FixateAggDef, src_offset)     == 4,  "src_offset offset != 4")
+    testing.expect(t, offset_of(eng.FixateAggDef, src_length)     == 8,  "src_length offset != 8")
+    testing.expect(t, offset_of(eng.FixateAggDef, null_value_len) == 12, "null_value_len offset != 12")
+    testing.expect(t, offset_of(eng.FixateAggDef, null_value_ptr) == 16, "null_value_ptr offset != 16")
+    testing.expect(t, offset_of(eng.FixateAggDef, _padding)       == 24, "_padding offset != 24")
 }
 
 // ---------------------------------------------------------------------------
@@ -326,6 +408,53 @@ test_agg_sum_int :: proc(t: ^testing.T) {
     testing.expect(t, (word_ptr^ & 1) == 0, "SUM result should not be null")
     slot_ptr := transmute(^i64)&row[null_bitset_size]
     testing.expect(t, slot_ptr^ == 60, fmt.tprintf("Emitted SUM(int) = %d, want 60", slot_ptr^))
+}
+
+// ---------------------------------------------------------------------------
+// Test: per-column null_value sentinel rows are excluded from SUM (parity with
+// the full-parse null definition).
+// ---------------------------------------------------------------------------
+@test
+test_agg_sum_null_sentinel :: proc(t: ^testing.T) {
+    sentinel := transmute([]u8)string("NA")
+    defs := []eng.FixateAggDef{
+        { op = 1, type_code = u8(bp.FieldType.Int), src_offset = 0, src_length = 5,
+          null_value_ptr = raw_data(sentinel), null_value_len = 2 },
+    }
+    engine_inst, arena_buf := make_agg_engine(defs)
+    defer delete(arena_buf)
+
+    ag.agg_update_record(engine_inst, transmute([]u8)string("   10"))
+    ag.agg_update_record(engine_inst, transmute([]u8)string("NA   "))  // sentinel -> null, skipped
+    ag.agg_update_record(engine_inst, transmute([]u8)string("   20"))
+
+    testing.expect(t, engine_inst.agg_states[0].acc_i64 == 30,
+        fmt.tprintf("SUM with sentinel: expected 30, got %d", engine_inst.agg_states[0].acc_i64))
+    testing.expect(t, engine_inst.agg_states[0].seen, "seen should be true after non-null rows")
+}
+
+// ---------------------------------------------------------------------------
+// Test: zero_numerics_as_null excludes parsed-zero rows from COUNT(col) and SUM
+// (parity with the full-parse null definition).
+// ---------------------------------------------------------------------------
+@test
+test_agg_zero_as_null :: proc(t: ^testing.T) {
+    defs := []eng.FixateAggDef{
+        { op = 4, type_code = u8(bp.FieldType.Int), src_offset = 0, src_length = 5 }, // COUNT(col)
+        { op = 1, type_code = u8(bp.FieldType.Int), src_offset = 0, src_length = 5 }, // SUM
+    }
+    engine_inst, arena_buf := make_agg_engine(defs)
+    defer delete(arena_buf)
+    engine_inst.config.zero_numerics_as_null = true
+
+    ag.agg_update_record(engine_inst, transmute([]u8)string("   10"))
+    ag.agg_update_record(engine_inst, transmute([]u8)string("00000"))  // zero -> null, skipped
+    ag.agg_update_record(engine_inst, transmute([]u8)string("   20"))
+
+    testing.expect(t, engine_inst.agg_states[0].acc_i64 == 2,
+        fmt.tprintf("COUNT(col) zero-as-null: expected 2, got %d", engine_inst.agg_states[0].acc_i64))
+    testing.expect(t, engine_inst.agg_states[1].acc_i64 == 30,
+        fmt.tprintf("SUM zero-as-null: expected 30, got %d", engine_inst.agg_states[1].acc_i64))
 }
 
 // ---------------------------------------------------------------------------
@@ -510,6 +639,7 @@ test_agg_set_aggregates_ffi :: proc(t: ^testing.T) {
         mode                  = .FailFast,
         blank_as_null         = true,
         zero_numerics_as_null = false,
+        compressed            = true,
         null_guard            = nil,
         null_guard_len        = 0,
         corrupt_field_idx     = -1,

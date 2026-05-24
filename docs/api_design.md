@@ -8,7 +8,7 @@ All symbols are exported with `@(export)` and declared `proc "c"` (standard C ca
 
 ## 1. Shared Data Structures
 
-### 1.1 FieldDefinition (64 bytes)
+### 1.1 FieldDefinition (96 bytes)
 
 ```mermaid
 %%{init: {'theme':'dark'}}%%
@@ -29,9 +29,15 @@ packet-beta
     48-55: "true_value_ptr — ^u8 (Boolean)"
     56-59: "true_value_len (u32) — custom true-string length (Boolean)"
     60-63: "_padding"
+    64-71: "null_value_ptr — ^u8 (per-column null sentinel)"
+    72-75: "null_value_len (u32)"
+    76-79: "_padding"
+    80-87: "format_ptr — ^u8 (Date/Timestamp parse pattern)"
+    88-91: "format_len (u32)"
+    92-95: "_padding"
 ```
 
-The recursive schema description passed from Scala during initialization. `FixateSchemaCompiler` builds a tree of these structs in the Panama Arena, walking the Spark `DataType` hierarchy recursively. The Scala `Layouts.FieldDefinitionLayout` Panama struct layout mirrors this exactly.
+The recursive schema description passed from Scala during initialization. `FixateSchemaCompiler` builds a tree of these structs in the Panama Arena, walking the Spark `DataType` hierarchy recursively. The Scala `Layouts.FieldDefinitionLayout` Panama struct layout mirrors this exactly, and the Odin side enforces the size with `#assert(size_of(FieldDefinition) == 96)`.
 
 ### 1.2 EngineConfig (64 bytes)
 
@@ -44,7 +50,8 @@ packet-beta
     3-3:   "encoding (u8) — 0=UTF-8 1=US-ASCII 2=Latin-1"
     4-4:   "decimal_rounding_mode (u8) — 0=HalfUp 1=HalfEven 2=Down"
     5-5:   "pre_touch_arena (bool)"
-    6-7:   "_padding (2 bytes)"
+    6-6:   "compressed (bool) — false=plaintext (default), true=gzip/zlib inflate"
+    7-7:   "_padding (1 byte)"
     8-15:  "null_guard ptr — ^u8 (nil if disabled)"
     16-23: "null_guard_len (int) — 0 if disabled"
     24-27: "corrupt_field_idx (i32) — schema index, -1 if absent"
@@ -61,7 +68,14 @@ packet-beta
     63-63: "_padding"
 ```
 
-### 1.3 FilterDefinition (40 bytes)
+`compressed` reuses what was formerly a padding byte (offset 6); the struct stays 64 bytes. When
+`false` (the default) the engine reads the input as plaintext and copies bytes verbatim through
+`io_thread_copy_chunk`; the zlib-ng decompressor is not even initialized. When `true` the input is
+treated as a gzip/zlib stream and inflated via `io_thread_decompress_chunk`. The Scala caller sets
+this from the `compression` reader option (`gzip` → true, `none` → false) and fails fast in
+`validateCompression()` when the declared value contradicts the file's leading magic bytes.
+
+### 1.3 FilterDefinition (48 bytes)
 
 ```mermaid
 %%{init: {'theme':'dark'}}%%
@@ -75,10 +89,14 @@ packet-beta
     16-23: "val_long (i64) — long filter value"
     24-31: "val_str_ptr (^u8) — string filter bytes"
     32-35: "val_str_len (i32) — string byte count"
-    36-39: "_padding"
+    36-39: "src_offset (u32) — byte offset in raw record (original schema)"
+    40-43: "src_length (u32) — byte length in raw record (original schema)"
+    44-47: "_padding"
 ```
 
-### 1.4 FixateAggDef (16 bytes, #packed)
+The `src_offset` / `src_length` fields make each filter self-describing against the **original** schema, so a filter on a column that was pruned from the output blueprint can still locate its bytes in the raw record. The Odin side enforces the size with `#assert(size_of(FilterDefinition) == 48)`.
+
+### 1.4 FixateAggDef (32 bytes, #packed)
 
 ```mermaid
 %%{init: {'theme':'dark'}}%%
@@ -89,8 +107,15 @@ packet-beta
     3-3:  "scale (u8) — source decimal scale"
     4-7:  "src_offset (u32) — byte offset in raw record"
     8-11: "src_length (u32) — byte length in raw record"
-    12-15:"_padding (u32)"
+    12-15:"null_value_len (u32) — per-column null sentinel length (0 = none)"
+    16-23:"null_value_ptr (^u8) — per-column null sentinel bytes (nil if none)"
+    24-31:"_padding (u64) — reserved, must be zero"
 ```
+
+`null_value_ptr` / `null_value_len` carry the per-column `null_value` sentinel so a pushed
+aggregate applies the **same null definition as the full-parse path** — see
+[`fixate_set_aggregates`](#fixate_set_aggregates) and the aggregate null-semantics table. The
+Odin side enforces the size with `#assert(size_of(FixateAggDef) == 32)`.
 
 ### 1.5 Ring Buffer 1 Header
 
@@ -189,7 +214,7 @@ fixate_initialize(
 ) -> rawptr                         -- Opaque engine handle (nil on failure)
 ```
 
-Sets up Ring Buffer 1, the decompressor, the parse schedule, the batch row buffer, and (if `pre_touch_arena` is set) pre-faults every memory page in the arena.
+Sets up Ring Buffer 1, the parse schedule, the batch row buffer, and (if `pre_touch_arena` is set) pre-faults every memory page in the arena. The zlib-ng decompressor is initialized **only when `config.compressed` is `true`**; plaintext input (the default) skips decompressor setup entirely and copies raw bytes through `io_thread_copy_chunk`.
 
 ### `fixate_destroy`
 
@@ -201,7 +226,7 @@ fixate_destroy(engine: rawptr)
 
 ### `fixate_get_raw_buffer_address`
 
-Returns the raw address of Ring Buffer 1 (header immediately followed by data). The Scala background reader maps this address to a `MemorySegment` and writes compressed bytes directly into the circular data region.
+Returns the raw address of Ring Buffer 1 (header immediately followed by data). The Scala background reader maps this address to a `MemorySegment` and writes raw input bytes (plaintext or gzip) directly into the circular data region.
 
 ```
 fixate_get_raw_buffer_address(engine: rawptr) -> uintptr
@@ -288,15 +313,31 @@ fixate_get_column_cycles(engine: rawptr, out_cycles: ^u64)
 
 ### `fixate_set_aggregates`
 
-Configures aggregate-mode operation. Must be called after `fixate_initialize` and before the first `fixate_next_rows`. When `agg_count > 0`, the engine accumulates aggregate state for every DATA record instead of emitting individual rows. One partial-aggregate `UnsafeRow` is emitted at EOF.
+Configures aggregate-mode operation. Must be called after `fixate_initialize` and before the first `fixate_next_rows`. When `agg_count > 0`, the engine accumulates aggregate state for every DATA record instead of emitting individual rows. One partial-aggregate `UnsafeRow` is emitted at EOF. The defs are copied into a fixed-capacity inline array (`MAX_AGGS = 64`, part of the one-shot arena allocation), so the call performs no heap allocation; `agg_count` is clamped to `MAX_AGGS`.
 
 ```
 fixate_set_aggregates(
     engine:    rawptr,
     agg_count: i32,
-    agg_defs:  rawptr   -- pointer to array of FixateAggDef (16 bytes each, #packed)
+    agg_defs:  rawptr   -- pointer to array of FixateAggDef (32 bytes each, #packed)
 )
 ```
+
+**Aggregate null semantics** (these mirror the full-parse path exactly, so a pushed aggregate
+produces the same value Spark would compute over the parsed rows):
+
+| Op | Counts / accumulates | Null behaviour |
+|---|---|---|
+| `COUNT(*)` | every DATA record | counts all rows, including all-null rows; never null |
+| `COUNT(col)` | non-null values of the column | nulls are ignored; result never null (0 if none) |
+| `SUM` / `MIN` / `MAX` | non-null values of the column | nulls ignored; returns **NULL** (not 0) when zero non-null values were seen |
+
+A value is considered null for the aggregate when **any** of the same three conditions the
+full-parse path applies hold: (1) the global `blank_as_null` / `null_guard` matches the trimmed
+field, (2) the per-column `null_value` sentinel (`FixateAggDef.null_value_ptr/_len`) matches, or
+(3) `zero_numerics_as_null` is set and the parsed numeric value is 0. Because
+`supportCompletePushDown` is `false`, each partition emits one partial row and Spark performs the
+final cross-partition merge.
 
 ---
 
@@ -306,12 +347,12 @@ The Scala `Layouts` object defines Panama `StructLayout` instances that exactly 
 
 | Odin struct | Scala constant | Size |
 |---|---|---|
-| `FieldDefinition` | `Layouts.FieldDefinitionLayout` | 64 bytes |
+| `FieldDefinition` | `Layouts.FieldDefinitionLayout` | 96 bytes |
 | `EngineConfig` | `Layouts.EngineConfigLayout` | 64 bytes |
 | `RingBuffer1Header` | `Layouts.RingBuffer1HeaderLayout` | 152 bytes |
 | `RingBuffer2Header` | `Layouts.RingBuffer2HeaderLayout` | 64 bytes (legacy) |
-| `FilterDefinition` | `Layouts.FilterDefinitionLayout` | 40 bytes |
-| `FixateAggDef` | _(serialized inline in Java loop)_ | 16 bytes |
+| `FilterDefinition` | `Layouts.FilterDefinitionLayout` | 48 bytes |
+| `FixateAggDef` | _(serialized inline in Java loop, 32-byte stride)_ | 32 bytes |
 
 ---
 
@@ -335,7 +376,7 @@ flowchart TD
     Extract -->|not found| Error
     SysLoad -->|symbol missing| Error
 
-    classDef green fill:#243a21,stroke:#4e9a43,color:#e6e6e6
+    classDef green fill:#3b1f4f,stroke:#c084fc,stroke-width:2px,color:#f1f5f9
 ```
 
 **Platform detection:**
