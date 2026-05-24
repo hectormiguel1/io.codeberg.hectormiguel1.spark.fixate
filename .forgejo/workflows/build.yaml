@@ -4,7 +4,7 @@
 #      copying each into the JAR's resources/natives/<platform>/ tree.
 #   3. Scala test suite + package the JAR (bundles linux_x64 + linux_arm64 + windows_x64).
 #   4. Upload the JAR as a build artifact (every run).
-#   5. On master pushes only: publish the JAR to a rolling "latest" release.
+#   5. On master pushes only: publish the JAR as a dated release (build-<UTC timestamp>).
 #
 # All build dependencies (JDK 21, Maven, Node, CMake, mingw + aarch64 cross toolchains,
 # Odin) are baked into the `fixate-ci` image (see ci/Containerfile), built locally on the
@@ -83,24 +83,30 @@ jobs:
           path: fixate-spark/target/*.jar
           if-no-files-found: error
 
-      # --- master only: publish the JAR to a rolling "latest" release ---
-      - name: Stage JAR for release (master only)
+      # --- master only: publish the JAR as a dated release (one per master build) ---
+      - name: Tag + stage dated build (master only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/master'
         run: |
-          mkdir -p release && cp fixate-spark/target/*.jar release/
-          ls -l release
+          set -eux
+          TAG="build-$(date -u +%Y%m%d-%H%M%S)"   # unique per build (UTC timestamp)
+          echo "REL_TAG=$TAG" >> "$GITHUB_ENV"
+          mkdir -p release && cp fixate-spark/target/*.jar release/ && ls -l release
+          # forgejo-release needs the tag to exist; create the unique tag at this commit.
+          git config --global --add safe.directory "$PWD"
+          git config user.email "actions@codeberg.local"
+          git config user.name  "Forgejo Actions"
+          git tag "$TAG"
+          git push origin "$TAG"
 
-      - name: Publish rolling 'latest' release (master only)
+      - name: Publish dated release (master only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/master'
         uses: https://code.forgejo.org/actions/forgejo-release@v2.12.0
         with:
           direction: upload
           url: https://codeberg.org
           repo: ${{ github.repository }}
-          tag: latest
+          tag: ${{ env.REL_TAG }}
           sha: ${{ github.sha }}
           release-dir: release
           token: ${{ secrets.GITHUB_TOKEN }}
-          override: true        # replace the previous 'latest' assets each master build
-          prerelease: true      # it's a rolling dev build, not a tagged stable release
-          release-notes: "Rolling build from master @ ${{ github.sha }}"
+          release-notes: "Automated build ${{ env.REL_TAG }} from master @ ${{ github.sha }}"
