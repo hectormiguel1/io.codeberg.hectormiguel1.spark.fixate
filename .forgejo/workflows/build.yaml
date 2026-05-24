@@ -29,6 +29,8 @@ jobs:
     runs-on: docker
     container:
       image: fixate-ci:latest        # built locally on the runner from ci/Containerfile
+      volumes:
+        - /var/lib/fixate-cache:/cache   # persistent host cache (zlib-ng builds, keyed by submodule SHA)
     permissions:
       contents: write   # publish the rolling 'latest' release on master pushes
     steps:
@@ -37,11 +39,36 @@ jobs:
         with:
           submodules: recursive
 
+      - name: Restore zlib-ng build cache (keyed by submodule commit)
+        run: |
+          set -eu
+          SHA=$(git -C fixate-core/zlib-ng rev-parse HEAD)
+          echo "ZLIBNG_SHA=$SHA" >> "$GITHUB_ENV"
+          CACHE="/cache/zlib-ng/$SHA"
+          if [ -f "$CACHE/build/libz.a" ]; then
+            echo "zlib-ng cache HIT ($SHA) — restoring prebuilt libraries"
+            cp -r "$CACHE"/build* fixate-core/zlib-ng/
+          else
+            echo "zlib-ng cache MISS ($SHA) — building from source this run"
+          fi
+
       - name: Native unit tests (odin test)
         run: make -C fixate-core test
 
       - name: Build native engine (host + cross-compile Windows x64 / Linux ARM64)
         run: make build-native
+
+      - name: Save zlib-ng build cache (on miss)
+        run: |
+          set -eu
+          CACHE="/cache/zlib-ng/${ZLIBNG_SHA}"
+          if [ ! -f "$CACHE/build/libz.a" ]; then
+            mkdir -p "$CACHE"
+            for d in build build-arm64 build-win64; do
+              [ -d "fixate-core/zlib-ng/$d" ] && cp -r "fixate-core/zlib-ng/$d" "$CACHE/" || true
+            done
+            echo "saved zlib-ng cache for ${ZLIBNG_SHA}"
+          fi
 
       - name: Scala tests + package JAR (bundles all built native libraries)
         run: mvn -B -ntp -f fixate-spark/pom.xml package
