@@ -37,6 +37,27 @@ trim_space_bytes :: proc(s: []u8) -> []u8 {
 //
 // Allocator behavior:
 //   This procedure does not allocate dynamic memory.
+// swar_all_digits reports whether all 8 bytes of a little-endian-loaded word are ASCII
+// digits ('0'..'9'). For each byte b, the high nibble must be 0x3 both as-is and after
+// adding 6 (so 0x3A..0x3F — ':' etc. — are rejected). One branchless test over 8 bytes.
+@(require_results)
+swar_all_digits :: #force_inline proc(chunk: u64) -> bool {
+    return ((chunk & 0xF0F0F0F0F0F0F0F0) |
+            ((chunk + 0x0606060606060606) & 0xF0F0F0F0F0F0F0F0)) == 0x3030303030303030
+}
+
+// parse_8_digits_swar converts 8 ASCII digits (little-endian word, first digit in the low
+// byte) into their integer value using SWAR: mask each digit to its low nibble, then fold
+// adjacent 1->2->4->8 digit groups with three multiply/shift steps. Caller must have
+// validated the bytes with swar_all_digits first.
+@(require_results)
+parse_8_digits_swar :: #force_inline proc(chunk: u64) -> u32 {
+    val := (chunk & 0x0F0F0F0F0F0F0F0F) * 2561 >> 8
+    val = (val & 0x00FF00FF00FF00FF) * 6553601 >> 16
+    val = (val & 0x0000FFFF0000FFFF) * 42949672960001 >> 32
+    return u32(val)
+}
+
 parse_long_fast :: proc(s: []u8) -> (val: i64, ok: bool) {
     if len(s) == 0 do return 0, false
     idx := 0
@@ -57,6 +78,19 @@ parse_long_fast :: proc(s: []u8) -> (val: i64, ok: bool) {
             // Up to 18 digits cannot overflow i64 (max value 10^18 - 1 < 9.22e18), so the
             // per-digit overflow guard (a hardware divide) is statically unnecessary. This
             // is the common case for fixed-width numeric columns.
+            //
+            // SWAR fast path: consume 8 digits per step in one 64-bit word (only on
+            // little-endian targets; the digit-fold constants assume that byte order). A
+            // chunk containing a non-digit breaks out to the scalar loop, which re-scans it
+            // and returns the parse failure. <=18 digits keeps accum*1e8 within u64.
+            when ODIN_ENDIAN == .Little {
+                for len(s) - idx >= 8 {
+                    chunk := intrinsics.unaligned_load((^u64)(&s[idx]))
+                    if !swar_all_digits(chunk) do break
+                    accum = accum * 100_000_000 + u64(parse_8_digits_swar(chunk))
+                    idx += 8
+                }
+            }
             for idx < len(s) {
                 c := s[idx]
                 if !intrinsics.expect(c >= '0' && c <= '9', true) do return 0, false

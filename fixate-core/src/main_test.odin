@@ -217,6 +217,41 @@ test_end_to_end_plaintext_parsing :: proc(t: ^testing.T) {
     context = saved_context
 }
 
+// ---------------------------------------------------------------------------
+// Test: parse_long_fast SWAR path — values must match the scalar result across
+// chunk boundaries (8/16-digit), partial chunks, signs, overflow, and non-digits.
+// ---------------------------------------------------------------------------
+@test
+test_parse_long_fast_swar :: proc(t: ^testing.T) {
+    Case :: struct { in_: string, want: i64, ok: bool }
+    cases := []Case{
+        {"0", 0, true},
+        {"7", 7, true},
+        {"1234567", 1234567, true},                       // 7 digits: scalar only
+        {"12345678", 12345678, true},                     // exactly one SWAR chunk
+        {"123456789", 123456789, true},                   // chunk + 1 tail
+        {"1000000001", 1000000001, true},                 // chunk + 2 tail (benchmark long)
+        {"1234567890123456", 1234567890123456, true},     // two full SWAR chunks
+        {"000000000000000042", 42, true},                 // 18 digits, leading zeros
+        {"999999999999999999", 999999999999999999, true}, // 18 nines (fast path max)
+        {"-12345678", -12345678, true},                   // sign + chunk
+        {"+12345678", 12345678, true},
+        {"9223372036854775807", 9223372036854775807, true},   // i64 max (19 digits, checked)
+        {"-9223372036854775808", min(i64), true},             // i64 min
+        {"9223372036854775808", 0, false},                    // i64 max + 1 -> overflow
+        {"1234x678", 0, false},                               // non-digit inside a chunk
+        {"123456789012345a", 0, false},                       // non-digit after a full chunk
+        {"", 0, false},
+    }
+    for c in cases {
+        got, ok := wr.parse_long_fast(transmute([]u8)c.in_)
+        testing.expect(t, ok == c.ok, fmt.tprintf("parse_long_fast(%q): ok=%v want %v", c.in_, ok, c.ok))
+        if c.ok {
+            testing.expect(t, got == c.want, fmt.tprintf("parse_long_fast(%q)=%d want %d", c.in_, got, c.want))
+        }
+    }
+}
+
 @test
 test_char_search :: proc(t: ^testing.T) {
     buf := make([]u8, 100)
