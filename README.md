@@ -598,6 +598,17 @@ make clean
 | macOS ARM64 | `natives/osx_arm64/libfixate_core.dylib` |
 | Windows x64 | `natives/windows_x64/fixate_core.dll` |
 
+### Platform support
+
+| Platform | Native lib | Bundled in JAR | Tests |
+|---|---|---|---|
+| Linux x86_64 | ✅ host build | ✅ | ✅ run in CI |
+| Linux ARM64 | ✅ cross (aarch64-gcc) | ✅ | cross-compiled; the shared SIMD-128 path runs on x86, native NEON only on an arm64 host |
+| Windows x64 | ✅ cross (mingw-w64) | ✅ | cross-compiled; not executed in CI |
+| macOS x64 / ARM64 | ❌ | ❌ | needs a Darwin toolchain (osxcross) or a macOS runner |
+
+All Linux/Windows artifacts are cross-compiled from one x86_64 host (`make build-native`); zlib-ng is statically linked into each (no system `libz` dependency at runtime). macOS needs an Apple toolchain not available via apt.
+
 ### Required JVM flags at runtime
 
 The Panama FFI and Spark internals require these flags (already set in the Makefile `MAVEN_OPTS` for test and benchmark targets):
@@ -637,6 +648,22 @@ make test-scala
 # Both
 make test
 ```
+
+### Architecture-aware tests
+
+The native suite is one set of tests gated by `when ODIN_ARCH` + runtime CPU-feature checks (not per-arch suites): the cross-platform paths (scalar, 128-bit SIMD, parsing/decimal/datetime/aggregate) run everywhere; the x86 `AVX2`/`AVX-512` paths run only on amd64, and AVX-512 only when the CPU advertises it. CI executes the suite on the **x86_64 build host**, so it covers the x86 SIMD + shared paths; **ARM64 is build-verified (cross-compiled), not executed** — its NEON path runs only on an arm64 runner.
+
+---
+
+## Continuous Integration & Releases
+
+CI runs on a self-hosted **Forgejo Actions** runner (Codeberg) using a prebuilt image (`ci/Containerfile`) that bakes the whole toolchain — JDK 21, Maven, Node, CMake, Odin, and the mingw-w64 / aarch64 cross toolchains — plus a pre-warmed Maven repo, so runs do no per-run setup. Each push:
+
+1. runs the native (Odin) + Scala (Spark) test suites,
+2. builds the engine and cross-compiles the Windows x64 + Linux ARM64 libraries,
+3. packages the multi-arch JAR and uploads it as a build artifact.
+
+The zlib-ng build is cached on the runner **keyed by the submodule commit** (rebuilt only when the submodule is bumped). On pushes to **`master`**, the JAR is additionally published as a **dated release** (tag `build-<UTC timestamp>`), one per master build.
 
 ---
 
