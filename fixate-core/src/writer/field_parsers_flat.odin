@@ -17,10 +17,10 @@ write_nested_struct_flat :: proc(
     nested_buf := parent_writer.buffer[offset:]
     nested_writer: UnsafeRowWriter
     row_writer_init(&nested_writer, nested_buf, inst.nested_count, eng)
-    
+
     for i in 0..<inst.nested_count {
         child_inst := &instructions[inst.nested_start + i]
-        if !parse_field_flat(eng, record, child_inst, &nested_writer, instructions) {
+        if !parse_field_flat(eng, child_inst, &nested_writer) {
             return false
         }
     }
@@ -47,13 +47,8 @@ parse_array_element_flat :: proc(
         array_writer_write_null(array_writer, inst.dst_field)
         return true
     }
-    trimmed := trim_space_bytes(record[start : start + length])
-    if is_field_null(eng, trimmed) {
-        array_writer_write_null(array_writer, inst.dst_field)
-        return true
-    }
-    // Per-column null sentinel check.
-    if inst.null_value_len > 0 && mem.compare(trimmed, inst.null_value_ptr[:inst.null_value_len]) == 0 {
+    trimmed, is_null := trim_and_check_null(eng, record[start : start + length], inst)
+    if is_null {
         array_writer_write_null(array_writer, inst.dst_field)
         return true
     }
@@ -65,8 +60,8 @@ parse_array_element_flat :: proc(
         is_true := evaluate_boolean_flat(trimmed, inst)
         array_writer_write_boolean(array_writer, inst.dst_field, is_true)
     case .Date:
-        if inst.format_len > 0 {
-            days, parse_ok := dt.parse_date(trimmed, inst.format_ptr[:inst.format_len])
+        if .HasFormat in inst.flags {
+            days, parse_ok := parse_date_dispatch(inst, trimmed)
             if !parse_ok do return false
             if days == 0 && eng.config.zero_numerics_as_null {
                 array_writer_write_null(array_writer, inst.dst_field)
@@ -74,7 +69,7 @@ parse_array_element_flat :: proc(
                 write_array_numeric_value(array_writer, inst.dst_field, i64(days), .Date)
             }
         } else {
-            val, parse_ok := eng.dispatch.parse_long(trimmed)
+            val, parse_ok := parse_long_inline(eng, trimmed)
             if !parse_ok || !check_numeric_bounds(val, inst.type_code) do return false
             if val == 0 && eng.config.zero_numerics_as_null {
                 array_writer_write_null(array_writer, inst.dst_field)
@@ -83,8 +78,8 @@ parse_array_element_flat :: proc(
             }
         }
     case .Timestamp:
-        if inst.format_len > 0 {
-            micros, parse_ok := dt.parse_timestamp(trimmed, inst.format_ptr[:inst.format_len])
+        if .HasFormat in inst.flags {
+            micros, parse_ok := parse_timestamp_dispatch(inst, trimmed)
             if !parse_ok do return false
             if micros == 0 && eng.config.zero_numerics_as_null {
                 array_writer_write_null(array_writer, inst.dst_field)
@@ -92,7 +87,7 @@ parse_array_element_flat :: proc(
                 write_array_numeric_value(array_writer, inst.dst_field, micros, .Timestamp)
             }
         } else {
-            val, parse_ok := eng.dispatch.parse_long(trimmed)
+            val, parse_ok := parse_long_inline(eng, trimmed)
             if !parse_ok || !check_numeric_bounds(val, inst.type_code) do return false
             if val == 0 && eng.config.zero_numerics_as_null {
                 array_writer_write_null(array_writer, inst.dst_field)
@@ -101,7 +96,7 @@ parse_array_element_flat :: proc(
             }
         }
     case .Byte, .Short, .Int, .Long:
-        val, parse_ok := eng.dispatch.parse_long(trimmed)
+        val, parse_ok := parse_long_inline(eng, trimmed)
         if !parse_ok || !check_numeric_bounds(val, inst.type_code) do return false
         if val == 0 && eng.config.zero_numerics_as_null {
             array_writer_write_null(array_writer, inst.dst_field)
@@ -155,11 +150,11 @@ write_array_struct_element_flat :: proc(
     
     for i in 0..<inst.nested_count {
         child_inst := &instructions[inst.nested_start + i]
-        if !parse_field_flat(eng, record, child_inst, &nested_writer, instructions) {
+        if !parse_field_flat(eng, child_inst, &nested_writer) {
             return false
         }
     }
-    
+
     nested_size := row_writer_get_size(&nested_writer)
     slot_offset := array_writer.fixed_section_offset + int(inst.dst_field) * 8
     (transmute(^u64)&array_writer.buffer[slot_offset])^ = (u64(offset) << 32) | u64(u32(nested_size))
@@ -220,17 +215,22 @@ write_nested_array_flat :: proc(
     return true
 }
 
-// Parses a single flat-scheduled field.
-parse_field_flat :: proc(
+// Parses a single flat-scheduled field. The scalar core (every type except Struct/Array,
+// which is the overwhelmingly common hot path) takes neither the record slice nor the
+// schedule slice as by-value arguments — both are read via eng (eng.cur_record, set once
+// per record in parse_normal_fields, and eng.schedule.instructions for the rare nested
+// arms). This keeps the per-field call frame tiny and lets it #force_inline into the
+// per-field loop, eliminating the per-call 16-byte slice spill the profile charged ~74-87%
+// of parse_normal_record's L1 misses to.
+parse_field_flat :: #force_inline proc(
     eng: ^engine.EngineInstance,
-    record: []u8,
     inst: ^bp.ParseInstruction,
     writer: ^UnsafeRowWriter,
-    instructions: []bp.ParseInstruction,
 ) -> bool {
+    record := eng.cur_record
     trimmed: []u8
     is_null := false
-    
+
     start := int(inst.src_offset)
     length := int(inst.src_length)
     if inst.type_code != .Struct && inst.type_code != .Array {
@@ -239,10 +239,11 @@ parse_field_flat :: proc(
             row_writer_write_null(writer, inst.dst_field)
             is_null = true
         } else {
-            trimmed = trim_space_bytes(record[start : start + length])
-            if is_field_null(eng, trimmed) {
+            // Shared trim + global-null + per-column-sentinel prologue (also used by the
+            // array element path). The global null rules are skipped via has_null_rules.
+            trimmed, is_null = trim_and_check_null(eng, record[start : start + length], inst)
+            if is_null {
                 row_writer_write_null(writer, inst.dst_field)
-                is_null = true
             }
         }
     } else {
@@ -250,12 +251,6 @@ parse_field_flat :: proc(
             row_writer_write_null(writer, inst.dst_field)
             is_null = true
         }
-    }
-    
-    // Per-column null sentinel check (applied after global null checks).
-    if !is_null && inst.null_value_len > 0 && mem.compare(trimmed, inst.null_value_ptr[:inst.null_value_len]) == 0 {
-        row_writer_write_null(writer, inst.dst_field)
-        is_null = true
     }
 
     if is_null do return true
@@ -271,7 +266,7 @@ parse_field_flat :: proc(
     // (the case switch here, then check_numeric_bounds, then write_numeric_value) into one,
     // and lets the typed store fold in via #force_inline.
     case .Byte:
-        val, parse_ok := eng.dispatch.parse_long(trimmed)
+        val, parse_ok := parse_long_inline(eng, trimmed)
         if !parse_ok || val < -128 || val > 127 do return false
         if val == 0 && eng.config.zero_numerics_as_null {
             row_writer_write_null(writer, inst.dst_field)
@@ -279,7 +274,7 @@ parse_field_flat :: proc(
             row_writer_write_byte(writer, inst.dst_field, u8(val))
         }
     case .Short:
-        val, parse_ok := eng.dispatch.parse_long(trimmed)
+        val, parse_ok := parse_long_inline(eng, trimmed)
         if !parse_ok || val < -32768 || val > 32767 do return false
         if val == 0 && eng.config.zero_numerics_as_null {
             row_writer_write_null(writer, inst.dst_field)
@@ -287,7 +282,7 @@ parse_field_flat :: proc(
             row_writer_write_short(writer, inst.dst_field, i16(val))
         }
     case .Int:
-        val, parse_ok := eng.dispatch.parse_long(trimmed)
+        val, parse_ok := parse_long_inline(eng, trimmed)
         if !parse_ok || val < -2147483648 || val > 2147483647 do return false
         if val == 0 && eng.config.zero_numerics_as_null {
             row_writer_write_null(writer, inst.dst_field)
@@ -295,7 +290,7 @@ parse_field_flat :: proc(
             row_writer_write_int(writer, inst.dst_field, i32(val))
         }
     case .Long:
-        val, parse_ok := eng.dispatch.parse_long(trimmed)
+        val, parse_ok := parse_long_inline(eng, trimmed)
         if !parse_ok do return false
         if val == 0 && eng.config.zero_numerics_as_null {
             row_writer_write_null(writer, inst.dst_field)
@@ -303,8 +298,8 @@ parse_field_flat :: proc(
             row_writer_write_long(writer, inst.dst_field, val)
         }
     case .Date:
-        if inst.format_len > 0 {
-            days, parse_ok := dt.parse_date(trimmed, inst.format_ptr[:inst.format_len])
+        if .HasFormat in inst.flags {
+            days, parse_ok := parse_date_dispatch(inst, trimmed)
             if !parse_ok do return false
             if days == 0 && eng.config.zero_numerics_as_null {
                 row_writer_write_null(writer, inst.dst_field)
@@ -312,7 +307,7 @@ parse_field_flat :: proc(
                 row_writer_write_int(writer, inst.dst_field, days)
             }
         } else {
-            val, parse_ok := eng.dispatch.parse_long(trimmed)
+            val, parse_ok := parse_long_inline(eng, trimmed)
             if !parse_ok || val < -2147483648 || val > 2147483647 do return false
             if val == 0 && eng.config.zero_numerics_as_null {
                 row_writer_write_null(writer, inst.dst_field)
@@ -321,8 +316,8 @@ parse_field_flat :: proc(
             }
         }
     case .Timestamp:
-        if inst.format_len > 0 {
-            micros, parse_ok := dt.parse_timestamp(trimmed, inst.format_ptr[:inst.format_len])
+        if .HasFormat in inst.flags {
+            micros, parse_ok := parse_timestamp_dispatch(inst, trimmed)
             if !parse_ok do return false
             if micros == 0 && eng.config.zero_numerics_as_null {
                 row_writer_write_null(writer, inst.dst_field)
@@ -330,7 +325,7 @@ parse_field_flat :: proc(
                 row_writer_write_long(writer, inst.dst_field, micros)
             }
         } else {
-            val, parse_ok := eng.dispatch.parse_long(trimmed)
+            val, parse_ok := parse_long_inline(eng, trimmed)
             if !parse_ok do return false
             if val == 0 && eng.config.zero_numerics_as_null {
                 row_writer_write_null(writer, inst.dst_field)
@@ -363,16 +358,48 @@ parse_field_flat :: proc(
             }
         }
     case .Struct:
-        if !write_nested_struct_flat(eng, record, inst, writer, instructions) do return false
+        if !write_nested_struct_flat(eng, record, inst, writer, eng.schedule.instructions) do return false
     case .Array:
-        if !write_nested_array_flat(eng, record, inst, writer, instructions) do return false
+        if !write_nested_array_flat(eng, record, inst, writer, eng.schedule.instructions) do return false
     }
     return true
 }
 
+// parse_long_inline resolves the integer parse without the indirect dispatch hop on
+// little-endian hosts: it force-inlines parse_long_fast (the SWAR kernel) directly into the
+// integer / date-int / timestamp-int arms so the SWAR fast path can fold into the caller.
+// f64/decimal still go through engine.dispatch (their kernels are larger and the indirection
+// is negligible there). On big-endian the SWAR constants don't hold, so fall back to dispatch.
+parse_long_inline :: #force_inline proc(eng: ^engine.EngineInstance, trimmed: []u8) -> (i64, bool) {
+    when ODIN_ENDIAN == .Little {
+        return parse_long_fast(trimmed)
+    } else {
+        return eng.dispatch.parse_long(trimmed)
+    }
+}
+
+// parse_date_dispatch / parse_timestamp_dispatch resolve a Date/Timestamp value using the
+// precompiled format program when build_parse_schedule produced one (the normal hot path),
+// and fall back to compiling the raw format bytes on the fly otherwise — e.g. instructions
+// constructed directly in unit tests, or a compile failure. Both routes are bit-identical
+// (interpret_program mirrors interpret_pattern; the parity test guards this).
+parse_date_dispatch :: #force_inline proc(inst: ^bp.ParseInstruction, trimmed: []u8) -> (i32, bool) {
+    if inst.dt_program != nil {
+        return dt.parse_date_program(trimmed, inst.dt_program)
+    }
+    return dt.parse_date(trimmed, inst.format_ptr[:inst.format_len])
+}
+
+parse_timestamp_dispatch :: #force_inline proc(inst: ^bp.ParseInstruction, trimmed: []u8) -> (i64, bool) {
+    if inst.dt_program != nil {
+        return dt.parse_timestamp_program(trimmed, inst.dt_program)
+    }
+    return dt.parse_timestamp(trimmed, inst.format_ptr[:inst.format_len])
+}
+
 // Adaptation of evaluate_boolean taking ParseInstruction
 evaluate_boolean_flat :: #force_inline proc(trimmed: []u8, inst: ^bp.ParseInstruction) -> bool {
-    if inst.true_value_len > 0 && inst.true_value_ptr != nil {
+    if .HasTrueValue in inst.flags && inst.true_value_ptr != nil {
         true_bytes := inst.true_value_ptr[:inst.true_value_len]
         return mem.compare(trimmed, true_bytes) == 0
     }

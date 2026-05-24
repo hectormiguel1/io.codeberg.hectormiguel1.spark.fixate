@@ -1,5 +1,73 @@
 package decimal
 
+import "base:intrinsics"
+
+// SWAR digit helpers (local copies of the writer-package kernels; the decimal package
+// cannot import writer without a cycle). swar_all_digits reports whether all 8 bytes of a
+// little-endian-loaded word are ASCII digits; parse_8_digits_swar folds 8 ASCII digits
+// (first digit in the low byte) into their integer value. Caller must validate with
+// swar_all_digits first.
+@(require_results)
+swar_all_digits :: #force_inline proc(chunk: u64) -> bool {
+    return ((chunk & 0xF0F0F0F0F0F0F0F0) |
+            ((chunk + 0x0606060606060606) & 0xF0F0F0F0F0F0F0F0)) == 0x3030303030303030
+}
+
+@(require_results)
+parse_8_digits_swar :: #force_inline proc(chunk: u64) -> u32 {
+    val := (chunk & 0x0F0F0F0F0F0F0F0F) * 2561 >> 8
+    val = (val & 0x00FF00FF00FF00FF) * 6553601 >> 16
+    val = (val & 0x0000FFFF0000FFFF) * 42949672960001 >> 32
+    return u32(val)
+}
+
+// 4-wide SWAR digit helpers (32-bit). swar_all_digits_4 reports whether all 4 bytes of a
+// little-endian-loaded 32-bit word are ASCII digits ('0'..'9'); it also rejects '.' (0x2E <
+// 0x30). parse_4_digits_swar folds 4 ASCII digits (first digit in the low byte) into their
+// integer value (0..9999). Caller must validate with swar_all_digits_4 first.
+@(require_results)
+swar_all_digits_4 :: #force_inline proc(chunk: u32) -> bool {
+    return ((chunk & 0xF0F0F0F0) |
+            ((chunk + 0x06060606) & 0xF0F0F0F0)) == 0x30303030
+}
+
+@(require_results)
+parse_4_digits_swar :: #force_inline proc(chunk: u32) -> u32 {
+    val := (chunk & 0x0F0F0F0F) * 2561 >> 8
+    val = (val & 0x00FF00FF) * 6553601 >> 16
+    return val
+}
+
+// decimal_digit_count_4 returns the number of decimal digits in v (in 0..=9999), the count of
+// significant digits in a 4-digit chunk after stripping leading zeros. v == 0 returns 0. Used
+// to keep significant_digits accounting identical to the scalar folder when a 4-digit SWAR
+// chunk holds the first non-zero run.
+@(require_results)
+decimal_digit_count_4 :: #force_inline proc(v: u32) -> int {
+    if v == 0 do return 0
+    if v < 10 do return 1
+    if v < 100 do return 2
+    if v < 1_000 do return 3
+    return 4
+}
+
+// decimal_digit_count returns the number of decimal digits in v (in 0..=99_999_999), i.e.
+// the count of significant digits in an 8-digit chunk after stripping leading zeros. v == 0
+// returns 0 (no significant digit). Used to keep significant_digits accounting identical to
+// the scalar per-digit folder when an 8-digit SWAR chunk holds the first non-zero run.
+@(require_results)
+decimal_digit_count :: #force_inline proc(v: u32) -> int {
+    if v == 0 do return 0
+    if v < 10 do return 1
+    if v < 100 do return 2
+    if v < 1_000 do return 3
+    if v < 10_000 do return 4
+    if v < 100_000 do return 5
+    if v < 1_000_000 do return 6
+    if v < 10_000_000 do return 7
+    return 8
+}
+
 // DecimalParseState holds the running state while parsing one decimal field into an
 // unscaled integer accumulator. It is parametric over the accumulator type T: i64 for
 // precision <= 18 (single-instruction hardware divide in the per-digit overflow guard)
@@ -24,6 +92,10 @@ DecimalParseState :: struct($T: typeid) {
     significant_digits:           int,
     discarded_digit:              int,
     any_non_zero_after_discarded: bool,
+    // Count of digits actually folded into `accum` (integer digits + within-scale
+    // fractional digits). On the i64 path this bounds accum below 10^accum_digits, so
+    // capping it at 18 lets us drop the per-digit hardware-divide overflow guard.
+    accum_digits:                 int,
 }
 
 // Precomputed 10^p for p in 0..=38 (10^38 is the largest power that fits in i128).
@@ -150,7 +222,13 @@ decimal_parse_sign :: proc(s: []u8, idx: ^int) -> (neg: bool, ok: bool) {
 //
 // Allocator behavior:
 //   This procedure does not allocate dynamic memory.
-accumulate_single_digit :: proc(c: u8, scale: int, state: ^DecimalParseState($T), max_val: T) -> bool {
+// `skip_guard` selects the cheap overflow path: when true (the i64, precision<=18 case)
+// the per-digit `(max_val - digit)/10` hardware divide is replaced by a digit-count cap.
+// Because accum < 10^accum_digits, capping accum_digits at 18 guarantees accum stays below
+// 10^18 < MAX_I64 (no silent wrap), and any over-long input is rejected here — the final
+// `accum >= 10^precision` check then enforces the real precision bound. The i128 path
+// (skip_guard=false) keeps the precise per-digit guard.
+accumulate_single_digit :: proc(c: u8, scale: int, state: ^DecimalParseState($T), max_val: T, skip_guard: bool) -> bool {
     state.has_digits = true
     digit_val := int(c - '0')
 
@@ -166,7 +244,12 @@ accumulate_single_digit :: proc(c: u8, scale: int, state: ^DecimalParseState($T)
     if state.dot_seen {
         state.decimals_count += 1
         if state.decimals_count <= scale {
-            if state.accum > (max_val - T(digit_val)) / 10 do return false
+            if skip_guard {
+                state.accum_digits += 1
+                if state.accum_digits > 18 do return false
+            } else if state.accum > (max_val - T(digit_val)) / 10 {
+                return false
+            }
             state.accum = state.accum * 10 + T(digit_val)
         } else if state.decimals_count == scale + 1 {
             state.discarded_digit = digit_val
@@ -174,7 +257,12 @@ accumulate_single_digit :: proc(c: u8, scale: int, state: ^DecimalParseState($T)
             state.any_non_zero_after_discarded = true
         }
     } else {
-        if state.accum > (max_val - T(digit_val)) / 10 do return false
+        if skip_guard {
+            state.accum_digits += 1
+            if state.accum_digits > 18 do return false
+        } else if state.accum > (max_val - T(digit_val)) / 10 {
+            return false
+        }
         state.accum = state.accum * 10 + T(digit_val)
     }
     return true
@@ -197,15 +285,124 @@ accumulate_single_digit :: proc(c: u8, scale: int, state: ^DecimalParseState($T)
 //
 // Allocator behavior:
 //   This procedure does not allocate dynamic memory.
-decimal_accumulate_digits :: proc(s: []u8, idx: ^int, scale: int, state: ^DecimalParseState($T), max_val: T) -> bool {
+decimal_accumulate_digits :: proc(s: []u8, idx: ^int, scale: int, state: ^DecimalParseState($T), max_val: T, skip_guard: bool) -> bool {
     #no_bounds_check {
+        // SWAR fast path for the integer-part digit run (i64 path only). Fold 8 digits at a
+        // time while no dot has been seen, 8+ bytes remain, and accum_digits <= 10 (so the
+        // *10^8 fold cannot push accum past 10^18 < MAX_I64; the digit-count cap in the
+        // scalar folder otherwise rejects over-long input). A chunk containing '.' or any
+        // non-digit breaks out to the exact per-byte loop, which handles the dot, the scale
+        // boundary, rounding, and the tail. Little-endian only (the fold constants assume it).
+        when ODIN_ENDIAN == .Little {
+            if skip_guard {
+                for !state.dot_seen && idx^ + 8 <= len(s) && state.accum_digits <= 10 {
+                    chunk := intrinsics.unaligned_load((^u64)(&s[idx^]))
+                    // swar_all_digits accepts 0x30..0x39 but NOT '.' (0x2E < 0x30); a
+                    // zero-byte-detect on chunk XOR 0x2E.. independently rejects any '.' in
+                    // the chunk so a fractional field is never SWAR-folded as an integer run.
+                    dot_x := chunk ~ 0x2E2E2E2E2E2E2E2E
+                    has_dot := ((dot_x - 0x0101010101010101) & ~dot_x & 0x8080808080808080) != 0
+                    if has_dot do break
+                    if !swar_all_digits(chunk) do break
+                    eight_val := parse_8_digits_swar(chunk)
+                    state.accum = state.accum * 100_000_000 + T(eight_val)
+                    state.accum_digits += 8
+                    state.has_digits = true
+                    if state.has_nonzero_seen {
+                        state.significant_digits += 8
+                    } else if eight_val != 0 {
+                        state.has_nonzero_seen = true
+                        state.significant_digits = decimal_digit_count(eight_val)
+                    }
+                    idx^ += 8
+                }
+                // 4-digit integer-part fold (i64 path): short Decimal(<=15,*) values have integer
+                // parts < 8 digits, so the 8-wide loop above runs 0 times for them. Fold 4 integer
+                // digits in one masked 32-bit word while no dot has been seen, 4+ bytes remain, and
+                // accum_digits <= 14 (so accum*10^4 stays below 10^18 < MAX_I64). A chunk holding a
+                // '.' or non-digit breaks out to the exact per-byte loop. Byte-identical to four
+                // accumulate_single_digit integer-part calls: same accum*10^4+val4, same
+                // accum_digits += 4, same has_nonzero/significant_digits accounting (via
+                // decimal_digit_count on the first non-zero run), same over-long reject (cap stops
+                // the fold and the scalar tail then rejects digit 19+ exactly as before).
+                for !state.dot_seen && idx^ + 4 <= len(s) && state.accum_digits <= 14 {
+                    chunk := intrinsics.unaligned_load((^u32)(&s[idx^]))
+                    dot_x := chunk ~ 0x2E2E2E2E
+                    has_dot := ((dot_x - 0x01010101) & ~dot_x & 0x80808080) != 0
+                    if has_dot do break
+                    if !swar_all_digits_4(chunk) do break
+                    four_val := parse_4_digits_swar(chunk)
+                    state.accum = state.accum * 10_000 + T(four_val)
+                    state.accum_digits += 4
+                    state.has_digits = true
+                    if state.has_nonzero_seen {
+                        state.significant_digits += 4
+                    } else if four_val != 0 {
+                        state.has_nonzero_seen = true
+                        state.significant_digits = decimal_digit_count_4(four_val)
+                    }
+                    idx^ += 4
+                }
+                // 4-digit fractional-run fold (i64 path): short Decimal scales (2..6) fold their
+                // within-scale fractional digits here instead of one-at-a-time. Folds ONLY when it
+                // is provably byte-identical to four accumulate_single_digit fractional calls:
+                //   - the dot has been consumed (dot_seen),
+                //   - a leading non-zero was already seen (has_nonzero_seen) — so significant_digits
+                //     just increments by 4 (no first-non-zero decimal_digit_count subtlety),
+                //   - all 4 digits land WITHIN scale (decimals_count + 4 <= scale) — so none reaches
+                //     the discard boundary (discarded_digit / any_non_zero_after_discarded untouched),
+                //   - accum_digits <= 14 (accum*10^4 < 10^18 < MAX_I64).
+                // Any chunk crossing the scale boundary, before the dot, with leading zeros, holding
+                // a non-digit, or near the overflow cap falls through to the exact per-byte folder.
+                for state.dot_seen && state.has_nonzero_seen && idx^ + 4 <= len(s) &&
+                    state.decimals_count + 4 <= scale && state.accum_digits <= 14 {
+                    chunk := intrinsics.unaligned_load((^u32)(&s[idx^]))
+                    if !swar_all_digits_4(chunk) do break   // also rejects '.' (0x2E < 0x30)
+                    four_val := parse_4_digits_swar(chunk)
+                    state.accum = state.accum * 10_000 + T(four_val)
+                    state.accum_digits += 4
+                    state.decimals_count += 4
+                    state.significant_digits += 4
+                    state.has_digits = true
+                    idx^ += 4
+                }
+            } else {
+                // i128 (precision>=19) integer-part SWAR fold. Structurally identical to the
+                // i64 block above, but the accum is i128 so the *10^8 fold has far more
+                // headroom: cap accum_digits at 30 so accum stays below 10^30 and the next
+                // *10^8 cannot exceed 10^38-1 (MAX_I128 unscaled bound). The per-digit overflow
+                // guard the scalar i128 path applies is statically unnecessary here because the
+                // cap keeps the value well within range; any over-long input is then rejected by
+                // the scalar tail's guard or the final `accum >= 10^precision` limit check.
+                // accum_digits is otherwise unused on the i128 path (the scalar folder never
+                // increments it), so tracking it here only governs this loop's cap.
+                for !state.dot_seen && idx^ + 8 <= len(s) && state.accum_digits <= 30 {
+                    chunk := intrinsics.unaligned_load((^u64)(&s[idx^]))
+                    dot_x := chunk ~ 0x2E2E2E2E2E2E2E2E
+                    has_dot := ((dot_x - 0x0101010101010101) & ~dot_x & 0x8080808080808080) != 0
+                    if has_dot do break
+                    if !swar_all_digits(chunk) do break
+                    eight_val := parse_8_digits_swar(chunk)
+                    state.accum = state.accum * 100_000_000 + T(eight_val)
+                    state.accum_digits += 8
+                    state.has_digits = true
+                    if state.has_nonzero_seen {
+                        state.significant_digits += 8
+                    } else if eight_val != 0 {
+                        state.has_nonzero_seen = true
+                        state.significant_digits = decimal_digit_count(eight_val)
+                    }
+                    idx^ += 8
+                }
+            }
+        }
         for idx^ < len(s) {
             c := s[idx^]
             if c == '.' {
                 if state.dot_seen do return false
                 state.dot_seen = true
             } else if c >= '0' && c <= '9' {
-                if !accumulate_single_digit(c, scale, state, max_val) do return false
+                if !accumulate_single_digit(c, scale, state, max_val, skip_guard) do return false
             } else {
                 break
             }
@@ -309,7 +506,10 @@ parse_decimal_generic :: proc(s: []u8, precision, scale: int, rounding_mode: int
     if !ok || idx >= len(s) do return 0, false
 
     state := DecimalParseState(T){discarded_digit = -1}
-    if !decimal_accumulate_digits(s, &idx, scale, &state, max_val) do return 0, false
+    // i64 fast path (MAX_I64): drop the per-digit hardware divide and cap accumulated
+    // digits at 18 (accum < 10^18 < MAX_I64). The i128 path keeps the precise guard.
+    skip_guard := max_val == T(MAX_I64)
+    if !decimal_accumulate_digits(s, &idx, scale, &state, max_val, skip_guard) do return 0, false
 
     for idx < len(s) {
         if s[idx] != ' ' && s[idx] != '\t' && s[idx] != '\r' && s[idx] != '\n' do return 0, false
@@ -383,7 +583,10 @@ i128_to_biginteger_bytes :: proc(val: i128, buf: []u8) -> (byte_count: int) {
     }
     
     if start_idx == 16 {
-        buf[0] = 0
+        // All bytes equal the sign byte: the value is 0 (sign_byte 0x00) or -1
+        // (sign_byte 0xFF). Emit the single sign byte so −1 encodes BigInteger(−1),
+        // not 0 (EDGE-007).
+        buf[0] = sign_byte
         return 1
     }
     

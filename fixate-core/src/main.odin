@@ -55,9 +55,13 @@ fixate_get_required_memory_size :: proc "c" (
     if config != nil {
         T := int(config.skip_trailer_lines)
         if T > 0 {
+            // E3: each trailer-window slot is sized to the decode buffer (see
+            // init_trailer_pool), so reserve T * decode_buf_size here (min 64 KiB/slot).
+            slot_size := decode_buf_size
+            if slot_size < 65536 do slot_size = 65536
             total_size += T * size_of([]u8) + 64
             total_size += T * size_of(int) + 64
-            total_size += T * (65536 + 64)
+            total_size += T * (slot_size + 64)
         }
     }
     total_size += decode_buf_size + 64 // local_buf (decode output buffer)
@@ -113,13 +117,20 @@ init_filters :: proc(engine_inst: ^eng.EngineInstance, filter_count: i32, filter
 //
 // Allocator behavior:
 //   Allocates the pending pool slices and per-slot 64 KiB buffers via the engine allocator.
-init_trailer_pool :: proc(engine_inst: ^eng.EngineInstance) {
+init_trailer_pool :: proc(engine_inst: ^eng.EngineInstance, decode_buf_size: int) {
     T := int(engine_inst.config.skip_trailer_lines)
     if T > 0 {
+        // E3: each trailer-window slot must hold any record the engine can otherwise parse
+        // as plain data — i.e. up to the full decode buffer (~1 MiB), not a hard-coded
+        // 64 KiB. Sizing slots smaller silently lowered the max record size for the last T
+        // records, routing a perfectly valid >64 KiB trailer-window record to the malformed
+        // path. Size each slot to the decode buffer so the two paths have parity.
+        slot_size := decode_buf_size
+        if slot_size < 65536 do slot_size = 65536
         engine_inst.pending_raw_pool = make([][]u8, T, engine_inst.allocator)
         engine_inst.pending_raw_lens = make([]int, T, engine_inst.allocator)
         for i in 0..<T {
-            engine_inst.pending_raw_pool[i], _ = mem.alloc_bytes(65536, 8, engine_inst.allocator)
+            engine_inst.pending_raw_pool[i], _ = mem.alloc_bytes(slot_size, 8, engine_inst.allocator)
         }
     }
 }
@@ -143,6 +154,25 @@ compute_fixed_bounds_safe :: proc(engine_inst: ^eng.EngineInstance) -> bool {
     return true
 }
 
+// compute_max_required_len returns the largest src_offset+src_length over the top-level
+// scalar (non-Struct/Array) instructions — the smallest record length at which every scalar
+// top-level field is guaranteed in-bounds. Struct/Array top-level fields are never bounds-
+// checked by validate_record_bounds, so they are excluded here. The corrupt/header/trailer
+// columns ARE included (they are skipped by the loop); including them can only make the
+// fast-accept threshold larger, which is conservative — it never produces a false accept.
+compute_max_required_len :: proc(engine_inst: ^eng.EngineInstance) -> int {
+    insts := engine_inst.schedule.instructions
+    n := int(engine_inst.schedule.top_level_count)
+    max_len := 0
+    for i in 0..<n {
+        inst := &insts[i]
+        if inst.type_code == .Struct || inst.type_code == .Array do continue
+        req := int(inst.src_offset) + int(inst.src_length)
+        if req > max_len do max_len = req
+    }
+    return max_len
+}
+
 // Initializes the per-row layout constants (null bitset size, initial var offset,
 // fixed_bounds_safe), the 1 MiB local decode buffer and per-column cycle counters, resets
 // the run-time cursors/flags, selects the SIMD char-search implementation, and — only when
@@ -159,12 +189,36 @@ init_buffers_and_dec :: proc(engine_inst: ^eng.EngineInstance, blueprint: ^bp.Fi
     engine_inst.null_bitset_size = int((blueprint.field_count + 63) / 64) * 8
     engine_inst.initial_var_offset = engine_inst.null_bitset_size + int(blueprint.field_count) * 8
     engine_inst.fixed_bounds_safe = compute_fixed_bounds_safe(engine_inst)
+    engine_inst.max_required_len = compute_max_required_len(engine_inst)
+
+    // Hoist record-level constants (see EngineInstance docs). These are pure functions of
+    // the immutable config and are read on every field/record, so resolve them once here.
+    engine_inst.has_null_rules = engine_inst.config.blank_as_null || engine_inst.config.null_guard_len > 0
+    engine_inst.has_special_cols = engine_inst.config.corrupt_field_idx >= 0 ||
+                                   engine_inst.config.header_field_idx >= 0 ||
+                                   engine_inst.config.trailer_field_idx >= 0
+    // Every record is Data only when there is no record-type discriminator column AND no
+    // header-skipping is configured (skip_header_lines drives determine_record_type's
+    // fallback branch). When both are absent determine_record_type always returns .Data.
+    engine_inst.is_plain_data_stream = engine_inst.config.record_type_col_idx < 0 &&
+                                       engine_inst.config.skip_header_lines == 0
+
+    // Set when any compiled instruction carries a per-column null sentinel. When no column
+    // does, the per-field null check can skip the per-instruction sentinel flag read.
+    engine_inst.has_per_col_sentinels = false
+    for &inst in engine_inst.schedule.instructions {
+        if .HasNullSentinel in inst.flags {
+            engine_inst.has_per_col_sentinels = true
+            break
+        }
+    }
 
     engine_inst.local_buf = make([]u8, decode_buf_size, engine_inst.allocator)
     engine_inst.col_parse_cycles = make([]u64, blueprint.field_count, engine_inst.allocator)
     engine_inst.local_read_offset = 0
     engine_inst.local_write_offset = 0
     engine_inst.pending_read_idx = 0
+    engine_inst.draining_oversize = false
     engine_inst.row_ready = false
     engine_inst.last_row_size = 0
     engine_inst.empty_stalls_count = 0
@@ -244,7 +298,7 @@ fixate_initialize :: proc "c" (
     engine_inst.emitted_count = 0
 
     init_filters(engine_inst, filter_count, filters)
-    init_trailer_pool(engine_inst)
+    init_trailer_pool(engine_inst, decode_buf_size)
     eng.engine_queues_init(engine_inst, rb1_size)
     eng.engine_row_buffer_init(engine_inst)
     init_buffers_and_dec(engine_inst, blueprint, decode_buf_size)
@@ -403,9 +457,40 @@ handle_eof_and_skip_lines :: proc(engine_inst: ^eng.EngineInstance) -> bool {
 //   This procedure does not itself allocate; variable-width row writes may grow the row
 //   buffer via the engine allocator.
 fixate_next_row_loop_step :: proc(engine_inst: ^eng.EngineInstance) -> bool {
-    if engine_inst.destroy_requested do return false
+    // D1: a per-file LIMIT sets destroy_requested once the DATA-row limit is hit. The limit
+    // only bounds data rows — header/trailer rows (and the EOF trailer flush) must still be
+    // processed. The data-row limit is already enforced inside parse_normal_record (records
+    // past the limit are skipped without emitting), so short-circuiting the whole loop here
+    // would silently drop buffered trailer rows that follow the limit-reaching data row.
+    // When the schema has NO header/trailer routing (the common case), the early stop is a
+    // valid optimization; when it does, keep draining so trailers still flow.
+    if engine_inst.destroy_requested {
+        has_trailer_routing := engine_inst.config.record_type_col_idx >= 0 ||
+                               engine_inst.config.skip_trailer_lines > 0 ||
+                               engine_inst.config.trailer_field_idx >= 0 ||
+                               engine_inst.config.header_field_idx >= 0
+        if !has_trailer_routing do return false
+    }
+    // E2/BUG-004: while draining an oversize record, skip buffered bytes up to its next
+    // delimiter before attempting to parse (so the record's tail is not parsed as a row).
+    // io_thread_drain_oversize returns true while the delimiter has not been seen yet (the
+    // buffer is now empty and more input must be pulled); false once the boundary is
+    // consumed and normal parsing can resume.
+    if engine_inst.draining_oversize && ps.io_thread_drain_oversize(engine_inst) {
+        unread := rb.rb1_unread_data(engine_inst.rb1_header)
+        if unread == 0 {
+            if engine_inst.is_batching && !engine_inst.eof_signaled {
+                return false
+            }
+            return handle_zero_unread(engine_inst)
+        }
+        if engine_inst.config.compressed {
+            return ps.io_thread_decompress_chunk(engine_inst, &engine_inst.dec, engine_inst.local_buf[:], &engine_inst.local_write_offset)
+        }
+        return ps.io_thread_copy_chunk(engine_inst, engine_inst.local_buf[:], &engine_inst.local_write_offset)
+    }
     if ps.parse_next_record(engine_inst) do return true
-    
+
     unread := rb.rb1_unread_data(engine_inst.rb1_header)
     if unread == 0 {
         if engine_inst.is_batching && !engine_inst.eof_signaled {

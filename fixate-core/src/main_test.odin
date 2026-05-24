@@ -244,6 +244,33 @@ test_parse_long_fast_swar :: proc(t: ^testing.T) {
         {"1234x678", 0, false},                               // non-digit inside a chunk
         {"123456789012345a", 0, false},                       // non-digit after a full chunk
         {"", 0, false},
+        // Scalar 2-digit-unroll tail coverage: residual lengths 1..7 (after 0 or 1 SWAR
+        // chunks), even and odd, plus non-digits in the first vs second lane of a pair.
+        {"12", 12, true},                                     // exactly one pair, no SWAR
+        {"123", 123, true},                                   // pair + odd single
+        {"123456", 123456, true},                             // three pairs
+        {"1234567", 1234567, true},                           // three pairs + odd
+        {"1234567890", 1234567890, true},                     // SWAR chunk + one pair tail
+        {"12345678901", 12345678901, true},                   // SWAR chunk + pair + odd
+        {"123456789012345", 123456789012345, true},           // SWAR + 7 tail (3 pairs + odd)
+        {"1a", 0, false},                                     // non-digit in 2nd lane of a pair
+        {"a1", 0, false},                                     // non-digit in 1st lane of a pair
+        {"12a4", 0, false},                                   // non-digit in 2nd lane, later pair
+        {"123a", 0, false},                                   // odd-tail non-digit after a pair
+        // Short-int 4-digit SWAR fold coverage (lengths 4..7, the common fixed-width int case),
+        // plus a non-digit in each of the four lanes of the 4-digit chunk.
+        {"1234", 1234, true},                                 // exactly one 4-digit fold
+        {"12345", 12345, true},                               // fold + odd single
+        {"123456", 123456, true},                             // fold + one pair
+        {"1234567", 1234567, true},                           // fold + pair + odd
+        {"0001", 1, true},                                    // fold with leading zeros
+        {"9999", 9999, true},                                 // fold max
+        {"-1234", -1234, true},                               // sign + fold
+        {"a234", 0, false},                                   // non-digit in fold lane 0
+        {"1a34", 0, false},                                   // non-digit in fold lane 1
+        {"12a4", 0, false},                                   // non-digit in fold lane 2 (also above)
+        {"123a", 0, false},                                   // non-digit in fold lane 3 (also above)
+        {"1234a", 0, false},                                  // non-digit just after a clean fold
     }
     for c in cases {
         got, ok := wr.parse_long_fast(transmute([]u8)c.in_)
@@ -252,6 +279,74 @@ test_parse_long_fast_swar :: proc(t: ^testing.T) {
             testing.expect(t, got == c.want, fmt.tprintf("parse_long_fast(%q)=%d want %d", c.in_, got, c.want))
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Test: trim_space_bytes (perf change #2 — trailing-tail SWAR) must produce the
+// exact same trimmed subslice as a pure-scalar reference for every field length
+// 0..16 with leading/trailing/embedded spaces and tab/CR/LF padding. The native
+// path uses an 8-wide all-space SWAR plus a masked trailing-tail SWAR; the scalar
+// reference below is the byte-for-byte oracle (4 whitespace classes, both ends).
+// ---------------------------------------------------------------------------
+@test
+test_trim_space_swar_parity :: proc(t: ^testing.T) {
+    // Pure-scalar reference: trims the 4 whitespace classes off both ends.
+    ref_trim :: proc(s: []u8) -> []u8 {
+        is_ws :: proc(b: u8) -> bool { return b == ' ' || b == '\t' || b == '\r' || b == '\n' }
+        start := 0
+        end := len(s)
+        for end > start && is_ws(s[end - 1]) do end -= 1
+        for start < end && is_ws(s[start]) do start += 1
+        return s[start:end]
+    }
+
+    check :: proc(t: ^testing.T, s: []u8) {
+        got := wr.trim_space_bytes(s)
+        want := ref_trim(s)
+        ok := len(got) == len(want)
+        if ok {
+            for i in 0 ..< len(got) {
+                if got[i] != want[i] { ok = false; break }
+            }
+        }
+        testing.expect(t, ok, fmt.tprintf("trim mismatch in=%v got=%v want=%v", s, got, want))
+    }
+
+    // Deterministic LCG over a small whitespace/content alphabet across all lengths 0..16,
+    // exercising leading/trailing/embedded spaces, tabs, CR, LF, and pure-content fields.
+    alphabet := []u8{' ', ' ', ' ', ' ', '\t', '\r', '\n', 'A', '7', 'z', '.', '-'}
+    rng: u64 = 0x9E3779B97F4A7C15
+    buf: [16]u8
+    for length in 0 ..= 16 {
+        // 4000 random fields per length give broad coverage of all-space / mixed / non-space tails.
+        for _ in 0 ..< 4000 {
+            for i in 0 ..< length {
+                rng = rng * 6364136223846793005 + 1442695040888963407
+                buf[i] = alphabet[(rng >> 33) % u64(len(alphabet))]
+            }
+            check(t, buf[:length])
+        }
+    }
+
+    // Explicit boundary fields: all-space of each length, content+space-pad, embedded ws,
+    // tab/CR/LF-only padding (must NOT be consumed by the 0x20-only SWAR), mixed tails.
+    fixed := [][]u8{
+        transmute([]u8)string(""),
+        transmute([]u8)string("        "),               // 8 spaces (one full SWAR chunk)
+        transmute([]u8)string("                "),       // 16 spaces (two chunks)
+        transmute([]u8)string("A       "),               // content + 7-space tail
+        transmute([]u8)string("A              X"),        // content both ends, embedded spaces
+        transmute([]u8)string("123.45    "),
+        transmute([]u8)string("\t\t\t\t\t\t\t\t"),         // all tabs (non-0x20 padding)
+        transmute([]u8)string("ab\t  "),                  // content, tab, then spaces
+        transmute([]u8)string("  \tab"),                   // leading spaces then tab
+        transmute([]u8)string("ab\r\n"),                   // CRLF trailing
+        transmute([]u8)string("ab  \t\r\n  "),             // mixed trailing whitespace
+        transmute([]u8)string("   ab   cd   "),            // embedded spaces preserved
+        transmute([]u8)string("x"),
+        transmute([]u8)string(" x "),
+    }
+    for f in fixed do check(t, f)
 }
 
 // ---------------------------------------------------------------------------
@@ -272,6 +367,8 @@ test_parse_f64_fast :: proc(t: ^testing.T) {
     fixed := []string{
         "0", "0.0", "5", "5.0", "-5", "123.456789", "-123.456789", "12.345678",
         "+1.5", "0.000001", "999999999999999", "12345.6789", ".5", "100.0", "0.50",
+        // Signed-zero parity (BUG-007): pre-negation must keep -0.0 bit-identical to strconv.
+        "-0", "-0.0", "-0.00", "+0", "-0.000000",
         // Fast-path envelope edges + fallback cases (>15 digits, exponent, huge scale):
         "1.5e3", "1E10", "1000000000000000.5", "1234567890123456789", "0.00000000000000000001",
     }
@@ -378,6 +475,145 @@ test_decimal_parsing :: proc(t: ^testing.T) {
     len_neg128 := dec.i128_to_biginteger_bytes(-128, buf[:])
     testing.expect(t, len_neg128 == 1, fmt.tprintf("Expected length 1, got %d", len_neg128))
     testing.expect(t, buf[0] == 0x80, "Expected byte 0x80")
+}
+
+// decimal_reference_unscaled is a pure per-digit (no SWAR) reference parser used only by the
+// SWAR-parity test. It mirrors parse_decimal_fast's semantics for valid inputs: optional
+// sign, an integer run, optional dot + fractional run, target scale padding, and HALF_UP /
+// HALF_EVEN / DOWN rounding of the first discarded fractional digit. Returns ok=false on
+// anything malformed (the parity test only feeds it well-formed strings).
+decimal_reference_unscaled :: proc(s: string, scale: int, rmode: int) -> (val: i128, ok: bool) {
+    b := transmute([]u8)s
+    i := 0
+    neg := false
+    if i < len(b) && (b[i] == '+' || b[i] == '-') {
+        neg = b[i] == '-'
+        i += 1
+    }
+    accum: i128 = 0
+    decimals := 0
+    dot := false
+    discarded := -1
+    any_after := false
+    saw_digit := false
+    for i < len(b) {
+        c := b[i]
+        if c == '.' {
+            if dot do return 0, false
+            dot = true
+        } else if c >= '0' && c <= '9' {
+            saw_digit = true
+            d := int(c - '0')
+            if !dot {
+                accum = accum * 10 + i128(d)
+            } else {
+                decimals += 1
+                if decimals <= scale {
+                    accum = accum * 10 + i128(d)
+                } else if decimals == scale + 1 {
+                    discarded = d
+                } else if d != 0 {
+                    any_after = true
+                }
+            }
+        } else {
+            return 0, false
+        }
+        i += 1
+    }
+    if !saw_digit do return 0, false
+    for decimals < scale {
+        accum *= 10
+        decimals += 1
+    }
+    round_up := false
+    if discarded != -1 {
+        switch rmode {
+        case 0: round_up = discarded >= 5
+        case 1:
+            if discarded > 5 {
+                round_up = true
+            } else if discarded == 5 {
+                round_up = any_after || (accum % 2 != 0)
+            }
+        case 2: round_up = false
+        }
+    }
+    if round_up do accum += 1
+    return neg ? -accum : accum, true
+}
+
+// test_decimal_swar_parity sweeps decimal strings with long integer-part runs (the region
+// the 8-digit SWAR fold covers) across scales and rounding modes, asserting parse_decimal_fast
+// (SWAR enabled) matches the pure per-digit reference. Guards the SWAR-vs-scalar boundary.
+@test
+test_decimal_swar_parity :: proc(t: ^testing.T) {
+    cases := []string{
+        // <8, ==8, >8, up to 18 integer digits; leading zeros; with fractional tails.
+        "0", "5", "00", "07", "12345678", "00012345", "000000001",
+        "1234567890", "123456789012345678", "999999999999999999",
+        "100000000000000000", "000000000000000007",
+        "12345.67", "00001234.5", "123456789.987654321",
+        "12345678901234.5678", "0.5", "0.05", "0.15", "0.25", "0.45",
+        "100000000.000000005", "999999999.999999995",
+        "1234567812345678", "10000000.5", "99999999.99",
+        // Short Decimal(p<=15) cases exercising the 4-digit integer + fractional SWAR folds:
+        // integer parts of 1..7 digits (never reach the 8-wide loop) and within-scale
+        // fractional runs of >=4 digits (folded as a 32-bit chunk), incl. boundary rounding.
+        "1234", "12345", "123456", "1234567", "0001", "9999",
+        "1234.5678", "123.4567", "12.3456", "1.2345", "1234.0000",
+        "0.1234", "0.0001", "11.1100", "1234.56785", "1234.56784",  // frac + discard boundary
+        "0.123456", "12.345678", "123456.789012", "999999.999999",   // scale-6 within-scale runs
+        "1000.0001", "9999.9999", "5.5555", "12345.6789",
+    }
+    scales := []int{0, 2, 4, 6, 8}
+    rmodes := []int{0, 1, 2}
+    for c in cases {
+        for scale in scales {
+            for rmode in rmodes {
+                ref, ref_ok := decimal_reference_unscaled(c, scale, rmode)
+                // Use a generous precision so the limit check never trips; precision<=18
+                // forces the i64 SWAR path.
+                got, got_ok := dec.parse_decimal_fast(transmute([]u8)string(c), 18, scale, rmode)
+                if !ref_ok do continue
+                // Reference may exceed i64 precision for some long inputs at high scale;
+                // only compare when both succeed (precision limit is tested elsewhere).
+                if !got_ok do continue
+                testing.expect(t, i128(got) == ref,
+                    fmt.tprintf("SWAR parity mismatch for %q scale=%d rmode=%d: got %d, ref %d",
+                        c, scale, rmode, got, ref))
+            }
+        }
+    }
+
+    // i128 (precision>18) SWAR parity: long integer-part runs (19..38 digits) exercise the
+    // new i128 8-digit SWAR fold. precision=38 keeps the limit generous so the fold's value
+    // is compared directly against the per-digit i128 reference across scales/rounding.
+    i128_cases := []string{
+        "1234567890123456789",                    // 19 integer digits
+        "12345678901234567890",                   // 20
+        "99999999999999999999",                   // 20, all nines
+        "123456789012345678901234567890",         // 30
+        "00000000001234567890123456789",          // leading zeros then 19 sig
+        "12345678901234567890.123",               // i128 int part + frac
+        "9999999999999999999999.5",               // round boundary
+        "100000000000000000000.000000005",
+        "12345678901234567890123456789012345",    // 35 integer digits
+        "1234567812345678123456781234567812",      // 34, multiple full SWAR chunks
+    }
+    for c in i128_cases {
+        for scale in scales {
+            for rmode in rmodes {
+                ref, ref_ok := decimal_reference_unscaled(c, scale, rmode)
+                got, got_ok := dec.parse_decimal_fast(transmute([]u8)string(c), 38, scale, rmode)
+                if !ref_ok do continue
+                if !got_ok do continue
+                testing.expect(t, i128(got) == ref,
+                    fmt.tprintf("i128 SWAR parity mismatch for %q scale=%d rmode=%d: got %d, ref %d",
+                        c, scale, rmode, got, ref))
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1247,6 +1483,120 @@ test_biginteger_signext_and_large_decimal_sum :: proc(t: ^testing.T) {
 }
 
 // ---------------------------------------------------------------------------
+// EDGE-007 (audit-sonnet "EDGE-007"/"TGAP-001"; audit-opus listed too) — RED.
+// i128_to_biginteger_bytes(-1) must encode Java BigInteger(-1), i.e. a single
+// 0xFF byte. Today, for val == -1 every byte of the 16-byte buffer is 0xFF, so
+// sign_byte == 0xFF, the trim loop runs start_idx to 16, and the
+// `start_idx == 16` branch hardcodes buf[0]=0 / returns 1 — encoding BigInteger(0)
+// instead of -1. This affects any DecimalType(precision>18, scale s) column whose
+// unscaled value is -1 (the i128 large-decimal emit path).
+//
+// The existing test_unsafe_row_encoding/test_biginteger_signext tests cover
+// 0, 128, -128, -129, 32768, -32768 — but NOT the all-0xFF (-1) case, so the bug
+// is currently unguarded. This test asserts the CORRECT behavior and will fail
+// against today's buggy code (it should report byte_count 1 and buf[0]==0x00).
+@test
+test_biginteger_negative_one_edge007 :: proc(t: ^testing.T) {
+    buf: [16]u8
+
+    // -1: two's complement is all 0xFF; the minimal BigInteger encoding is a
+    // single 0xFF byte (sign bit set, value -1).
+    n := dec.i128_to_biginteger_bytes(-1, buf[:])
+    testing.expect(t, n == 1,
+        fmt.tprintf("EDGE-007: i128_to_biginteger_bytes(-1) expected 1 byte, got %d", n))
+    testing.expect(t, buf[0] == 0xFF,
+        fmt.tprintf("EDGE-007: i128_to_biginteger_bytes(-1) expected [FF], got [%02x] (len %d) — encodes BigInteger(0) instead of -1", buf[0], n))
+
+    // Sanity boundaries around -1 that the buggy branch does NOT touch and that
+    // must keep working: 0 -> [00], -256 -> [FF 00] (top data byte 0x00 has bit 7
+    // clear but value is negative, so a leading 0xFF must be prepended).
+    n0 := dec.i128_to_biginteger_bytes(0, buf[:])
+    testing.expect(t, n0 == 1 && buf[0] == 0x00,
+        fmt.tprintf("EDGE-007 sanity: 0 expected [00], got [%02x] (len %d)", buf[0], n0))
+
+    nn := dec.i128_to_biginteger_bytes(-256, buf[:])
+    testing.expect(t, nn == 2 && buf[0] == 0xFF && buf[1] == 0x00,
+        fmt.tprintf("EDGE-007 sanity: -256 expected [FF 00], got [%02x %02x] (len %d)", buf[0], buf[1], nn))
+
+    // Drive -1 through the actual i128 decimal parse path that feeds the large
+    // emit: parse "-1" at precision 20 (>18 -> i128), scale 0, then serialize.
+    // The unscaled value must be exactly -1 and serialize to a single 0xFF byte.
+    unscaled, ok := dec.parse_decimal_fast(transmute([]u8)string("-1"), 20, 0, 0)
+    testing.expect(t, ok, "EDGE-007: parse_decimal_fast(\"-1\", p=20, s=0) should succeed")
+    testing.expect(t, unscaled == -1,
+        fmt.tprintf("EDGE-007: parse_decimal_fast(\"-1\") unscaled expected -1, got %d", unscaled))
+    nf := dec.i128_to_biginteger_bytes(unscaled, buf[:])
+    testing.expect(t, nf == 1 && buf[0] == 0xFF,
+        fmt.tprintf("EDGE-007: serialized unscaled -1 expected [FF], got [%02x] (len %d)", buf[0], nf))
+}
+
+// ---------------------------------------------------------------------------
+// C1 (audit-opus "C1 (HIGH)"; audit-opus T-A test row) — RED.
+// check_int_filter parses the field via parse_long (i64) then compares with
+// i32(val) == filter.val_int, with NO range check against the Int/Short/Byte
+// type. A field value beyond i32 range (e.g. "4294967296" = 2^32) parses fine as
+// i64 and truncates to 0, so a pushed predicate `col = 0` WRONGLY keeps the
+// record. The full-parse path rejects out-of-range Int fields as corrupt (then
+// PERMISSIVE null -> `= 0` is false; DROPMALFORMED drops; FAILFAST errors). The
+// correct pushed-filter result is to NOT match (exclude). This test asserts the
+// correct behavior and is RED against today's truncating code.
+@test
+test_filter_int_out_of_range_c1 :: proc(t: ^testing.T) {
+    engine_inst, arena_buf := make_filter_engine()
+    defer delete(arena_buf)
+
+    // Int column, EqualTo 0. Field "4294967296" (2^32) is out of i32 range; today
+    // i32(4294967296) == 0 == val_int wrongly matches. Correct: exclude.
+    {
+        f := bp.FilterDefinition{
+            type_code = .Int, op = .EqualTo, val_int = 0,
+            src_offset = 0, src_length = 10,
+        }
+        rec := transmute([]u8)string("4294967296")
+        testing.expect(t, !ps.check_single_filter(engine_inst, rec, &f),
+            "C1: Int EqualTo 0 vs out-of-range '4294967296' (truncates to 0) must NOT match")
+    }
+
+    // A genuinely in-range Int value of 0 must still match EqualTo 0 (guard against
+    // an over-broad fix that rejects everything).
+    {
+        f := bp.FilterDefinition{
+            type_code = .Int, op = .EqualTo, val_int = 0,
+            src_offset = 0, src_length = 5,
+        }
+        rec := transmute([]u8)string("    0")
+        testing.expect(t, ps.check_single_filter(engine_inst, rec, &f),
+            "C1: in-range Int 0 must still match EqualTo 0")
+    }
+
+    // Short analogue: value 40000 > 32767 is out of i16 range. The native filter
+    // shares the i32 path (check_single_filter routes Short -> check_int_filter),
+    // so it does NOT truncate to i32 — but for type parity with the full-parse
+    // Short bounds it must still be excluded. Use EqualTo 40000: today the i32
+    // compare matches (40000 fits in i32) even though a Short field cannot hold it.
+    {
+        f := bp.FilterDefinition{
+            type_code = .Short, op = .EqualTo, val_int = 40000,
+            src_offset = 0, src_length = 5,
+        }
+        rec := transmute([]u8)string("40000")
+        testing.expect(t, !ps.check_single_filter(engine_inst, rec, &f),
+            "C1: Short EqualTo 40000 vs '40000' (out of i16 range) must NOT match")
+    }
+
+    // Byte analogue: 200 > 127 is out of i8 range; must be excluded.
+    {
+        f := bp.FilterDefinition{
+            type_code = .Byte, op = .EqualTo, val_int = 200,
+            src_offset = 0, src_length = 3,
+        }
+        rec := transmute([]u8)string("200")
+        testing.expect(t, !ps.check_single_filter(engine_inst, rec, &f),
+            "C1: Byte EqualTo 200 vs '200' (out of i8 range) must NOT match")
+    }
+}
+
+// ---------------------------------------------------------------------------
 // TEST-010: char_search delimiter at vector boundaries (15/16, 31/32, 63/64),
 // a match only in the scalar tail of a 33-byte buffer, and a no-delimiter buffer.
 // Exercise the resolved char_search_select() result plus each available variant.
@@ -1513,4 +1863,171 @@ test_filter_boolean_equalto_only :: proc(t: ^testing.T) {
     f.val_int = 1
     testing.expect(t, ps.check_single_filter(engine_inst, transmute([]u8)string("false"), &f),
         "Boolean LessThan (not pushed) should pass through / keep the record")
+}
+
+// ===========================================================================
+// NEW tests for remaining audit gaps (MED/LOW). Each cites its gap ID + source.
+// Some are characterization tests for items that turned out already-correct
+// (flagged GREEN below); the rest assert desired behavior and are RED for a real
+// defect.
+// ===========================================================================
+
+// ---------------------------------------------------------------------------
+// BUG-007 (audit-sonnet "BUG-007 (LOW)", *cleared on re-analysis*) — CHARACTERIZATION.
+// parse_f64_fast on "-0.0" must produce IEEE -0.0 (bit pattern 0x8000000000000000),
+// matching the strconv scalar fallback, NOT +0.0. The audit initially suspected
+// the fast path drops the sign for a zero mantissa, then cleared it (Odin's
+// `neg ? -f : f` with f==0.0 yields -0.0). This locks that in as a regression
+// guard. Expected: GREEN (verified-correct, not a bug).
+@test
+test_parse_f64_negative_zero_bug007 :: proc(t: ^testing.T) {
+    neg_zero, ok := wr.parse_f64_fast(transmute([]u8)string("-0.0"))
+    testing.expect(t, ok, "parse_f64_fast(\"-0.0\") should succeed")
+    testing.expect(t, transmute(u64)neg_zero == 0x8000000000000000,
+        fmt.tprintf("BUG-007: parse_f64_fast(\"-0.0\") must be IEEE -0.0 (bits 8000...0), got bits %x", transmute(u64)neg_zero))
+
+    // Sanity: plain "0.0" is +0.0 (bits 0), so the two are bit-distinct.
+    pos_zero, ok2 := wr.parse_f64_fast(transmute([]u8)string("0.0"))
+    testing.expect(t, ok2, "parse_f64_fast(\"0.0\") should succeed")
+    testing.expect(t, transmute(u64)pos_zero == 0,
+        fmt.tprintf("BUG-007: parse_f64_fast(\"0.0\") must be +0.0 (bits 0), got bits %x", transmute(u64)pos_zero))
+
+    // "-0" (no fraction) should also be -0.0.
+    nz2, ok3 := wr.parse_f64_fast(transmute([]u8)string("-0"))
+    testing.expect(t, ok3, "parse_f64_fast(\"-0\") should succeed")
+    testing.expect(t, transmute(u64)nz2 == 0x8000000000000000,
+        fmt.tprintf("BUG-007: parse_f64_fast(\"-0\") must be IEEE -0.0, got bits %x", transmute(u64)nz2))
+}
+
+// ---------------------------------------------------------------------------
+// E5 / FIX-004 (audit-opus "E5 (LOW)"; FIX-004 reservation) — CHARACTERIZATION.
+// latin1_to_utf8_size / latin1_to_utf8_copy underpin the worst-case 2x var-space
+// reservation for ISO-8859-1 string fields. Verify the transcode: ASCII (<128)
+// stays 1 byte, high Latin-1 bytes (>=128) expand to a 2-byte UTF-8 sequence, and
+// the expansion never exceeds 2x. (The deeper E5 concern — a nested/array Latin-1
+// element overrunning a pre-sliced buffer near max_row_size — needs the full
+// array/struct writer pipeline and is listed as non-unit-testable in the report.)
+// Expected: GREEN (verified-correct helpers).
+@test
+test_latin1_utf8_expansion_e5 :: proc(t: ^testing.T) {
+    // 'A' (0x41, ASCII), 'é' (0xE9), 'ÿ' (0xFF): 1 + 2 + 2 = 5 bytes.
+    src := []u8{0x41, 0xE9, 0xFF}
+    sz := wr.latin1_to_utf8_size(src)
+    testing.expect(t, sz == 5, fmt.tprintf("E5: latin1_to_utf8_size expected 5, got %d", sz))
+    testing.expect(t, sz <= 2 * len(src), "E5: UTF-8 size must never exceed 2x the Latin-1 length")
+
+    dst := make([]u8, sz)
+    defer delete(dst)
+    wr.latin1_to_utf8_copy(dst, src)
+    // 0x41 -> 41 ; 0xE9 -> C3 A9 ; 0xFF -> C3 BF
+    expect := []u8{0x41, 0xC3, 0xA9, 0xC3, 0xBF}
+    ok := len(dst) == len(expect)
+    if ok {
+        for i in 0..<len(expect) do if dst[i] != expect[i] { ok = false; break }
+    }
+    testing.expect(t, ok, fmt.tprintf("E5: latin1_to_utf8_copy expected [41 C3 A9 C3 BF], got [% x]", dst))
+
+    // All-ASCII stays exactly 1x (no expansion).
+    ascii := transmute([]u8)string("hello")
+    testing.expect(t, wr.latin1_to_utf8_size(ascii) == 5, "E5: all-ASCII Latin-1 must be 1x")
+}
+
+// ---------------------------------------------------------------------------
+// TGAP-004 (audit-sonnet "TGAP-004") — CHARACTERIZATION.
+// compute_fixed_bounds_safe must return false when an Array/Struct instruction's
+// src_offset exceeds record_length (so the hot path keeps its per-field bounds
+// checks rather than treating the schedule as statically safe). The audit feared
+// such a schedule could "pass the safe-bounds check and later cause OOB"; the
+// production code DOES guard it (main.odin: `inst.src_offset > rl -> false`), so
+// this verifies the guard holds. Also checks scalar OOB and the all-in-bounds
+// happy path. Expected: GREEN (verified-correct).
+@test
+test_compute_fixed_bounds_safe_tgap004 :: proc(t: ^testing.T) {
+    mk :: proc() -> ^eng.EngineInstance {
+        e := new(eng.EngineInstance)
+        e.config.record_length = 20
+        return e
+    }
+
+    // (1) Array whose src_offset (24) exceeds record_length (20) -> NOT safe.
+    {
+        e := mk(); defer free(e)
+        insts := []bp.ParseInstruction{
+            { type_code = .Array, src_offset = 24, src_length = 0, array_count = 1, array_element_len = 4 },
+        }
+        e.schedule.instructions = insts
+        testing.expect(t, !compute_fixed_bounds_safe(e),
+            "TGAP-004: Array src_offset (24) > record_length (20) must be NOT fixed-bounds-safe")
+    }
+
+    // (2) Struct whose src_offset (40) exceeds record_length (20) -> NOT safe.
+    {
+        e := mk(); defer free(e)
+        insts := []bp.ParseInstruction{
+            { type_code = .Struct, src_offset = 40, src_length = 0, nested_count = 0 },
+        }
+        e.schedule.instructions = insts
+        testing.expect(t, !compute_fixed_bounds_safe(e),
+            "TGAP-004: Struct src_offset (40) > record_length (20) must be NOT fixed-bounds-safe")
+    }
+
+    // (3) Scalar field running past record_length -> NOT safe.
+    {
+        e := mk(); defer free(e)
+        insts := []bp.ParseInstruction{
+            { type_code = .Int, src_offset = 18, src_length = 5 }, // 18+5=23 > 20
+        }
+        e.schedule.instructions = insts
+        testing.expect(t, !compute_fixed_bounds_safe(e),
+            "TGAP-004: scalar src_offset+src_length (23) > record_length (20) must be NOT fixed-bounds-safe")
+    }
+
+    // (4) Happy path: every field fits within record_length -> safe.
+    {
+        e := mk(); defer free(e)
+        insts := []bp.ParseInstruction{
+            { type_code = .Int,    src_offset = 0,  src_length = 4 },
+            { type_code = .String, src_offset = 4,  src_length = 16 }, // 4+16=20 == rl
+        }
+        e.schedule.instructions = insts
+        testing.expect(t, compute_fixed_bounds_safe(e),
+            "TGAP-004: all fields within record_length must be fixed-bounds-safe")
+    }
+
+    // (5) record_length <= 0 (delimited mode) is never bounds-safe.
+    {
+        e := new(eng.EngineInstance); defer free(e)
+        e.config.record_length = 0
+        insts := []bp.ParseInstruction{ { type_code = .Int, src_offset = 0, src_length = 4 } }
+        e.schedule.instructions = insts
+        testing.expect(t, !compute_fixed_bounds_safe(e),
+            "TGAP-004: record_length 0 (delimited) must NOT be fixed-bounds-safe")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// EDGE-006 (audit-sonnet "EDGE-006") — CHARACTERIZATION.
+// parse_decimal_fast at the exact precision limit: value == 10^p - 1 must be
+// ACCEPTED and value == 10^p must be REJECTED, on both the i64 fast path
+// (precision <= 18) and the i128 path (precision >= 19). This locks the boundary
+// of the `state.accum >= 10^precision` limit check. (TEST-002 covers overflow at
+// p=3/4/19/38; this adds the i128-path exact 10^p-1 acceptance boundary, which
+// TEST-002 does not.) Expected: GREEN (verified-correct).
+@test
+test_decimal_precision_exact_boundary_edge006 :: proc(t: ^testing.T) {
+    // i64 path, precision 5: 99999 (10^5-1) accepted, 100000 (10^5) rejected.
+    v, ok := dec.parse_decimal_fast(transmute([]u8)string("99999"), 5, 0, 0)
+    testing.expect(t, ok && v == 99999,
+        fmt.tprintf("EDGE-006: p5 99999 (10^5-1) must be accepted, got ok=%v v=%d", ok, v))
+    _, ok2 := dec.parse_decimal_fast(transmute([]u8)string("100000"), 5, 0, 0)
+    testing.expect(t, !ok2, "EDGE-006: p5 100000 (10^5) must be rejected")
+
+    // i128 path, precision 19: 10^19-1 (nineteen 9s) accepted, 10^19 rejected.
+    nines19 := transmute([]u8)string("9999999999999999999") // 19 digits
+    v3, ok3 := dec.parse_decimal_fast(nines19, 19, 0, 0)
+    testing.expect(t, ok3 && v3 == i128(9999999999999999999),
+        fmt.tprintf("EDGE-006: p19 (10^19-1) must be accepted, got ok=%v v=%d", ok3, v3))
+    pow19 := transmute([]u8)string("10000000000000000000") // 20 digits = 10^19
+    _, ok4 := dec.parse_decimal_fast(pow19, 19, 0, 0)
+    testing.expect(t, !ok4, "EDGE-006: p19 10^19 must be rejected")
 }

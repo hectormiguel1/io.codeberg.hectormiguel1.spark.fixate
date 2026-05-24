@@ -1,6 +1,7 @@
 package blueprint
 
 import "core:mem"
+import dt "../datetime"
 
 // Represents a single, flattened parse instruction for a field.
 //
@@ -21,25 +22,53 @@ import "core:mem"
 //   nested_count: Number of child instructions.
 //   array_count: Number of elements (for arrays).
 //   array_element_len: Byte length of each element (for arrays).
+// Layout is hot/cold split for cache density on the parse hot loop: the scalar fields read
+// for every field (type_code, src_offset, src_length, dst_field, precision, scale) plus the
+// container indices (nested_start/count, array_count/element_len) form a tight 32-byte head,
+// and the cold pointers (true/null/format) with their lengths follow. This is an internal
+// layout; all access is by field name so the reorder is transparent — only the
+// #assert(size_of) below pins it (the struct is engine-internal, NOT an FFI/ABI struct).
+// Hot flag bits packed into the first cache line of ParseInstruction (offset 3, the byte
+// formerly named _padding). They mirror presence of the cold-tail length fields so the hot
+// per-field path can test a single byte in the already-loaded head instead of reading
+// null_value_len/format_len/true_value_len, which live in the second cache line (offsets
+// 64/68/72) and otherwise force a second line fetch on every field.
+ParseInstFlag :: enum u8 {
+    HasNullSentinel, // null_value_len > 0
+    HasFormat,       // format_len > 0
+    HasTrueValue,    // true_value_len > 0
+}
+ParseInstFlags :: bit_set[ParseInstFlag; u8]
+
 ParseInstruction :: struct {
+    // --- hot head (read on every field) ---
     type_code:         FieldType,
     precision:         u8,
     scale:             u8,
-    _padding:          u8,
+    flags:             ParseInstFlags,
     src_offset:        u32,
     src_length:        u32,
     dst_field:         u32,
-    true_value_ptr:    [^]u8,
-    true_value_len:    u32,
-    null_value_ptr:    [^]u8,
-    null_value_len:    u32,
-    format_ptr:        [^]u8,
-    format_len:        u32,
     nested_start:      u32,
     nested_count:      u32,
     array_count:       u32,
     array_element_len: u32,
+    // --- cold tail (pointers grouped first for 8-byte alignment, then their lengths) ---
+    true_value_ptr:    [^]u8,
+    null_value_ptr:    [^]u8,
+    format_ptr:        [^]u8,
+    // Precompiled date/timestamp format program (Date/Timestamp columns with a format).
+    // nil when there is no format; built once in build_parse_schedule so the hot path
+    // never re-walks the format bytes. format_ptr/format_len are retained for the
+    // low-frequency filter/aggregate paths that compile on the fly.
+    dt_program:        ^dt.FormatProgram,
+    true_value_len:    u32,
+    null_value_len:    u32,
+    format_len:        u32,
 }
+
+// Pin the hot/cold layout so an accidental field reorder/add is caught at compile time.
+#assert(size_of(ParseInstruction) == 80)
 
 // Represents the compiled flat parse schedule.
 ParseSchedule :: struct {
@@ -105,6 +134,7 @@ populate_field_instructions :: proc(
     instructions: []ParseInstruction,
     write_idx: int,
     next_free_idx: ^int,
+    allocator: mem.Allocator,
 ) {
     inst := &instructions[write_idx]
     inst.type_code = def.type_code
@@ -119,7 +149,26 @@ populate_field_instructions :: proc(
     inst.null_value_len = def.null_value_len
     inst.format_ptr = def.format_ptr
     inst.format_len = def.format_len
-    
+
+    // Pack hot presence flags into the first-cache-line flags byte so the per-field hot
+    // path never has to read the cold-tail *_len fields just to test for zero.
+    flags: ParseInstFlags
+    if def.null_value_len > 0 do flags += {.HasNullSentinel}
+    if def.format_len > 0     do flags += {.HasFormat}
+    if def.true_value_len > 0 do flags += {.HasTrueValue}
+    inst.flags = flags
+
+    // Precompile the date/timestamp format once for Date/Timestamp columns that carry one,
+    // so the per-value parse consumes the flat op program instead of re-walking the bytes.
+    if (def.type_code == .Date || def.type_code == .Timestamp) && def.format_len > 0 {
+        prog_storage := new(dt.FormatProgram, allocator)
+        prog, prog_ok := dt.compile_format(def.format_ptr[:def.format_len], allocator)
+        if prog_ok {
+            prog_storage^ = prog
+            inst.dt_program = prog_storage
+        }
+    }
+
     #partial switch def.type_code {
     case .Struct:
         inst.nested_start = u32(next_free_idx^)
@@ -137,9 +186,10 @@ populate_field_instructions :: proc(
                 instructions,
                 child_start_idx + int(i),
                 next_free_idx,
+                allocator,
             )
         }
-        
+
     case .Array:
         inst.array_count = def.array_count
         if def.array_element != nil {
@@ -159,6 +209,7 @@ populate_field_instructions :: proc(
                     instructions,
                     elem_start_idx + int(i),
                     next_free_idx,
+                    allocator,
                 )
             }
         }
@@ -202,6 +253,7 @@ build_parse_schedule :: proc(def: ^FieldDefinition, allocator: mem.Allocator) ->
             insts,
             int(i),
             &next_free_idx,
+            allocator,
         )
     }
     

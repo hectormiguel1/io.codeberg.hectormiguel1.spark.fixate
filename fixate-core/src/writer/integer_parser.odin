@@ -45,7 +45,8 @@ parse_f64_fast :: proc(s: []u8) -> (val: f64, ok: bool) {
     #no_bounds_check {
         for i < n {
             c := s[i]
-            if c >= '0' && c <= '9' {
+            // Hot path: plain decimal digits dominate fixed-width numeric columns.
+            if intrinsics.expect(c >= '0' && c <= '9', true) {
                 mantissa = mantissa * 10 + u64(c - '0')
                 digits += 1
                 if seen_dot do scale += 1
@@ -61,10 +62,16 @@ parse_f64_fast :: proc(s: []u8) -> (val: f64, ok: bool) {
     }
 
     if digits == 0 do return 0, false
-    if digits <= 15 && scale <= 22 {
+    // The vast majority of values fall inside the exact Clinger envelope.
+    if intrinsics.expect(digits <= 15 && scale <= 22, true) {
         f := f64(mantissa)
+        // Apply the sign BEFORE the divide so the negation (a cheap vxorpd) overlaps the
+        // latency-bound vdivsd rather than serializing after it. Float negation is used (not
+        // an integer mantissa negate) so -0.0 is preserved: f64(0) negated is -0.0, and
+        // -0.0 / 10^k stays -0.0 — bit-identical to the prior `neg ? -f : f` (BUG-007).
+        if neg do f = -f
         if scale > 0 do f = f / POW10_F64[scale]
-        return neg ? -f : f, true
+        return f, true
     }
     // Outside the exact envelope: fall back for a correctly-rounded result.
     return strconv.parse_f64(string(s))
@@ -83,12 +90,54 @@ parse_f64_fast :: proc(s: []u8) -> (val: f64, ok: bool) {
 trim_space_bytes :: #force_inline proc(s: []u8) -> []u8 {
     start := 0
     #no_bounds_check {
-        for start < len(s) && (s[start] == ' ' || s[start] == '\t' || s[start] == '\r' || s[start] == '\n') {
-            start += 1
-        }
+        // SWAR trailing-space fast skip: fixed-width fields are overwhelmingly right-padded
+        // with plain ASCII spaces (0x20). Load the trailing 8 bytes as a little-endian word;
+        // if every byte is 0x20 (word == 0x2020202020202020) drop all 8 at once. This collapses
+        // the common 8-spaces-per-step trailing scan into one compare + branch. When the word
+        // is not all-spaces (mixed content, or tab/CR/LF padding) we fall through to the exact
+        // scalar loop, so the result is byte-for-byte identical to the pure-scalar version.
         end := len(s)
+        when ODIN_ENDIAN == .Little {
+            ALL_SPACES :: u64(0x2020202020202020)
+            for end - start >= 8 {
+                w := intrinsics.unaligned_load((^u64)(&s[end - 8]))
+                if w != ALL_SPACES do break
+                end -= 8
+            }
+            // Trailing-tail SWAR: after the full-chunk loop above, the residual <8 trailing bytes
+            // are almost always pure ASCII spaces. Load the 8 bytes ENDING at `end` (so the top
+            // byte, word-byte 7, is s[end-1]) and per-byte compare to 0x20 to count the contiguous
+            // trailing-space run via a single lzcnt, replacing the per-byte `cmp $0x20; dec` scan.
+            // Gated on end >= 8 so the load s[end-8 .. end] is always in-bounds (the original
+            // full-chunk loop had the same >=8 precondition). tab/CR/LF and mixed content are NOT
+            // consumed here — they make their byte a non-space and stop the run, then fall through
+            // to the exact scalar loop below, so the trim boundary is byte-for-byte identical to
+            // the pure-scalar version. Fields shorter than 8 bytes use the scalar loop only.
+            if end - start >= 8 {
+                w := intrinsics.unaligned_load((^u64)(&s[end - 8]))
+                // sp's byte is 0 iff the input byte is 0x20 (space). zmask: 0x80 per space byte;
+                // nonsp: 0x80 per NON-space byte (standard SWAR zero-byte detection).
+                sp := w ~ ALL_SPACES
+                zmask := (sp - 0x0101010101010101) & ~sp & 0x8080808080808080
+                nonsp := (~zmask) & 0x8080808080808080
+                // Count the contiguous trailing (high-end) space-run. If every byte is a space,
+                // nonsp==0 and all 8 drop; otherwise the highest set bit of nonsp marks the top
+                // non-space byte, and the bytes above it (word bytes hi_byte+1 .. 7) are the
+                // trailing spaces. One lzcnt — no per-byte loop.
+                if nonsp == 0 {
+                    end -= 8
+                } else {
+                    hi := intrinsics.count_leading_zeros(nonsp)   // bits from MSB to top set bit
+                    hi_byte := (63 - int(hi)) / 8                 // index of highest non-space byte
+                    end -= (7 - hi_byte)
+                }
+            }
+        }
         for end > start && (s[end - 1] == ' ' || s[end - 1] == '\t' || s[end - 1] == '\r' || s[end - 1] == '\n') {
             end -= 1
+        }
+        for start < end && (s[start] == ' ' || s[start] == '\t' || s[start] == '\r' || s[start] == '\n') {
+            start += 1
         }
         return s[start:end]
     }
@@ -126,6 +175,24 @@ parse_8_digits_swar :: #force_inline proc(chunk: u64) -> u32 {
     return u32(val)
 }
 
+// swar_all_digits_4 reports whether all 4 bytes of a little-endian-loaded 32-bit word are
+// ASCII digits ('0'..'9'). Same nibble test as swar_all_digits, narrowed to 32 bits.
+@(require_results)
+swar_all_digits_4 :: #force_inline proc(chunk: u32) -> bool {
+    return ((chunk & 0xF0F0F0F0) |
+            ((chunk + 0x06060606) & 0xF0F0F0F0)) == 0x30303030
+}
+
+// parse_4_digits_swar converts 4 ASCII digits (little-endian 32-bit word, first digit in the
+// low byte) into their integer value with two fold steps. Caller must have validated the bytes
+// with swar_all_digits_4 first. Result range 0..9999.
+@(require_results)
+parse_4_digits_swar :: #force_inline proc(chunk: u32) -> u32 {
+    val := (chunk & 0x0F0F0F0F) * 2561 >> 8     // fold pairs of digits
+    val = (val & 0x00FF00FF) * 6553601 >> 16     // fold to a single 4-digit value
+    return val
+}
+
 parse_long_fast :: proc(s: []u8) -> (val: i64, ok: bool) {
     if len(s) == 0 do return 0, false
     idx := 0
@@ -142,7 +209,8 @@ parse_long_fast :: proc(s: []u8) -> (val: i64, ok: bool) {
     num_digits := len(s) - idx
 
     #no_bounds_check {
-        if num_digits <= 18 {
+        // <=18 digits is the common case for fixed-width numeric columns (no overflow guard).
+        if intrinsics.expect(num_digits <= 18, true) {
             // Up to 18 digits cannot overflow i64 (max value 10^18 - 1 < 9.22e18), so the
             // per-digit overflow guard (a hardware divide) is statically unnecessary. This
             // is the common case for fixed-width numeric columns.
@@ -159,7 +227,34 @@ parse_long_fast :: proc(s: []u8) -> (val: i64, ok: bool) {
                     idx += 8
                 }
             }
-            for idx < len(s) {
+            // 4-digit SWAR fold for the residual (covers the common short-int case: 4..7 digits,
+            // which never enter the 8-wide loop above and would otherwise run the scalar tail).
+            // Folds 4 ASCII digits in one masked 32-bit word; a non-digit in the chunk falls
+            // through to the scalar tail, which re-scans and returns the parse failure exactly as
+            // before. Byte-identical: accum*10000 + parse_4(...) == the four chained accum*10+d.
+            when ODIN_ENDIAN == .Little {
+                if len(s) - idx >= 4 {
+                    chunk := intrinsics.unaligned_load((^u32)(&s[idx]))
+                    if swar_all_digits_4(chunk) {
+                        accum = accum * 10_000 + u64(parse_4_digits_swar(chunk))
+                        idx += 4
+                    }
+                }
+            }
+            // Scalar tail (1..7 residual digits, or the whole field when <8 digits). Process two
+            // digits per step where >=2 remain to halve the loop-iteration/branch overhead, then
+            // a single-digit step for the last odd byte. Byte-identical to the per-digit loop: a
+            // non-digit in either lane fails the parse exactly as before (no early accumulate),
+            // and the running accum still equals the prior accum*10+digit chain (accum*100 +
+            // c0*10 + c1 == (accum*10 + c0)*10 + c1).
+            for len(s) - idx >= 2 {
+                c0 := i32(s[idx])     - '0'
+                c1 := i32(s[idx + 1]) - '0'
+                if u32(c0) > 9 || u32(c1) > 9 do return 0, false
+                accum = accum * 100 + u64(c0 * 10 + c1)
+                idx += 2
+            }
+            if idx < len(s) {
                 c := s[idx]
                 if !intrinsics.expect(c >= '0' && c <= '9', true) do return 0, false
                 accum = accum * 10 + u64(c - '0')
