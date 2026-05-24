@@ -247,6 +247,10 @@ object PerformanceBenchmark {
       .map(_.toInt)
       .toSet
 
+    // Measurement iterations per phase (-Dbenchmark.runs, default 3) — bump it for tighter
+    // averages when the per-run variance matters.
+    val numRuns = System.getProperty("benchmark.runs", "3").toInt
+
     val results = phases.filter(p => selected.contains(p._1)).map {
       case (_, label, op) =>
         (
@@ -256,7 +260,7 @@ object PerformanceBenchmark {
             () => op(readDf),
             () => baselineDfOpt.map(op),
             () => baseline2DfOpt.map(op),
-            3,
+            numRuns,
             ctx.spark,
             ctx.listener
           )
