@@ -24,8 +24,8 @@ flowchart LR
 
     subgraph Native["Native Odin Engine (libfixate_core)"]
         direction TB
-        ZLIB["Decode step\ngzip → zlib-ng inflate\nelse verbatim copy"]:::orange
-        SIMD["SIMD delimiter scanner\nAVX2 / SSE2 / scalar"]:::orange
+        ZLIB["Decode step\ngzip → zlib-ng inflate (AVX-512)\nelse verbatim copy"]:::orange
+        SIMD["SIMD delimiter scanner\nAVX-512 (64B) / AVX2 (32B) / SSE2 (16B) / scalar\nchosen at init by CPUID"]:::orange
         FieldParsers["Field Parsers\nint/long zero-trim\ndecimal i64/i128\nBoolean / String"]:::orange
         AggAccum["Aggregate Accumulators\nCOUNT / SUM / MIN / MAX"]:::orange
     end
@@ -217,10 +217,10 @@ packet-beta
 flowchart TD
     RB1in["Ring Buffer 1\nraw input bytes"]:::blue
     Drain["rb1_unread_data()\ndrain available bytes"]:::orange
-    Decomp["config.compressed?\ngzip → io_thread_decompress_chunk (zlib-ng)\nelse → io_thread_copy_chunk (verbatim)\noutput → local_buf"]:::orange
+    Decomp["config.compressed?\ngzip → io_thread_decompress_chunk (zlib-ng, AVX-512)\nelse → io_thread_copy_chunk (verbatim)\noutput → local_buf"]:::orange
     ModeQ{"record_length > 0?"}:::orange
     FixedSlice["Slice exactly\nrecord_length bytes"]:::orange
-    DelimScan["SIMD char_search_fn()\nscan for line_delimiter"]:::orange
+    DelimScan["SIMD char_search_fn()\nAVX-512 / AVX2 / SSE2 / scalar\nscan for line_delimiter"]:::orange
     BoundsQ{"fixed_bounds_safe?"}:::orange
     BoundsCheck["validate_record_bounds()\nrecord len == record_length"]:::orange
     TypeQ{"record type\nindicator?"}:::orange
@@ -262,6 +262,8 @@ The decode step is selected by `EngineConfig.compressed` (byte offset 6, set fro
 - **Plaintext** (`compressed == false`, default): `io_thread_copy_chunk` copies the unread Ring Buffer 1 bytes verbatim into `local_buf` (handling the ring wrap-around), advances the read pointer, and posts the space semaphore. The zlib-ng decompressor is never initialized.
 - **Gzip** (`compressed == true`): `io_thread_decompress_chunk` feeds the unread bytes to zlib-ng (`windowBits = 47`, auto GZIP/zlib/deflate header detection) and writes inflated output into `local_buf`.
 
+zlib-ng is statically linked and compiled with AVX-512. It runtime-dispatches AVX-512 variants relevant to the inflate/decompression path on capable CPUs — `inflate_fast_avx512`, `chunkmemset_safe_avx512`, and `crc32_vpclmulqdq_avx512` (gzip's CRC32 over the decompressed bytes), plus `adler32_avx512` for zlib streams — via its own CPUID dispatch, so nothing needs enabling. (`compare256_avx512` / `longest_match_avx512` also exist but are deflate-only and not used by Fixate's read path.)
+
 The Scala `FixatePartitionReader.validateCompression()` peeks the file's leading magic bytes and fails fast (clear `IllegalArgumentException`) if the declared `compression` contradicts the content, detecting gzip, zstd, xz, bzip2, lz4, and framed-snappy signatures (only gzip/zlib is supported; the rest are reported as unsupported). A weak 2-byte zlib heuristic is consulted only in the `compression=gzip` direction, since it collides with numeric plaintext.
 
 ### Record demarcation
@@ -273,11 +275,12 @@ The Scala `FixatePartitionReader.validateCompression()` peeks the file's leading
 
 `char_search_select()` is called once at engine initialization and returns the best available function pointer:
 
+- `char_search_avx512` — loads 64-byte `simd.u8x64` vectors, broadcasts the delimiter, compares with `simd.lanes_eq`, extracts a 64-bit lane mask via `simd.extract_msbs`, finds the first match with `intrinsics.count_trailing_zeros`. Gated `@(enable_target_feature="avx512f,avx512bw,avx512vl")`; `avx512vl` is required because the 64-lane compare legalizes through 256-bit masked compares.
 - `char_search_avx2` — loads 32-byte `simd.u8x32` vectors, broadcasts the delimiter, compares with `simd.lanes_eq`, extracts a bit mask via `simd.extract_msbs`, finds the first match with `intrinsics.count_trailing_zeros`.
 - `char_search_simd128` — same approach with 16-byte `simd.u8x16` vectors (SSE2 on x86, NEON on ARM64).
 - `char_search_scalar` — byte-by-byte fallback for tail bytes.
 
-On x86_64: AVX2 if available, else SSE2. On ARM64: always the 128-bit NEON path.
+Selection order is **AVX-512 (64B) → AVX2 (32B) → SSE2 (16B) → scalar, chosen at init by CPUID**. On x86_64: AVX-512 when `avx512f` + `avx512bw` + `avx512vl` are all present at runtime, else AVX2 if available, else SSE2. On ARM64: always the 128-bit NEON path. Selection is purely runtime — the shared library still builds for baseline x86-64 and only executes the AVX-512 instructions on capable CPUs.
 
 ### Parse schedule (flat layout)
 

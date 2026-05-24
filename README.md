@@ -34,8 +34,8 @@ flowchart TD
     BGReader["FixateBackgroundReader\nScala daemon thread\nreads io_buffer_size chunks"]:::green
     RB1["Ring Buffer 1\noff-heap raw input bytes\n(plaintext or gzip)\nPanama Arena"]:::blue
     NativeEngine["Native Odin Engine\nruns on Spark task thread\nvia fixate_next_rows downcall"]:::orange
-    ZLIB["zlib-ng (if compression=gzip)\nstatically linked\nauto GZIP/zlib detection\nelse verbatim copy"]:::orange
-    SIMD["SIMD Delimiter Scanner\nAVX2 → SSE2 → scalar\nchosen at init"]:::orange
+    ZLIB["zlib-ng (if compression=gzip)\nstatically linked, built with AVX-512\nauto GZIP/zlib detection\nelse verbatim copy"]:::orange
+    SIMD["SIMD Delimiter Scanner\nAVX-512 (64B) → AVX2 (32B) → SSE2 (16B) → scalar\nchosen at init by CPUID"]:::orange
     Parser["Field Parser\nzero-trim int/long\ndecimal i64/i128 fast path\nUnsafeRow serialization"]:::orange
     BatchBuf["4 MB Batch Row Buffer\noff-heap UnsafeRow bytes"]:::blue
     SparkTask["Spark Task Thread\nFixatePartitionReader.next()\nreusableRow.pointTo — zero copy"]:::green
@@ -60,9 +60,9 @@ flowchart TD
 
 - **Single off-heap arena.** The entire memory footprint for one partition reader — the ring buffer, decompressor scratch, row buffers, blueprint trees, and filter tables — lives in one Panama `Arena.allocate(size, 64)` call. The native engine never calls `malloc`/`free` during parsing.
 - **Batch pull API.** The Spark task thread calls `fixate_next_rows(engine, 2048, ptrArray, sizeArray)` and receives up to `MAX_BATCH_SIZE` (2048) UnsafeRow pointers per downcall. The downcall is annotated `Linker.Option.isTrivial()` — no GC safepoint transition, no stop-the-world overhead.
-- **SIMD delimiter scanning.** The Odin engine selects AVX2 (32-byte vectors) or SSE2 (16-byte vectors) at initialization based on CPU feature flags, with a scalar fallback for tail bytes.
+- **SIMD delimiter scanning.** At initialization the Odin engine resolves the fastest byte-search routine for the host CPU by CPUID: AVX-512 (64B) → AVX2 (32B) → SSE2 (16B) → scalar. The AVX-512 path (`simd.u8x64` compare with a 64-bit lane mask) is chosen only when `avx512f` + `avx512bw` + `avx512vl` are all present at runtime (`avx512vl` is required because the 64-lane compare legalizes through 256-bit masked compares); otherwise it falls back to AVX2 → SSE2 → scalar. Selection is purely runtime — the shared library still builds for baseline x86-64 and only executes the AVX-512 instructions on capable CPUs. A scalar tail handles the remaining bytes.
 - **Zero-trim numeric parsing.** Integer and long parsers skip leading spaces and accumulate digits in one pass, avoiding an explicit whitespace-strip phase for well-formed numeric fields.
-- **zlib-ng decompression.** Statically linked. Initialized with `windowBits = 47` (= 15 + 32) for automatic GZIP/zlib/deflate header detection. **Only initialized when the input is gzip** (`compression=gzip`).
+- **zlib-ng decompression.** Statically linked, compiled with AVX-512. zlib-ng runtime-dispatches AVX-512 variants relevant to the inflate/decompression path on capable CPUs — `inflate_fast_avx512`, `chunkmemset_safe_avx512`, and `crc32_vpclmulqdq_avx512` (gzip's CRC32 over decompressed bytes), plus `adler32_avx512` for zlib streams — gated by its own CPUID dispatch (nothing needs enabling). Initialized with `windowBits = 47` (= 15 + 32) for automatic GZIP/zlib/deflate header detection. **Only initialized when the input is gzip** (`compression=gzip`).
 - **Plaintext fast path.** The default `compression=none` reads uncompressed input: bytes drained from Ring Buffer 1 are copied verbatim into the decode buffer (`io_thread_copy_chunk`) with no inflate step, and the decompressor is never set up.
 
 ---

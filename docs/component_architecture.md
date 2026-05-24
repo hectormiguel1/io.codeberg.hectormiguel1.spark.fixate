@@ -344,11 +344,12 @@ Generic over the accumulator type via Odin's parametric procedures (`T = i64` fo
 
 `char_search_select()` is called once at engine initialization and returns a function pointer:
 
+- **`char_search_avx512`** (`@(enable_target_feature="avx512f,avx512bw,avx512vl")`): Broadcasts delimiter into `simd.u8x64`, loads 64-byte chunks, calls `simd.lanes_eq` for equality, extracts a 64-bit lane mask via `simd.extract_msbs`, finds first match position with `intrinsics.count_trailing_zeros`. `avx512vl` is required because the 64-lane compare legalizes through 256-bit masked compares.
 - **`char_search_avx2`** (`@(enable_target_feature="avx2")`): Broadcasts delimiter into `simd.u8x32`, loads 32-byte chunks, calls `simd.lanes_eq` for equality, extracts MSB mask via `simd.extract_msbs`, finds first match position with `intrinsics.count_trailing_zeros`.
 - **`char_search_simd128`**: Same with `simd.u8x16` (SSE2 on x86, NEON on ARM64).
 - **`char_search_scalar`**: Byte-by-byte fallback.
 
-Platform selection: on `amd64`, AVX2 if available, else SSE2. On `arm64`, always the 128-bit path.
+Platform selection (**AVX-512 (64B) → AVX2 (32B) → SSE2 (16B) → scalar, chosen at init by CPUID** via `core:sys/info`): on `amd64`, AVX-512 when `avx512f` + `avx512bw` + `avx512vl` are all present at runtime, else AVX2 if available, else SSE2. On `arm64`, always the 128-bit path. The same order also drives the per-call `char_search_dispatch`. Selection is purely runtime — the shared library still builds for baseline x86-64 and only executes the AVX-512 instructions on capable CPUs.
 
 ### 2.10 Ring Buffer 1 (`ring_buffer/ring_buffer.odin`)
 
@@ -358,7 +359,7 @@ Platform selection: on `amd64`, AVX2 if available, else SSE2. On `arm64`, always
 
 ### 2.11 zlib-ng Wrapper (`zlib/zlib_decompress.odin`)
 
-Wraps zlib-ng (a high-performance fork of zlib) via Odin's `foreign import` system. Statically linked into the shared library at build time.
+Wraps zlib-ng (a high-performance fork of zlib) via Odin's `foreign import` system. Statically linked into the shared library at build time, compiled with AVX-512. zlib-ng runtime-dispatches AVX-512 variants relevant to the inflate/decompression path on capable CPUs — `inflate_fast_avx512`, `chunkmemset_safe_avx512`, and `crc32_vpclmulqdq_avx512` (gzip's CRC32 over decompressed bytes), plus `adler32_avx512` for zlib streams — via its own per-file `-mavx512*` flags gated by its own CPUID dispatch, so nothing needs enabling. (`compare256_avx512` / `longest_match_avx512` also exist but are deflate-only and not used by Fixate's read path.)
 
 - `decompressor_init(&dec, 47)`: `windowBits = 15 + 32 = 47` enables automatic GZIP/zlib/deflate header detection.
 - `decompressor_reset`: Calls `inflateReset` to reuse the decompressor between GZIP members without reallocating internal tables.
