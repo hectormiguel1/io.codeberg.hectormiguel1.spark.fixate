@@ -28,9 +28,10 @@ concurrency:
 
 jobs:
   build-test-jar:
-    # Codeberg's shared runners advertise codeberg-{tiny,small,medium}; medium gives the
-    # headroom for cross-compiling zlib-ng (×3) plus the Spark test JVM. (NOT "docker".)
-    runs-on: codeberg-medium
+    # Targets the self-hosted runner registered with label "docker"
+    # (`--label docker:docker://node:lts`). Each step runs in the container below; the
+    # label's default image (node:lts) is only a fallback when no container is set.
+    runs-on: docker
     container:
       image: eclipse-temurin:21-jdk-jammy
     steps:
