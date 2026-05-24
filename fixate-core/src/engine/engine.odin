@@ -62,7 +62,12 @@ EngineConfig :: struct {
     data_indicator:        u8,
 }
 
-// FixateAggDef is the 32-byte FFI struct passed by the Scala caller to describe
+// FIX-010: compile-time layout guards so a cross-ABI drift vs the Scala
+// EngineConfigLayout fails the build (mirrors the FixateAggDef assertions).
+#assert(size_of(EngineConfig) == 64)
+#assert(offset_of(EngineConfig, compressed) == 6)
+
+// FixateAggDef is the 48-byte FFI struct passed by the Scala caller to describe
 // one aggregate operation.  Fields are ordered to match the JVM memory layout
 // documented in the Scala caller:
 //   [0]  op:             u8    — 0=COUNT_STAR,1=SUM,2=MIN,3=MAX,4=COUNT(col)
@@ -73,9 +78,11 @@ EngineConfig :: struct {
 //   [8]  src_length:     u32   — byte length of the field within the raw record
 //   [12] null_value_len: u32   — length of the per-column null sentinel (0 = none)
 //   [16] null_value_ptr: [^]u8 — pointer to the per-column null sentinel bytes
-//   [24] _padding:       u64   — reserved, must be zero
-// The sentinel + zero-as-null handling mirror the full-parse path so a pushed
-// COUNT/SUM/MIN/MAX produces the same value Spark would over the parsed rows.
+//   [24] format_len:     u32   — length of the Date/Timestamp parse format (0 = none)
+//   [32] format_ptr:     [^]u8 — pointer to the Date/Timestamp parse format bytes
+//   [40] _padding:       u64   — reserved, must be zero
+// The sentinel, zero-as-null, and Date/Timestamp format handling mirror the full-parse
+// path so a pushed COUNT/SUM/MIN/MAX produces the same value Spark would over the rows.
 FixateAggDef :: struct #packed {
     op:             u8,
     type_code:      u8,
@@ -85,9 +92,13 @@ FixateAggDef :: struct #packed {
     src_length:     u32,
     null_value_len: u32,
     null_value_ptr: [^]u8,
+    format_len:     u32,
+    _pad0:          u32,
+    format_ptr:     [^]u8,
     _padding:       u64,
 }
-#assert(size_of(FixateAggDef) == 32)
+#assert(size_of(FixateAggDef) == 48)
+#assert(offset_of(FixateAggDef, format_ptr) == 32)
 
 // MAX_AGGS bounds the number of pushed aggregates so their state can live inline
 // in EngineInstance (part of the single arena allocation) — no post-init allocation.
@@ -104,6 +115,24 @@ AggState :: struct {
     acc_f64:  f64,
     // True once a non-null value has been seen (governs null output for SUM/MIN/MAX).
     seen:     bool,
+}
+
+// Kernel proc types. The concrete implementation (scalar or SIMD/SWAR) is resolved ONCE
+// at engine init and stored in Dispatch, so the per-field hot loops invoke the chosen proc
+// directly — no per-call CPU-feature query or type-keyed re-selection.
+ParseLongProc    :: #type proc(s: []u8) -> (val: i64, ok: bool)
+ParseF64Proc     :: #type proc(s: []u8) -> (val: f64, ok: bool)
+ParseDecimalProc :: #type proc(s: []u8, precision: int, scale: int, rounding_mode: int) -> (val: i128, ok: bool)
+
+// Dispatch bundles the byte-scan and numeric-parse kernels chosen for the host CPU at
+// init. One struct, populated once (see fixate_initialize); the parse hot loops call
+// through it (e.g. eng.dispatch.parse_long(...)) so a faster kernel can be slotted in
+// behind the pointer without touching the loops.
+Dispatch :: struct {
+    char_search:   sh.CharSearchProc,
+    parse_long:    ParseLongProc,
+    parse_f64:     ParseF64Proc,
+    parse_decimal: ParseDecimalProc,
 }
 
 // EngineInstance is the single, arena-backed state object for one parsing engine. It is
@@ -125,12 +154,10 @@ EngineInstance :: struct {
     null_guard_slice:   []u8,
     
     rb1_header:         ^rb.RingBuffer1Header,
-    rb1_data:           []u8,
     rb1_data_ptr:       rawptr,
     rb1_sem:            sync.Sema,
     rb1_space_sem:      sync.Sema,
-    rb1_temp_buf:       []u8,
-    
+
     local_buf:          []u8,
     local_read_offset:  int,
     local_write_offset: int,
@@ -155,6 +182,10 @@ EngineInstance :: struct {
     
     empty_stalls_count:   i64,
     empty_stalls_time_ns: i64,
+    // Running total of uncompressed (decompressed, or verbatim for plaintext) bytes the
+    // consumer has produced into local_buf. A single i64 add per inflate/copy step — cheap
+    // — surfaced per task via fixate_get_metrics as the uncompressed_bytes_read metric.
+    uncompressed_bytes:   i64,
     col_parse_cycles:     []u64,
     
     pending_raw_pool:   [][]u8,
@@ -172,7 +203,7 @@ EngineInstance :: struct {
     emitted_count:      i32,
     filter_count:       i32,
     filters:            []bp.FilterDefinition,
-    char_search_fn:     sh.CharSearchProc,
+    dispatch:           Dispatch,
     schedule:           bp.ParseSchedule,
 
     // Aggregate mode fields.  Populated by fixate_set_aggregates after initialize.
@@ -186,15 +217,14 @@ EngineInstance :: struct {
 }
 
 // MetricsStruct is the FFI output struct filled by fixate_get_metrics with stall counters
-// reported back to the Scala telemetry logger. (RB2 fields are retained for ABI stability;
-// the engine no longer uses a second ring buffer, so the RB2 "full" fields read as zero.)
+// reported back to the Scala telemetry logger: RB1 full stalls and the parser input-wait
+// (empty) stalls.
 MetricsStruct :: struct {
     rb1_full_stalls_count:   i64,
     rb1_full_stalls_time_ns: i64,
-    rb2_full_stalls_count:   i64,
-    rb2_full_stalls_time_ns: i64,
-    rb2_empty_stalls_count:   i64,
-    rb2_empty_stalls_time_ns: i64,
+    empty_stalls_count:      i64,
+    empty_stalls_time_ns:    i64,
+    uncompressed_bytes:      i64,
 }
 
 // Stores the caller-provided blueprints on the engine and compiles the main blueprint
@@ -270,10 +300,7 @@ engine_queues_init :: proc(engine: ^EngineInstance, rb1_size: int) {
     engine.rb1_header.full_stalls_count = 0
     engine.rb1_header.full_stalls_time_ns = 0
     
-    engine.rb1_data = rb1_mem[size_of(rb.RingBuffer1Header):]
-    engine.rb1_data_ptr = raw_data(engine.rb1_data)
-    
-    engine.rb1_temp_buf, _ = mem.alloc_bytes(rb1_size, 8, engine.allocator)
+    engine.rb1_data_ptr = raw_data(rb1_mem[size_of(rb.RingBuffer1Header):])
 }
 
 // Allocates the output buffers: the single-row row_buffer (max row size plus 64 KiB

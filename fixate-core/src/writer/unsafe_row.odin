@@ -66,7 +66,7 @@ row_writer_init :: proc(writer: ^UnsafeRowWriter, buffer: []u8, field_count: u32
 //
 // Allocator behavior:
 //   This procedure does not allocate dynamic memory.
-row_writer_write_null :: proc(writer: ^UnsafeRowWriter, field_idx: u32) {
+row_writer_write_null :: #force_inline proc(writer: ^UnsafeRowWriter, field_idx: u32) {
     word_idx := field_idx / 64
     bit_idx := field_idx % 64
     word_ptr := transmute(^u64)&writer.buffer[word_idx * 8]
@@ -101,7 +101,7 @@ row_writer_clear_null :: proc(writer: ^UnsafeRowWriter, field_idx: u32) {
 //
 // Allocator behavior:
 //   This procedure does not allocate dynamic memory.
-row_writer_write_boolean :: proc(writer: ^UnsafeRowWriter, field_idx: u32, value: bool) {
+row_writer_write_boolean :: #force_inline proc(writer: ^UnsafeRowWriter, field_idx: u32, value: bool) {
     slot_offset := writer.null_bitset_size + int(field_idx) * 8
     slot_ptr := transmute(^i64)&writer.buffer[slot_offset]
     slot_ptr^ = value ? 1 : 0
@@ -116,7 +116,7 @@ row_writer_write_boolean :: proc(writer: ^UnsafeRowWriter, field_idx: u32, value
 //
 // Allocator behavior:
 //   This procedure does not allocate dynamic memory.
-row_writer_write_int :: proc(writer: ^UnsafeRowWriter, field_idx: u32, value: i32) {
+row_writer_write_int :: #force_inline proc(writer: ^UnsafeRowWriter, field_idx: u32, value: i32) {
     slot_offset := writer.null_bitset_size + int(field_idx) * 8
     slot_ptr := transmute(^i64)&writer.buffer[slot_offset]
     slot_ptr^ = i64(value)
@@ -131,7 +131,7 @@ row_writer_write_int :: proc(writer: ^UnsafeRowWriter, field_idx: u32, value: i3
 //
 // Allocator behavior:
 //   This procedure does not allocate dynamic memory.
-row_writer_write_long :: proc(writer: ^UnsafeRowWriter, field_idx: u32, value: i64) {
+row_writer_write_long :: #force_inline proc(writer: ^UnsafeRowWriter, field_idx: u32, value: i64) {
     slot_offset := writer.null_bitset_size + int(field_idx) * 8
     slot_ptr := transmute(^i64)&writer.buffer[slot_offset]
     slot_ptr^ = value
@@ -146,7 +146,7 @@ row_writer_write_long :: proc(writer: ^UnsafeRowWriter, field_idx: u32, value: i
 //
 // Allocator behavior:
 //   This procedure does not allocate dynamic memory.
-row_writer_write_short :: proc(writer: ^UnsafeRowWriter, field_idx: u32, value: i16) {
+row_writer_write_short :: #force_inline proc(writer: ^UnsafeRowWriter, field_idx: u32, value: i16) {
     slot_offset := writer.null_bitset_size + int(field_idx) * 8
     slot_ptr := transmute(^i64)&writer.buffer[slot_offset]
     slot_ptr^ = i64(value)
@@ -161,7 +161,7 @@ row_writer_write_short :: proc(writer: ^UnsafeRowWriter, field_idx: u32, value: 
 //
 // Allocator behavior:
 //   This procedure does not allocate dynamic memory.
-row_writer_write_byte :: proc(writer: ^UnsafeRowWriter, field_idx: u32, value: u8) {
+row_writer_write_byte :: #force_inline proc(writer: ^UnsafeRowWriter, field_idx: u32, value: u8) {
     slot_offset := writer.null_bitset_size + int(field_idx) * 8
     slot_ptr := transmute(^i64)&writer.buffer[slot_offset]
     slot_ptr^ = i64(value)
@@ -176,7 +176,7 @@ row_writer_write_byte :: proc(writer: ^UnsafeRowWriter, field_idx: u32, value: u
 //
 // Allocator behavior:
 //   This procedure does not allocate dynamic memory.
-row_writer_write_float :: proc(writer: ^UnsafeRowWriter, field_idx: u32, value: f32) {
+row_writer_write_float :: #force_inline proc(writer: ^UnsafeRowWriter, field_idx: u32, value: f32) {
     slot_offset := writer.null_bitset_size + int(field_idx) * 8
     slot_ptr := transmute(^i64)&writer.buffer[slot_offset]
     bits := transmute(u32)value
@@ -192,7 +192,7 @@ row_writer_write_float :: proc(writer: ^UnsafeRowWriter, field_idx: u32, value: 
 //
 // Allocator behavior:
 //   This procedure does not allocate dynamic memory.
-row_writer_write_double :: proc(writer: ^UnsafeRowWriter, field_idx: u32, value: f64) {
+row_writer_write_double :: #force_inline proc(writer: ^UnsafeRowWriter, field_idx: u32, value: f64) {
     slot_offset := writer.null_bitset_size + int(field_idx) * 8
     slot_ptr := transmute(^f64)&writer.buffer[slot_offset]
     slot_ptr^ = value

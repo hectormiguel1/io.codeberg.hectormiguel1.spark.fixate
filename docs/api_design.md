@@ -39,6 +39,8 @@ packet-beta
 
 The recursive schema description passed from Scala during initialization. `FixateSchemaCompiler` builds a tree of these structs in the Panama Arena, walking the Spark `DataType` hierarchy recursively. The Scala `Layouts.FieldDefinitionLayout` Panama struct layout mirrors this exactly, and the Odin side enforces the size with `#assert(size_of(FieldDefinition) == 96)`.
 
+> **`format` bytes for `TimestampType`.** The `format_ptr`/`format_len` bytes are the date/time pattern, but for a `TimestampType` column with a fixed `timezone` metadata they may carry a trailing NUL-delimited `\x00TZ<signed-seconds>` suffix. The native `fixdatetime` parser strips this suffix, parses the leading pattern, and subtracts the offset to produce a UTC instant — so a per-column fixed timezone is conveyed without any struct/FFI layout change. An offset token in the pattern itself (`X`/`XX`/`XXX`) instead carries a per-row offset and takes precedence. The same applies to `FixateAggDef.format_ptr`.
+
 ### 1.2 EngineConfig (64 bytes)
 
 ```mermaid
@@ -81,13 +83,14 @@ this from the `compression` reader option (`gzip` → true, `none` → false) an
 %%{init: {'theme':'dark'}}%%
 packet-beta
     0-3:   "field_idx (i32) — index in pruned schema"
-    4-4:   "type_code (u8) — 0=String 1=Int 2=Long"
-    5-5:   "op (u8) — 0=EQ 1=LT 2=LTE 3=GT 4=GTE"
-    6-7:   "_padding"
-    8-11:  "val_int (i32) — integer filter value"
+    4-4:   "type_code (u8) — 0=String 1=Int 2=Long 5=Decimal 6=Bool 7=Double 8=Float 9=Short 10=Byte 11=Date"
+    5-5:   "op (u8) — 0=EQ 1=LT 2=LTE 3=GT 4=GTE (Bool: EQ only)"
+    6-6:   "precision (u8) — Decimal filters only"
+    7-7:   "scale (u8) — Decimal filters only"
+    8-11:  "val_int (i32) — integer/Date filter value"
     12-15: "_padding"
-    16-23: "val_long (i64) — long filter value"
-    24-31: "val_str_ptr (^u8) — string filter bytes"
+    16-23: "val_long (i64) — long value, OR f64 comparand for Float/Double"
+    24-31: "val_str_ptr (^u8) — String bytes / Date format / Decimal literal"
     32-35: "val_str_len (i32) — string byte count"
     36-39: "src_offset (u32) — byte offset in raw record (original schema)"
     40-43: "src_length (u32) — byte length in raw record (original schema)"
@@ -96,7 +99,9 @@ packet-beta
 
 The `src_offset` / `src_length` fields make each filter self-describing against the **original** schema, so a filter on a column that was pruned from the output blueprint can still locate its bytes in the raw record. The Odin side enforces the size with `#assert(size_of(FilterDefinition) == 48)`.
 
-### 1.4 FixateAggDef (32 bytes, #packed)
+Pushable types: `String`, `Int`, `Long`, `Short`, `Byte`, `Date`, `Float`, `Double`, `Decimal` accept all five ops; `Boolean` accepts `EQ` only. `Short` / `Byte` reuse the integer comparison path (their values fit in `i32`, carried in `val_int`). For `Date` filters, `val_int` carries the epoch-day threshold and the **`val_str` slot is overloaded to carry the column's parse `format`** (empty ⇒ integer epoch-day); `check_date_filter` parses the field with that format and compares as epoch days. For `Float` / `Double`, the **`val_long` slot carries the f64 comparand** (Float compared at f32); `check_double_filter` parses the field with the fast-float kernel. For `Decimal`, `precision`/`scale` (offsets 6/7) plus the **literal string in `val_str`** let `check_decimal_filter` parse field and literal to the same unscaled integer and compare exactly. `Timestamp` and nested-column filters are **not** pushed (they stay in Spark), so they never produce a `FilterDefinition`.
+
+### 1.4 FixateAggDef (48 bytes, #packed)
 
 ```mermaid
 %%{init: {'theme':'dark'}}%%
@@ -109,13 +114,19 @@ packet-beta
     8-11: "src_length (u32) — byte length in raw record"
     12-15:"null_value_len (u32) — per-column null sentinel length (0 = none)"
     16-23:"null_value_ptr (^u8) — per-column null sentinel bytes (nil if none)"
-    24-31:"_padding (u64) — reserved, must be zero"
+    24-27:"format_len (u32) — Date/Timestamp parse-format length (0 = none)"
+    28-31:"_pad0 (u32)"
+    32-39:"format_ptr (^u8) — Date/Timestamp parse-format bytes (nil if none)"
+    40-47:"_padding (u64) — reserved, must be zero"
 ```
 
-`null_value_ptr` / `null_value_len` carry the per-column `null_value` sentinel so a pushed
-aggregate applies the **same null definition as the full-parse path** — see
-[`fixate_set_aggregates`](#fixate_set_aggregates) and the aggregate null-semantics table. The
-Odin side enforces the size with `#assert(size_of(FixateAggDef) == 32)`.
+`null_value_ptr` / `null_value_len` carry the per-column `null_value` sentinel and
+`format_ptr` / `format_len` carry the `DateType` / `TimestampType` parse format, so a pushed
+aggregate applies the **same null definition and date/timestamp parsing as the full-parse path**
+— see [`fixate_set_aggregates`](#fixate_set_aggregates) and the aggregate null-semantics table.
+The struct grew from 32 to 48 bytes when the format fields were added (`format_len`@24,
+`_pad0`@28, `format_ptr`@32, `_padding`@40). The Odin side enforces the size with
+`#assert(size_of(FixateAggDef) == 48)` (and `#assert(offset_of(FixateAggDef, format_ptr) == 32)`).
 
 ### 1.5 Ring Buffer 1 Header
 
@@ -181,16 +192,15 @@ fixate_get_required_memory_size(
     header_blueprint:  ^FieldDefinition,    -- Header schema (nil if none)
     trailer_blueprint: ^FieldDefinition,    -- Trailer schema (nil if none)
     config:            ^EngineConfig,
-    pool_capacity:     i32,                 -- Unused (reserved)
     rb1_size:          int,                 -- Ring Buffer 1 size in bytes
-    rb2_slots:         int,                 -- Output slot count (passed but not used as RB2)
     limit:             i32,                 -- Row limit (-1 = unlimited)
     filter_count:      i32,
-    filters:           ^FilterDefinition    -- nil if filter_count == 0
+    filters:           ^FilterDefinition,   -- nil if filter_count == 0
+    decode_buf_size:   int                  -- Decode buffer (local_buf) size in bytes
 ) -> int
 ```
 
-Memory accounted for (approximate): `EngineInstance`, `RingBuffer1Header + rb1_size`, `rb1_temp_buf (rb1_size)`, `local_buf (1 MB)`, `row_buffer (max_row_size + 64 KB)`, `batch_row_buffer (4 MB)`, `ParseSchedule`, `Filter definitions`, `Col cycles array`, `Trailer pool (if configured)`.
+Memory accounted for (approximate): `EngineInstance`, `RingBuffer1Header + rb1_size`, `local_buf (decode_buf_size)`, `row_buffer (max_row_size + 64 KB)`, `batch_row_buffer (4 MB)`, `ParseSchedule`, `Filter definitions`, `Col cycles array`, `Trailer pool (if configured)`, and the zlib-ng inflate state + window (allocated from the arena via a custom `zalloc`). The vestigial `rb1_temp_buf` (formerly `rb1_size` bytes for staging the wrap-around span) is gone — inflate now reads RB1 in place.
 
 ### `fixate_initialize`
 
@@ -202,19 +212,20 @@ fixate_initialize(
     header_blueprint:  ^FieldDefinition,
     trailer_blueprint: ^FieldDefinition,
     config:            ^EngineConfig,
-    pool_capacity:     i32,
     rb1_size:          int,
-    rb2_slots:         int,
     delimiter:         u8,          -- Record delimiter byte (e.g. '\n')
     arena_ptr:         rawptr,      -- Pre-allocated arena pointer
     arena_size:        int,
     limit:             i32,
     filter_count:      i32,
-    filters:           ^FilterDefinition
+    filters:           ^FilterDefinition,
+    decode_buf_size:   int          -- Decode buffer (local_buf) size in bytes
 ) -> rawptr                         -- Opaque engine handle (nil on failure)
 ```
 
-Sets up Ring Buffer 1, the parse schedule, the batch row buffer, and (if `pre_touch_arena` is set) pre-faults every memory page in the arena. The zlib-ng decompressor is initialized **only when `config.compressed` is `true`**; plaintext input (the default) skips decompressor setup entirely and copies raw bytes through `io_thread_copy_chunk`.
+Sets up Ring Buffer 1, the parse schedule, the batch row buffer, and the `decode_buf_size`-byte decode buffer (`local_buf`), and (if `pre_touch_arena` is set) pre-faults every memory page in the arena. The zlib-ng decompressor is initialized **only when `config.compressed` is `true`**; plaintext input (the default) skips decompressor setup entirely and copies raw bytes through `io_thread_copy_chunk`. The caller passes `decode_buf_size = FixateConstants.DECODE_BUFFER_SIZE` — a **fixed 1 MB**, intentionally small and decoupled from `io_buffer_size` (a larger decode buffer only raised inflate's cache-miss rate; see *§ Decode step* in `docs/design.md`); the same value must be passed to `fixate_get_required_memory_size`.
+
+> The `pool_capacity` and `rb2_slots` parameters that earlier versions threaded through both calls (vestiges of a removed second ring buffer) have been dropped from the ABI.
 
 ### `fixate_destroy`
 
@@ -270,6 +281,17 @@ Return codes:
 | `-1` | Parse error (FailFast triggered) | Throw `SparkException` |
 | `-2` | Stalled — RB1 empty, EOF not yet signaled | Call `fixate_wait_for_data`, retry |
 
+### `fixate_next_row` / `fixate_get_output_buffer_address` (single-row path)
+
+The engine also exports a one-row-at-a-time path, superseded by the batch `fixate_next_rows` on the hot path but still bound by `NativeLibLoader`:
+
+```
+fixate_get_output_buffer_address(engine: rawptr) -> uintptr   -- base of the single-row output buffer (row_buffer)
+fixate_next_row(engine: rawptr, out_size: ^i32) -> rawptr     -- pointer to one emitted UnsafeRow; out_size = size, 0 at EOF, -1 on error
+```
+
+`fixate_next_row` runs the cooperative loop until a single row is ready, writing it into `row_buffer` (whose base `fixate_get_output_buffer_address` returns). The batch `fixate_next_rows` is preferred — it amortizes the downcall and writes into `batch_row_buffer` — so the partition reader does not call the single-row variant.
+
 ### `fixate_wait_for_data`
 
 Blocks on `rb1_sem` until Thread 1 pushes more data or signals EOF. Call after `fixate_next_rows` returns `-2`.
@@ -296,12 +318,14 @@ fixate_get_metrics(engine: rawptr, out: ^MetricsStruct)
 MetricsStruct :: struct {
     rb1_full_stalls_count:    i64,  -- Times Thread 1 waited for RB1 to drain
     rb1_full_stalls_time_ns:  i64,  -- Total nanoseconds Thread 1 waited
-    rb2_full_stalls_count:    i64,  -- Always 0 (no Ring Buffer 2)
-    rb2_full_stalls_time_ns:  i64,  -- Always 0
-    rb2_empty_stalls_count:   i64,  -- Times Odin engine waited for RB1 data
-    rb2_empty_stalls_time_ns: i64,  -- Total nanoseconds Odin engine waited
+    empty_stalls_count:       i64,  -- Times the Odin engine waited for RB1 input
+    empty_stalls_time_ns:     i64,  -- Total nanoseconds the engine input-waited
 }
 ```
+
+The `empty_stalls_*` fields were formerly named `rb2_empty_stalls_*`; they have always measured the parser's input-wait stalls, never a second ring buffer. The always-zero `rb2_full_stalls_*` fields (a vestige of the removed RB2) have been deleted from the struct.
+
+Beyond the stall counters, the engine maintains a running `uncompressed_bytes` total on the `EngineInstance` — the cumulative uncompressed (decompressed, or verbatim for plaintext) bytes produced into `local_buf`, incremented cheaply by inflate's produced bytes per step. It is surfaced per task as the `uncompressed_bytes_read` Spark custom metric (summed in the Spark SQL UI) and, for machine-readable tooling, added at `close()` to a driver-side named `LongAccumulator` (`fixate_uncompressed_bytes`) — DSv2 custom metrics do not appear as task accumulables, so the accumulator is the path benchmarks/tooling actually read.
 
 ### `fixate_get_column_cycles`
 
@@ -319,9 +343,21 @@ Configures aggregate-mode operation. Must be called after `fixate_initialize` an
 fixate_set_aggregates(
     engine:    rawptr,
     agg_count: i32,
-    agg_defs:  rawptr   -- pointer to array of FixateAggDef (32 bytes each, #packed)
+    agg_defs:  rawptr   -- pointer to array of FixateAggDef (48 bytes each, #packed)
 )
 ```
+
+**Supported aggregate × source type.** `COUNT(*)` references no column and is always pushable.
+`COUNT(col)` covers **any leaf type** — `String`, the numerics
+(`Byte`/`Short`/`Int`/`Long`/`Float`/`Double`/`Decimal`), `Date`, `Timestamp`, `Boolean` — because it
+only needs null detection (the native CountCol path counts non-null values without parsing). `MIN` and
+`MAX` cover the numerics plus `Date` (epoch days), `Timestamp` (epoch micros), and `Boolean`
+(`false < true`). `SUM` is **numeric-only** (`Byte`/`Short`/`Int`/`Long` → `Long`, `Float`/`Double` →
+`Double`, `Decimal(p,s)` → `Decimal(min(38, p+10), s)`); Spark disallows SUM on date/timestamp/boolean.
+If any aggregate in the request is unsupported (distinct, GROUP BY, or an unsupported function×type
+pair), the whole aggregation is declined and Spark computes it. The whole aggregation is also declined
+under `mode=DROPMALFORMED` (the accumulator fast-path cannot drop a malformed record), so Spark does the
+full parse + drop + aggregate; FAILFAST and PERMISSIVE push normally.
 
 **Aggregate null semantics** (these mirror the full-parse path exactly, so a pushed aggregate
 produces the same value Spark would compute over the parsed rows):
@@ -350,9 +386,8 @@ The Scala `Layouts` object defines Panama `StructLayout` instances that exactly 
 | `FieldDefinition` | `Layouts.FieldDefinitionLayout` | 96 bytes |
 | `EngineConfig` | `Layouts.EngineConfigLayout` | 64 bytes |
 | `RingBuffer1Header` | `Layouts.RingBuffer1HeaderLayout` | 152 bytes |
-| `RingBuffer2Header` | `Layouts.RingBuffer2HeaderLayout` | 64 bytes (legacy) |
 | `FilterDefinition` | `Layouts.FilterDefinitionLayout` | 48 bytes |
-| `FixateAggDef` | _(serialized inline in Java loop, 32-byte stride)_ | 32 bytes |
+| `FixateAggDef` | _(serialized inline in Java loop, 48-byte stride)_ | 48 bytes |
 
 ---
 

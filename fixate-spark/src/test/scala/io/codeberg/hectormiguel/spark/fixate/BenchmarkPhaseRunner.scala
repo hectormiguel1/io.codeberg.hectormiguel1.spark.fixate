@@ -92,6 +92,7 @@ object BenchmarkPhaseRunner {
       totalFixate += durationSec
       println(f"  Fixate Panama Run $run: $durationSec%.3f seconds")
       listener.printFileProcessingStats()
+      printUncompressedMetric(listener)
     }
     totalFixate / numRuns
   }
@@ -112,6 +113,30 @@ object BenchmarkPhaseRunner {
       println(f"  $label Run $run: $durationSec%.3f seconds")
     }
     totalBase / numRuns
+  }
+
+  /** Reads the total uncompressed bytes processed from the executed scan node's
+    * `uncompressed_bytes_read` SQL metric (summed across tasks by Spark) and prints it
+    * human-readable. Read off the executed plan rather than the listener bus because DSv2
+    * custom metrics are surfaced as SQLMetrics on the scan node, not as task accumulables.
+    */
+  private def printUncompressedMetric(listener: BenchmarkMetricListener): Unit = {
+    listener.getAggregatedMetrics.get("fixate_uncompressed_bytes").foreach { bytes =>
+      println(f"      -> Total uncompressed bytes read     : ${humanReadableBytes(bytes)} ($bytes%,d bytes)")
+    }
+  }
+
+  /** Formats a byte count as a human-readable binary-prefixed string (e.g. "1.21 GiB"). */
+  private def humanReadableBytes(bytes: Long): String = {
+    if (bytes < 1024L) return s"$bytes B"
+    val units = Array("KiB", "MiB", "GiB", "TiB", "PiB")
+    var value = bytes.toDouble / 1024.0
+    var idx = 0
+    while (value >= 1024.0 && idx < units.length - 1) {
+      value /= 1024.0
+      idx += 1
+    }
+    f"$value%.2f ${units(idx)}"
   }
 
   private def waitListenerBus(spark: SparkSession): Unit = {

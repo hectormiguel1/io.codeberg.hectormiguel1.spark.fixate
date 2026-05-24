@@ -4,14 +4,28 @@ all: build
 
 build: build-native build-scala
 
+HOST_ARCH := $(shell uname -m)
+
 build-native:
 	$(MAKE) -C fixate-core all
+	$(MAKE) -C fixate-core libfixate_core_amd64.so
 	$(MAKE) -C fixate-core libfixate_core_arm64.so
 	$(MAKE) -C fixate-core fixate_core.dll
 	$(MAKE) -C fixate-core libfixate_core_darwin_amd64.dylib
 	$(MAKE) -C fixate-core libfixate_core_darwin_arm64.dylib
-	mkdir -p fixate-spark/src/main/resources/natives/linux_x64
-	cp fixate-core/libfixate_core.so fixate-spark/src/main/resources/natives/linux_x64/libfixate_core.so
+	# The host-native `all` output goes to the dir matching THIS machine's arch (x86_64 host
+	# → linux_x64, arm64 host → linux_arm64); the other Linux arch comes from a cross target.
+	@if [ "$(HOST_ARCH)" = "aarch64" ] || [ "$(HOST_ARCH)" = "arm64" ]; then \
+		mkdir -p fixate-spark/src/main/resources/natives/linux_arm64; \
+		cp fixate-core/libfixate_core.so fixate-spark/src/main/resources/natives/linux_arm64/libfixate_core.so; \
+	else \
+		mkdir -p fixate-spark/src/main/resources/natives/linux_x64; \
+		cp fixate-core/libfixate_core.so fixate-spark/src/main/resources/natives/linux_x64/libfixate_core.so; \
+	fi
+	@if [ -f fixate-core/libfixate_core_amd64.so ]; then \
+		mkdir -p fixate-spark/src/main/resources/natives/linux_x64; \
+		cp fixate-core/libfixate_core_amd64.so fixate-spark/src/main/resources/natives/linux_x64/libfixate_core.so; \
+	fi
 	@if [ -f fixate-core/libfixate_core_arm64.so ]; then \
 		mkdir -p fixate-spark/src/main/resources/natives/linux_arm64; \
 		cp fixate-core/libfixate_core_arm64.so fixate-spark/src/main/resources/natives/linux_arm64/libfixate_core.so; \

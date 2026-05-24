@@ -7,6 +7,8 @@ import bp "../blueprint"
 import "../engine"
 import "../writer"
 import ag "../aggregate"
+import dt "../datetime"
+import dec "../decimal"
 
 // Compile-time gate for per-column parse-cycle profiling (rdtsc in the hot loop).
 // Enable with `-define:FIXATE_PROFILE=true`. Off by default: the two rdtsc reads
@@ -74,7 +76,7 @@ parse_next_record_delimited :: proc(engine: ^engine.EngineInstance) -> bool {
     bytes_to_scan := engine.local_write_offset - engine.local_read_offset
     if bytes_to_scan > 0 {
         slice_to_scan := engine.local_buf[engine.local_read_offset : engine.local_write_offset]
-        idx := engine.char_search_fn(raw_data(slice_to_scan), engine.delimiter, len(slice_to_scan))
+        idx := engine.dispatch.char_search(raw_data(slice_to_scan), engine.delimiter, len(slice_to_scan))
         if idx >= 0 {
             delim_pos = engine.local_read_offset + idx
         }
@@ -210,10 +212,10 @@ check_string_filter :: proc(trimmed: []u8, filter: ^bp.FilterDefinition) -> bool
 //
 // Allocator behavior:
 //   This procedure does not allocate dynamic memory.
-check_int_filter :: proc(trimmed: []u8, filter: ^bp.FilterDefinition, zero_as_null: bool) -> bool {
-    val, parse_ok := writer.parse_long_fast(trimmed)
+check_int_filter :: proc(eng: ^engine.EngineInstance, trimmed: []u8, filter: ^bp.FilterDefinition) -> bool {
+    val, parse_ok := eng.dispatch.parse_long(trimmed)
     if !parse_ok do return false
-    if val == 0 && zero_as_null do return false
+    if val == 0 && eng.config.zero_numerics_as_null do return false
     
     #partial switch filter.op {
     case .EqualTo:
@@ -244,10 +246,10 @@ check_int_filter :: proc(trimmed: []u8, filter: ^bp.FilterDefinition, zero_as_nu
 //
 // Allocator behavior:
 //   This procedure does not allocate dynamic memory.
-check_long_filter :: proc(trimmed: []u8, filter: ^bp.FilterDefinition, zero_as_null: bool) -> bool {
-    val, parse_ok := writer.parse_long_fast(trimmed)
+check_long_filter :: proc(eng: ^engine.EngineInstance, trimmed: []u8, filter: ^bp.FilterDefinition) -> bool {
+    val, parse_ok := eng.dispatch.parse_long(trimmed)
     if !parse_ok do return false
-    if val == 0 && zero_as_null do return false
+    if val == 0 && eng.config.zero_numerics_as_null do return false
     
     #partial switch filter.op {
     case .EqualTo:
@@ -291,10 +293,139 @@ check_single_filter :: proc(engine: ^engine.EngineInstance, record: []u8, filter
     #partial switch filter.type_code {
     case .String:
         return check_string_filter(trimmed, filter)
-    case .Int:
-        return check_int_filter(trimmed, filter, engine.config.zero_numerics_as_null)
+    case .Int, .Byte, .Short:
+        // Byte/Short share the i32 comparison path (their values fit in i32).
+        return check_int_filter(engine, trimmed, filter)
     case .Long:
-        return check_long_filter(trimmed, filter, engine.config.zero_numerics_as_null)
+        return check_long_filter(engine, trimmed, filter)
+    case .Double, .Float:
+        return check_double_filter(engine, trimmed, filter)
+    case .Decimal:
+        return check_decimal_filter(engine, trimmed, filter)
+    case .Boolean:
+        return check_bool_filter(trimmed, filter)
+    case .Date:
+        return check_date_filter(engine, trimmed, filter)
+    }
+    return true
+}
+
+// check_double_filter evaluates a comparison predicate on a Float/Double column. The field
+// is parsed with the fast-float kernel; the comparand is carried as the f64 bit pattern in
+// val_long (the Scala side rounds it to f32 for Float columns, and a Float field is likewise
+// narrowed to f32 before comparing so both sides share f32 precision).
+check_double_filter :: proc(eng: ^engine.EngineInstance, trimmed: []u8, filter: ^bp.FilterDefinition) -> bool {
+    val, parse_ok := eng.dispatch.parse_f64(trimmed)
+    if !parse_ok do return false
+    if val == 0 && eng.config.zero_numerics_as_null do return false
+    if filter.type_code == .Float do val = f64(f32(val))
+    target := transmute(f64)filter.val_long
+
+    #partial switch filter.op {
+    case .EqualTo:
+        return val == target
+    case .LessThan:
+        return val < target
+    case .LessThanOrEqual:
+        return val <= target
+    case .GreaterThan:
+        return val > target
+    case .GreaterThanOrEqual:
+        return val >= target
+    }
+    return true
+}
+
+// check_decimal_filter evaluates a comparison predicate on a Decimal column. Both the field
+// and the literal (carried as a string in val_str) are parsed to unscaled integers at the
+// column's precision/scale (and the engine's rounding mode), so comparing the unscaled values
+// is exact and matches the full-parse representation.
+check_decimal_filter :: proc(eng: ^engine.EngineInstance, trimmed: []u8, filter: ^bp.FilterDefinition) -> bool {
+    prec := int(filter.precision)
+    scale := int(filter.scale)
+    rmode := int(eng.config.decimal_rounding_mode)
+
+    field_val, ok1 := dec.parse_decimal_fast(trimmed, prec, scale, rmode)
+    if !ok1 do return false
+    if field_val == 0 && eng.config.zero_numerics_as_null do return false
+
+    if filter.val_str_len <= 0 do return true
+    lit := filter.val_str_ptr[:int(filter.val_str_len)]
+    lit_val, ok2 := dec.parse_decimal_fast(lit, prec, scale, rmode)
+    if !ok2 do return true   // unparseable literal: do not exclude (defensive; should not happen)
+
+    #partial switch filter.op {
+    case .EqualTo:
+        return field_val == lit_val
+    case .LessThan:
+        return field_val < lit_val
+    case .LessThanOrEqual:
+        return field_val <= lit_val
+    case .GreaterThan:
+        return field_val > lit_val
+    case .GreaterThanOrEqual:
+        return field_val >= lit_val
+    }
+    return true
+}
+
+// parse_bool_default interprets a trimmed field as a boolean using the default rules
+// (no per-column true-value): "true" (case-insensitive) or a single T/t/Y/y/1 -> true.
+parse_bool_default :: proc(trimmed: []u8) -> bool {
+    if len(trimmed) == 4 {
+        return (trimmed[0] == 't' || trimmed[0] == 'T') &&
+               (trimmed[1] == 'r' || trimmed[1] == 'R') &&
+               (trimmed[2] == 'u' || trimmed[2] == 'U') &&
+               (trimmed[3] == 'e' || trimmed[3] == 'E')
+    }
+    if len(trimmed) == 1 {
+        c := trimmed[0]
+        return c == 'T' || c == 't' || c == 'Y' || c == 'y' || c == '1'
+    }
+    return false
+}
+
+// check_bool_filter evaluates an equality predicate on a Boolean column. Only EqualTo is
+// pushed for booleans (ordering predicates are not), so other ops pass through.
+check_bool_filter :: proc(trimmed: []u8, filter: ^bp.FilterDefinition) -> bool {
+    is_true := parse_bool_default(trimmed)
+    target := filter.val_int != 0
+    #partial switch filter.op {
+    case .EqualTo:
+        return is_true == target
+    }
+    return true
+}
+
+// check_date_filter evaluates a comparison predicate on a Date column. The column's parse
+// format is carried in val_str (overloaded for date filters; empty => integer epoch-day
+// field), and the threshold is epoch days in val_int.
+check_date_filter :: proc(eng: ^engine.EngineInstance, trimmed: []u8, filter: ^bp.FilterDefinition) -> bool {
+    days: i32
+    ok: bool
+    if filter.val_str_len > 0 {
+        days, ok = dt.parse_date(trimmed, filter.val_str_ptr[:filter.val_str_len])
+    } else {
+        v, pok := eng.dispatch.parse_long(trimmed)
+        days, ok = i32(v), pok
+    }
+    if !ok do return false
+    // FIX-011: match the full-parse null rule (field_parsers_flat.odin) — when
+    // zero_numerics_as_null is set, an epoch-day-0 Date is null, and a null field
+    // fails the filter (parity with the is_field_null path in check_single_filter).
+    if days == 0 && eng.config.zero_numerics_as_null do return false
+
+    #partial switch filter.op {
+    case .EqualTo:
+        return days == filter.val_int
+    case .LessThan:
+        return days < filter.val_int
+    case .LessThanOrEqual:
+        return days <= filter.val_int
+    case .GreaterThan:
+        return days > filter.val_int
+    case .GreaterThanOrEqual:
+        return days >= filter.val_int
     }
     return true
 }
@@ -434,25 +565,35 @@ parse_normal_record :: proc(engine: ^engine.EngineInstance, record: []u8) {
 // Allocator behavior:
 //   This procedure does not allocate dynamic memory; it copies into the preallocated pool.
 buffer_pending_record :: proc(engine: ^engine.EngineInstance, record: []u8, T: int) {
+    // FIX-005: a record longer than the fixed pool slot cannot be buffered without
+    // truncation (which would later be parsed as if complete). Route it to the
+    // malformed path instead of silently copying min(len, slot_cap) bytes.
     if engine.pending_count < T {
         idx := engine.pending_count
-        len_to_copy := min(len(record), len(engine.pending_raw_pool[idx]))
-        mem.copy(raw_data(engine.pending_raw_pool[idx]), raw_data(record), len_to_copy)
-        engine.pending_raw_lens[idx] = len_to_copy
+        if len(record) > len(engine.pending_raw_pool[idx]) {
+            handle_malformed_record(engine, record)
+            return
+        }
+        mem.copy(raw_data(engine.pending_raw_pool[idx]), raw_data(record), len(record))
+        engine.pending_raw_lens[idx] = len(record)
         engine.pending_count += 1
     } else {
+        idx := T - 1
+        if len(record) > len(engine.pending_raw_pool[idx]) {
+            handle_malformed_record(engine, record)
+            return
+        }
+
         oldest := engine.pending_raw_pool[0][:engine.pending_raw_lens[0]]
         parse_normal_record(engine, oldest)
-        
+
         for i in 0..<T - 1 {
             mem.copy(raw_data(engine.pending_raw_pool[i]), raw_data(engine.pending_raw_pool[i + 1]), engine.pending_raw_lens[i + 1])
             engine.pending_raw_lens[i] = engine.pending_raw_lens[i + 1]
         }
-        
-        idx := T - 1
-        len_to_copy := min(len(record), len(engine.pending_raw_pool[idx]))
-        mem.copy(raw_data(engine.pending_raw_pool[idx]), raw_data(record), len_to_copy)
-        engine.pending_raw_lens[idx] = len_to_copy
+
+        mem.copy(raw_data(engine.pending_raw_pool[idx]), raw_data(record), len(record))
+        engine.pending_raw_lens[idx] = len(record)
     }
 }
 

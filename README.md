@@ -1,5 +1,13 @@
 # Fixate — High-Performance Fixed-Width Spark Reader
 
+[![build](https://codeberg.org/hectormiguel1/io.codeberg.hectormiguel1.spark.fixate/actions/workflows/build.yaml/badge.svg)](https://codeberg.org/hectormiguel1/io.codeberg.hectormiguel1.spark.fixate/actions)
+[![tests](https://img.shields.io/badge/tests-165%20passing-brightgreen)](#testing)
+[![license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+[![Java](https://img.shields.io/badge/Java-21-orange)](#build-instructions)
+[![Scala](https://img.shields.io/badge/Scala-2.13-red)](https://www.scala-lang.org/)
+[![native](https://img.shields.io/badge/native-Odin-1e3a5f)](https://odin-lang.org/)
+[![last commit](https://img.shields.io/gitea/last-commit/hectormiguel1/io.codeberg.hectormiguel1.spark.fixate?gitea_url=https%3A%2F%2Fcodeberg.org&label=last%20commit)](https://codeberg.org/hectormiguel1/io.codeberg.hectormiguel1.spark.fixate)
+
 Fixate is an Apache Spark **DataSource V2** connector that reads fixed-width (and newline-delimited) files at near-bare-metal throughput. All decompression and record parsing runs inside a native **Odin** shared library. Parsed rows are serialized directly into Spark's binary **UnsafeRow** format in off-heap memory and handed back via Java **Project Panama** with zero copy.
 
 ---
@@ -34,9 +42,9 @@ flowchart TD
     BGReader["FixateBackgroundReader\nScala daemon thread\nreads io_buffer_size chunks"]:::green
     RB1["Ring Buffer 1\noff-heap raw input bytes\n(plaintext or gzip)\nPanama Arena"]:::blue
     NativeEngine["Native Odin Engine\nruns on Spark task thread\nvia fixate_next_rows downcall"]:::orange
-    ZLIB["zlib-ng (if compression=gzip)\nstatically linked\nauto GZIP/zlib detection\nelse verbatim copy"]:::orange
-    SIMD["SIMD Delimiter Scanner\nAVX2 → SSE2 → scalar\nchosen at init"]:::orange
-    Parser["Field Parser\nzero-trim int/long\ndecimal i64/i128 fast path\nUnsafeRow serialization"]:::orange
+    ZLIB["zlib-ng (if compression=gzip)\nstatically linked, built with AVX-512\nauto GZIP/zlib detection\nelse verbatim copy"]:::orange
+    SIMD["SIMD Delimiter Scanner\nAVX-512 (64B) → AVX2 (32B) → SSE2 (16B) → scalar\nchosen at init by CPUID"]:::orange
+    Parser["Field Parser\nSWAR int/long + fast-float\ndecimal i64/i128 fast path\nUnsafeRow serialization"]:::orange
     BatchBuf["4 MB Batch Row Buffer\noff-heap UnsafeRow bytes"]:::blue
     SparkTask["Spark Task Thread\nFixatePartitionReader.next()\nreusableRow.pointTo — zero copy"]:::green
     Catalyst["Catalyst Execution Engine\nWhole-Stage Code Generation"]:::green
@@ -60,10 +68,15 @@ flowchart TD
 
 - **Single off-heap arena.** The entire memory footprint for one partition reader — the ring buffer, decompressor scratch, row buffers, blueprint trees, and filter tables — lives in one Panama `Arena.allocate(size, 64)` call. The native engine never calls `malloc`/`free` during parsing.
 - **Batch pull API.** The Spark task thread calls `fixate_next_rows(engine, 2048, ptrArray, sizeArray)` and receives up to `MAX_BATCH_SIZE` (2048) UnsafeRow pointers per downcall. The downcall is annotated `Linker.Option.isTrivial()` — no GC safepoint transition, no stop-the-world overhead.
-- **SIMD delimiter scanning.** The Odin engine selects AVX2 (32-byte vectors) or SSE2 (16-byte vectors) at initialization based on CPU feature flags, with a scalar fallback for tail bytes.
-- **Zero-trim numeric parsing.** Integer and long parsers skip leading spaces and accumulate digits in one pass, avoiding an explicit whitespace-strip phase for well-formed numeric fields.
-- **zlib-ng decompression.** Statically linked. Initialized with `windowBits = 47` (= 15 + 32) for automatic GZIP/zlib/deflate header detection. **Only initialized when the input is gzip** (`compression=gzip`).
+- **SIMD delimiter scanning.** At initialization the Odin engine resolves the fastest byte-search routine for the host CPU by CPUID: AVX-512 (64B) → AVX2 (32B) → SSE2 (16B) → scalar. The AVX-512 path (`simd.u8x64` compare with a 64-bit lane mask) is chosen only when `avx512f` + `avx512bw` + `avx512vl` are all present at runtime (`avx512vl` is required because the 64-lane compare legalizes through 256-bit masked compares); otherwise it falls back to AVX2 → SSE2 → scalar. Selection is purely runtime — the shared library still builds for baseline x86-64 and only executes the AVX-512 instructions on capable CPUs. A scalar tail handles the remaining bytes.
+- **Kernel dispatch table.** The byte-scan and numeric-parse kernels (`char_search`, `parse_long`, `parse_f64`, `parse_decimal`) are resolved once at engine init by CPUID and bundled into a single `Dispatch` struct on the `EngineInstance` (populated in `fixate_initialize`). The per-field hot loops call straight through `eng.dispatch.<kernel>` — no per-call CPU-feature query or type-keyed re-selection — so a faster kernel can be slotted in behind the pointer without touching the loops. (This replaced the old single `char_search_fn` field.)
+- **SWAR integer parsing.** `parse_long_fast` parses **8 ASCII digits per 64-bit word** — mask the low nibble and fold adjacent digit groups with three multiply/shift steps, after `swar_all_digits` validates the word is all digits (little-endian gated; a non-digit word falls back to the scalar loop). It also takes a width-aware fast path: ≤18-digit inputs skip the per-digit overflow-guard divide (10^18 − 1 cannot overflow i64), keeping the precise guard only for 19+ digit inputs.
+- **Fast-float kernel.** `parse_f64_fast` takes the Clinger fast path: accumulate the significant digits into a u64 mantissa and divide by 10^scale via an exact `POW10_F64` table when digits ≤ 15 and scale ≤ 22 (both operands are exact in f64, so the single division is correctly rounded and bit-identical to `strconv.parse_f64`). Exponent form, too many digits, or any junk byte falls back to `strconv.parse_f64`. It is the default behind `eng.dispatch.parse_f64`.
+- **Bulk ptr/size array read.** Per batch refill, `FixatePartitionReader.next()` bulk-copies the engine's off-heap row pointer/size arrays into reused JVM `long[]`/`int[]` once (`MemorySegment.copy`). The per-row hot path then indexes the plain Java arrays instead of issuing a `MemorySegment.get` per row, removing the per-row Panama scope/bounds checks while the emitted `UnsafeRow` stays a zero-copy view into native memory.
+- **zlib-ng decompression.** Statically linked, compiled with AVX-512. zlib-ng runtime-dispatches AVX-512 variants relevant to the inflate/decompression path on capable CPUs — `inflate_fast_avx512`, `chunkmemset_safe_avx512`, and `crc32_vpclmulqdq_avx512` (gzip's CRC32 over decompressed bytes), plus `adler32_avx512` for zlib streams — gated by its own CPUID dispatch (nothing needs enabling). Initialized with `windowBits = 47` (= 15 + 32) for automatic GZIP/zlib/deflate header detection. **Only initialized when the input is gzip** (`compression=gzip`).
 - **Plaintext fast path.** The default `compression=none` reads uncompressed input: bytes drained from Ring Buffer 1 are copied verbatim into the decode buffer (`io_thread_copy_chunk`) with no inflate step, and the decompressor is never set up.
+- **Zero-copy inflate feed (no copy amplification).** `io_thread_setup_stream_inputs` (`fixate-core/src/parser/io_thread.odin`) hands zlib-ng a direct pointer into Ring Buffer 1's contiguous span up to the ring boundary — it never stages the unread bytes through a temporary buffer. When the unread span wraps the ring, the wrapped tail is consumed on the next call once the read index wraps to `0`. (The old path copied the *entire* unread RB1 span — up to `rb1_size` — into a `rb1_temp_buf` on every inflate step, while inflate only consumed enough input to fill its output buffer; that produced a hundreds-fold memcpy amplification that scaled with `rb1_size`. The `rb1_temp_buf` allocation has been removed entirely.) This change dropped a full-parse pass on a 12 × 1.2 GB gzip benchmark from ~410–440 s to ~138 s (~3×), and a `perf` profile showed libc `memcpy` fall from 44.3% to 0.3% of CPU — the workload is now genuinely parse-bound (~50% parsing, ~12% JVM, ~1% inflate).
+- **Small fixed decode buffer.** The native decode/inflate-output buffer (`local_buf`) is a **fixed 1 MB** (`FixateConstants.DECODE_BUFFER_SIZE`), deliberately decoupled from `io_buffer_size` (the disk-read chunk) — the two are independent concerns. The value is still threaded to the native engine as the `decode_buf_size` parameter on `fixate_initialize` / `fixate_get_required_memory_size`. A `perf` profile showed inflate's CPU share rising *monotonically* with this buffer (≈3.5% at 1 MB → 4.4% at 4 MB → 5.5% at 16 MB): a larger buffer spills L2 and makes inflate's sequential output writes miss cache, while the parser saw no i-cache benefit from running longer between refills. So smaller is better, floored only by the need to comfortably exceed one record (~KB).
 
 ---
 
@@ -164,18 +177,17 @@ sequenceDiagram
 %%{init: {'theme':'dark'}}%%
 block-beta
     columns 3
-    block:engine["EngineInstance\n+ EngineConfig copy"]:1
-    block:blueprint["FieldDefinition tree\n(blueprint)"] :1
-    block:rb1hdr["RB1 Control Header\n(capacity/write_ptr/read_ptr/eof/stalls)"]:1
-    block:rb1data["Ring Buffer 1 Data\nrb1_size bytes\n(compressed input)"] :1
-    block:rb1tmp["RB1 Temp Buffer\nrb1_size bytes\n(wrap-around contiguous read)"]:1
-    block:localbuf["Local Decomp Buffer\n1 MB"]:1
-    block:rowbuf["Row Buffer\nmax_row_size + 64 KB\n(single-row scratch)"]:1
-    block:batchbuf["Batch Row Buffer\n4 MB\n(UnsafeRow bytes)"]:1
-    block:sched["ParseSchedule\nflat instruction array"]:1
-    block:filter["Filter Definitions\n(if pushed)"]:1
-    block:trailer["Trailer Pool\n(if skip_trailer_lines > 0)"]:1
-    block:cycles["Col Cycles Array\nu64 × field_count"]:1
+    engine["EngineInstance\n+ EngineConfig copy"]:1
+    blueprint["FieldDefinition tree\n(blueprint)"]:1
+    rb1hdr["RB1 Control Header\n(capacity/write_ptr/read_ptr/eof/stalls)"]:1
+    rb1data["Ring Buffer 1 Data\nrb1_size bytes\n(compressed input)"]:1
+    localbuf["Local Decode Buffer\n1 MB (fixed)"]:1
+    rowbuf["Row Buffer\nmax_row_size + 64 KB\n(single-row scratch)"]:1
+    batchbuf["Batch Row Buffer\n4 MB\n(UnsafeRow bytes)"]:1
+    sched["ParseSchedule\nflat instruction array"]:1
+    filter["Filter Definitions\n(if pushed)"]:1
+    trailer["Trailer Pool\n(if skip_trailer_lines > 0)"]:1
+    cycles["Col Cycles Array\nu64 × field_count"]:1
 ```
 
 ### Ring Buffer 1 header (cache-line padded)
@@ -232,7 +244,7 @@ classDiagram
     class FixateScan:::green {
         +readSchema() pruned or agg partial
         +toBatch() FixateBatch
-        +supportedCustomMetrics() 9 metrics
+        +supportedCustomMetrics() custom metrics
     }
 
     class FixateBatch:::green {
@@ -297,17 +309,26 @@ classDiagram
 | `ArrayType` | 4 | UnsafeArrayData bytes | Fixed element count; `array_count` metadata required |
 | `DecimalType(p,s)` | 5 | p ≤ 18: inline `i64`; p > 18: BigInteger bytes (var-len) | See decimal fast-path below |
 | `BooleanType` | 6 | inline `i32` (0 or 1) | Custom `true_value` via field metadata |
-| `DoubleType` | 7 | inline `f64` | `strconv.parse_f64` |
-| `FloatType` | 8 | inline `f32` | `strconv.parse_f64`, cast to f32 |
+| `DoubleType` | 7 | inline `f64` | `parse_f64_fast` (Clinger fast path; falls back to `strconv.parse_f64`) |
+| `FloatType` | 8 | inline `f32` | `parse_f64_fast`, cast to f32 |
 | `ShortType` | 9 | inline `i16` | Bounds-checked integer |
 | `ByteType` | 10 | inline `u8` | Bounds-checked integer |
-| `DateType` | 11 | inline `i32` (epoch-days) | Parsed via `format` metadata (`yyyy-MM-dd`, `yyyyMMdd`, `MM/dd/yyyy`); falls back to integer epoch-days when no format is given |
-| `TimestampType` | 12 | inline `i64` (epoch-µs) | Parsed via `format` metadata (`yyyy-MM-dd HH:mm:ss[.SSS]`, ISO-8601 `'T'` variant); falls back to integer epoch-micros when no format is given |
+| `DateType` | 11 | inline `i32` (epoch-days) | Parsed via a general `format` pattern (see *Date & timestamp parsing*); falls back to integer epoch-days when no format is given |
+| `TimestampType` | 12 | inline `i64` (epoch-µs) | Parsed via a general `format` pattern, optionally tz-aware (offset token in the value or `timezone` metadata; default UTC); falls back to integer epoch-micros when no format is given |
 
 **Boolean parsing rules.** A field is `true` if (after whitespace trimming):
 - The trimmed value exactly matches the string in schema metadata key `true_value`.
 - Or it is `true` / `TRUE` (case-insensitive, 4 characters).
 - Or it is one of the single characters `T`, `t`, `Y`, `y`, or `1`.
+
+### Date & timestamp parsing
+
+`DateType` / `TimestampType` are parsed by a general pattern interpreter (native `fixdatetime`) driven by the column's `format` metadata — **any well-formed fixed-width pattern works**, not a fixed allow-list:
+
+- **Date/time tokens:** `yyyy`/`uuuu` (4-digit year), `yy`/`uu` (2-digit → `20yy`), `MM`/`M`, `dd`/`d`, `HH`/`H`, `mm`/`m`, `ss`/`s`, `SSS…` (fractional seconds). Any other character is a literal that must match (`-`, `/`, `:`, ` `, `.`), and `'…'` quotes a literal section (e.g. the `'T'` in `yyyy-MM-dd'T'HH:mm:ss`). Examples: `yyyyMMdd`, `yyyyMM` (day ⇒ 1), `uuuuMMdd`, `dd-MM-yyyy`, `yyyyMMddHHmmss`.
+- **Calendar validation:** months and per-month day counts are validated with correct leap-year rules — `2023-02-29` (non-leap) and `2021-04-31` are rejected (null in `PERMISSIVE`, error in `FAILFAST`).
+- **Timezone (Timestamp only).** The instant is resolved as: (1) an **offset token** in the value — `X` (`+05`/`Z`), `XX` (`+0530`), `XXX` (`+05:30`) — read per row (DST-correct); else (2) the column's **`timezone` metadata** (a fixed offset); else (3) **UTC**. `DateType` is timezone-independent.
+- **No format** ⇒ the field is read as an integer epoch value (epoch-days for Date, epoch-micros for Timestamp).
 
 ---
 
@@ -325,7 +346,8 @@ Fixate **requires** an explicit schema. `FixateDataSource.inferSchema` always th
 | `element_length` | `Long` | Byte length of each array element. Required for arrays. |
 | `true_value` | `String` | Custom string that evaluates to `true` for `BooleanType` fields. |
 | `null_value` | `String` | Per-column null sentinel. When the trimmed field exactly matches this string, the column is null. Applies to any leaf field type. |
-| `format` | `String` | Date/timestamp parse pattern for `DateType` / `TimestampType` (see Supported Types). When absent, the field is parsed as an integer epoch value. |
+| `format` | `String` | Date/timestamp parse pattern for `DateType` / `TimestampType` (see *Date & timestamp parsing*). When absent, the field is parsed as an integer epoch value. |
+| `timezone` | `String` | For `TimestampType`: the zone a value's wall-clock is in when the `format` carries no offset token. Fixed offsets only (`UTC`, `Z`, `+05:30`, `-06:00`, `GMT-6`). Absent ⇒ UTC. DST-bearing IANA zones (e.g. `America/Chicago`) are rejected — use an offset token in `format` for per-row DST correctness. |
 
 ### Example
 
@@ -373,8 +395,8 @@ flowchart TD
     Prune["pruneColumns()\nOnly requested columns\ncompiled into blueprint"]:::green
     LimitQ{"LIMIT\npushed?"}:::green
     Limit["pushLimit(n)\nEngine stops after n records\nSpark re-checks as safety net"]:::green
-    FilterQ{"Filter on top-level\nString / Int / Long?"}:::green
-    Filter["pushFilters()\nEqualTo, LessThan, LessThanOrEqual\nGreaterThan, GreaterThanOrEqual\npassed to native FilterDefinition"]:::green
+    FilterQ{"Filter on top-level\nString / Int / Long / Short / Byte / Date / Float / Double / Decimal\n(all 5 ops) or Boolean (= only)?"}:::green
+    Filter["pushFilters()\nEqualTo + LessThan/LTE/GT/GTE\n(Boolean: = only)\npassed to native FilterDefinition\nTimestamp / nested → Spark"]:::green
     FilterFB["Unsupported filters\nreturned to Spark"]:::green
     AggQ{"Global aggregate\nno GROUP BY?"}:::green
     Agg["pushAggregation()\nCOUNT★, COUNT(col), SUM, MIN, MAX\nApplies any pushed filters, then accumulates\none partial row/partition; Spark merges"]:::green
@@ -392,8 +414,8 @@ flowchart TD
     FilterQ -->|unsupported| FilterFB
     Filter --> AggQ
     FilterFB --> AggQ
-    AggQ -->|"accepted\n(COUNT/SUM/MIN/MAX)"| Agg
-    AggQ -->|"declined\n(GROUP BY or unsupported func)"| AggFB
+    AggQ -->|"accepted\n(COUNT★/COUNT(col)/SUM/MIN/MAX\nover supported types)"| Agg
+    AggQ -->|"declined\n(GROUP BY or unsupported func/type)"| AggFB
     Agg --> Scan
     AggFB --> Scan
 
@@ -406,8 +428,39 @@ flowchart TD
 |---|---|
 | `SupportsPushDownRequiredColumns` | Only columns referenced by the query are compiled into the native blueprint and parsed. |
 | `SupportsPushDownLimit` | The limit value is forwarded to the native engine. `pushLimit` returns `false` so Spark re-enforces the limit as a safety net. |
-| `SupportsPushDownFilters` | `EqualTo`, `LessThan`, `LessThanOrEqual`, `GreaterThan`, `GreaterThanOrEqual` on top-level `StringType`, `IntegerType`, and `LongType` columns. All other predicates are returned to Spark for post-scan evaluation. |
-| `SupportsPushDownAggregates` | Global COUNT(\*), COUNT(col), SUM, MIN, MAX with no GROUP BY. Aggregate pushdown **composes with filter pushdown** — the native accumulator path applies any pushed filters before accumulating, so only matching rows are counted/summed. Each partition emits one partial-aggregate row; Spark performs the final merge. `supportCompletePushDown` returns `false`. |
+| `SupportsPushDownFilters` | `EqualTo`, `LessThan`, `LessThanOrEqual`, `GreaterThan`, `GreaterThanOrEqual` on top-level `StringType`, `IntegerType`, `LongType`, `ShortType`, `ByteType`, `DateType`, `FloatType`, `DoubleType`, and `DecimalType` columns; `EqualTo` only on `BooleanType`. Predicates on `TimestampType` or nested columns (and any literal that fails to coerce) are returned to Spark for post-scan evaluation. |
+| `SupportsPushDownAggregates` | Global COUNT(\*), COUNT(col), SUM, MIN, MAX with no GROUP BY. Aggregate pushdown **composes with filter pushdown** — the native accumulator path applies any pushed filters before accumulating, so only matching rows are counted/summed. Each partition emits one partial-aggregate row; Spark performs the final merge. `supportCompletePushDown` returns `false`. **Declined under `mode=DROPMALFORMED`** — the accumulator fast-path treats a malformed field as null and never drops a record, so it cannot reproduce DROPMALFORMED's row-drop; Spark does the full parse + drop + aggregate instead (FAILFAST/PERMISSIVE push normally). |
+
+### Filter-pushdown type coverage
+
+A filter on a top-level column is pushed to the native engine only for the types below; the byte position is resolved against the **original** schema, so a filter on a column pruned from the output still locates its bytes. Date filters carry the column's `format` (epoch-day comparison); a Date column with no `format` compares as integer epoch days. Everything else falls back to post-scan evaluation in Spark.
+
+| Spark column type | `=` (EqualTo) | `<` / `<=` / `>` / `>=` (ordering) | Notes |
+|---|:---:|:---:|---|
+| `StringType` | ✅ | ✅ | byte-wise comparison |
+| `IntegerType` | ✅ | ✅ | |
+| `LongType` | ✅ | ✅ | |
+| `ShortType` | ✅ | ✅ | shares the native integer path |
+| `ByteType` | ✅ | ✅ | shares the native integer path |
+| `DateType` | ✅ | ✅ | format-aware; compared as epoch days |
+| `BooleanType` | ✅ | ❌ | equality only (no ordering predicates) |
+| `FloatType` / `DoubleType` | ✅ | ✅ | parsed via the fast-float kernel; compared at the column's precision (Float at f32) |
+| `DecimalType(p,s)` | ✅ | ✅ | field and literal parsed to the same unscaled `p`/`s` and compared exactly |
+| `TimestampType` | ❌ | ❌ | **not pushed** → post-scan in Spark (literal timezone-parity needs verification) |
+| nested `StructType` / `ArrayType` | ❌ | ❌ | only top-level columns are pushable |
+
+### Aggregate-pushdown type coverage
+
+Pushed aggregates are global only (no GROUP BY). `COUNT(*)` works regardless of column type. Date/Timestamp MIN/MAX compare as epoch days / epoch micros; Boolean compares as `false < true`. `SUM` stays numeric-only (Spark disallows SUM on date/timestamp/boolean).
+
+| Aggregate | Supported source types |
+|---|---|
+| `COUNT(*)` | any (no column referenced) |
+| `COUNT(col)` | `String` + numeric (`Byte`/`Short`/`Int`/`Long`/`Float`/`Double`/`Decimal`) + `Date` + `Timestamp` + `Boolean` (any leaf type — `COUNT(col)` only needs null detection) |
+| `MIN` / `MAX` | numeric (`Byte`/`Short`/`Int`/`Long`/`Float`/`Double`/`Decimal`) + `Date` (epoch days) + `Timestamp` (epoch micros) + `Boolean` (`false < true`) |
+| `SUM` | numeric only: `Byte`/`Short`/`Int`/`Long` → `Long`; `Float`/`Double` → `Double`; `Decimal(p,s)` → `Decimal(min(38, p+10), s)` |
+
+If any aggregate in the query references an unsupported function (e.g. distinct), or a type not listed for that aggregate, the **entire** aggregation is declined and Spark performs it.
 
 ---
 
@@ -435,18 +488,17 @@ All option names support both snake_case (canonical) and camelCase (legacy, depr
 | `data_indicator` | `D` | First byte identifying a data record. |
 | `record_type_column` | `record_type` | Schema column used to route header/trailer/data records. |
 | `rb1_size` | `1048576` (1 MB) | Ring Buffer 1 size in bytes. Increase to 2–8 MB when I/O is faster than decompression. |
-| `rb2_slots` | `1024` | Legacy slot parameter (passed to native but not used as a second ring buffer). |
-| `io_buffer_size` | `4194304` (4 MB) | JVM-side Hadoop read buffer size in bytes. |
+| `io_buffer_size` | `4194304` (4 MB) | JVM-side Hadoop read buffer size in bytes (the disk-read chunk). Independent of the native decode buffer, which is a fixed 1 MB. |
 
 ### Pipeline tuning using Spark UI metrics
 
-Nine custom metrics are exposed per partition in the Spark UI:
+Custom metrics are exposed per partition in the Spark UI:
 
 | Metric | High value indicates |
 |---|---|
 | `rb1_full_stalls_count` / `rb1_full_stalls_time_ms` | Odin cannot consume compressed data fast enough; increase `rb1_size` or simplify the schema. |
-| `rb2_empty_stalls_count` / `rb2_empty_stalls_time_ms` | Hadoop I/O is the bottleneck; increase `io_buffer_size` or `rb1_size`. |
-| `rb2_full_stalls_count` / `rb2_full_stalls_time_ms` | Legacy metric; currently always 0. |
+| `empty_stalls_count` / `empty_stalls_time_ms` | The parser is starved for input (Hadoop I/O is the bottleneck); increase `io_buffer_size` or `rb1_size`. (These measure the parser's input-wait stalls — they always have, despite the former `rb2_`-prefixed names; there is no second ring buffer.) |
+| `uncompressed_bytes_read` | Total uncompressed (decompressed, or verbatim for plaintext) bytes processed by the task, summed in the Spark SQL UI. A cheap running counter incremented by inflate's produced bytes per step. The same total is also published to a driver-side named `LongAccumulator` (`fixate_uncompressed_bytes`) for machine-readable tooling, since DSv2 custom metrics are not exposed as task accumulables. |
 
 For best CPU utilization, set `spark.task.cpus = 2` so the Scala I/O daemon and the Spark task thread do not compete for a single core.
 
@@ -604,9 +656,32 @@ make benchmark BENCHMARK_SIZE=0.5 BENCHMARK_FILES=5 BENCHMARK_BASELINE=true
 
 `make benchmark` wires `BENCHMARK_BASELINE` to `-Dbenchmark.run.baseline`. To enable Baseline 2 (or other system properties), pass them via `MAVEN_OPTS` / the `exec:java` invocation directly.
 
-### Honest finding
+### Latest measured results (Fixate native, flat layout)
 
-Baseline 2 is roughly **1.5× faster than the naive substring baseline** — the JVM-side parser optimizations are real. Against Baseline 2, Fixate still runs about **1.7–2.5× faster on full-work phases** (full scan, projection, filter that produces rows) and **far higher on the pushdown phases** (column pruning, `COUNT(*)`, selective predicates, aggregates), where a row-producing JVM parser cannot avoid materializing work that Fixate skips in the native engine.
+24 files × 0.1 GB compressed (**2.40 GB on disk**, **81.17 GiB uncompressed**), flat layout — now **140 columns** that exercise *every* flat parse path (var-len String, all inline numerics, small-decimal i64 **and** large-decimal i128/BigInteger, format-driven and integer-epoch Date/Timestamp). 3 runs each, 24-core box:
+
+| Phase | Query | Fixate (s) |
+|---|---|---:|
+| 1 | Full schema scan — all 140 columns | **24.82** |
+| 2 | Column pruning — 11 columns | 2.06 |
+| 3 | `LIMIT 100000` | 1.21 |
+| 4 | Predicate pushdown — `str_1 = 'strval_3'` (~10% selective) | 3.84 |
+| 5 | `COUNT(*)` | 0.85 |
+| 6 | `SUM` over 7 numeric columns | 1.10 |
+| 7 | Projection + predicate — 4 cols, `int_1 < 500000` | 1.01 |
+| 8 | Filter + `SUM(int_2)` where `int_1 < 500000` | 0.87 |
+| 9 | Selective predicate — `int_1 < 500000` | 7.35 |
+| 10 | Filter on a pruned column | 1.00 |
+
+Phase 1 parses the full 140-column record at **~3.3 GiB/s uncompressed** per the single-pass parse. The pushdown phases (2, 3, 5–8, 10) finish in ~1–2 s because the native engine skips the work a row-producing parser cannot avoid.
+
+### Honest finding (vs JVM baselines)
+
+From a prior baseline run: Baseline 2 is roughly **1.5× faster than the naive substring baseline** — the JVM-side parser optimizations are real. Against Baseline 2, Fixate still runs about **1.7–2.5× faster on full-work phases** (full scan, projection, filter that produces rows) and **far higher on the pushdown phases** (column pruning, `COUNT(*)`, selective predicates, aggregates), where a row-producing JVM parser cannot avoid materializing work that Fixate skips in the native engine.
+
+### Decompression copy-amplification fix
+
+Eliminating the per-step copy of the entire unread Ring-Buffer-1 span into a temp buffer (see *Zero-copy inflate feed* above) was the largest single performance win to date. On a 12 × 1.2 GB gzip dataset, a full-parse pass dropped from **~410–440 s to ~138 s (~3×)**, and a `perf` profile showed libc `memcpy` fall from **44.3% to 0.3%** of CPU. The workload is now genuinely **parse-bound** (~50% parsing, ~12% JVM, ~1% inflate), so further gains come from the field-parsing kernels rather than the I/O path.
 
 ### Benchmark system properties
 
@@ -616,7 +691,7 @@ Baseline 2 is roughly **1.5× faster than the naive substring baseline** — the
 | `benchmark.num.files` | `5` | Number of benchmark files to generate / read. |
 | `benchmark.run.baseline` | `true` | Run Baseline 1 (naive substring `.map`). |
 | `benchmark.run.baseline2` | `false` | Run Baseline 2 (optimized hand-rolled JVM parser). |
-| `benchmark.layout` | `nested` | Record shape: `flat` (110 scalar columns, record length 1151) or `nested` (110 scalar + 30 struct/array columns, record length 1391). |
+| `benchmark.layout` | `nested` | Record shape: `flat` (140 scalar columns, record length 1711) or `nested` (140 scalar + 30 struct/array columns, record length 1951). The flat layout covers every flat parse path (incl. large-decimal i128/BigInteger and integer-epoch Date/Timestamp). |
 | `benchmark.phases` | `1,2,3,4,5,6,7,8,9,10` | Comma-separated list of phases to run. |
 
 ### Benchmark phases
@@ -626,7 +701,7 @@ Baseline 2 is roughly **1.5× faster than the naive substring baseline** — the
 | 1 | Full schema scan — all columns parsed. |
 | 2 | Column-pruned scan — 11 columns selected. |
 | 3 | `LIMIT 100000` query. |
-| 4 | Predicate pushdown — `str_1 = 'str_val'`. |
+| 4 | Predicate pushdown — `str_1 = 'strval_3'` (~10% selective). |
 | 5 | `COUNT(*)` aggregate — no columns parsed, pure row-iteration cost. |
 | 6 | `SUM` aggregate over 7 numeric columns (`int_1`, `int_2`, `int_3`, `long_1`, `long_2`, `dec_1`, `dec_2`). |
 | 7 | Projection + predicate — `select(str_1, str_2, int_1, int_2).filter(int_1 < 500000)`. |
@@ -640,8 +715,8 @@ Benchmark data files are stored under `benchmark_data/<layout>/benchmark_N.gz` a
 
 ## Known Limitations
 
-- **`DateType` / `TimestampType` use a fixed set of format patterns.** Parsing is driven by the `format` field metadata; only the patterns listed in the Supported Types section are recognized. With no `format`, the field is parsed as an integer epoch value (epoch-days for Date, epoch-micros for Timestamp). Time-zone offsets in the input are not parsed.
-- **Filter pushdown is limited to top-level scalar columns.** Filters on nested `StructType` or `ArrayType` columns, or on `DecimalType`, `BooleanType`, or float/double columns, are not pushed to the native engine and are evaluated by Spark.
+- **`DateType` / `TimestampType` parse a general `format` pattern** (see *Date & timestamp parsing*) with full calendar/leap-year validation. With no `format`, the field is read as an integer epoch value (epoch-days for Date, epoch-micros for Timestamp). Timestamp timezone is taken from an offset token in the value, else the `timezone` metadata, else UTC; **DST-bearing IANA zones in `timezone` metadata are rejected** (a fixed column offset can't represent DST — use an offset token in the `format` instead).
+- **Filter pushdown is limited to top-level scalar columns.** Pushable types are `StringType`, `IntegerType`, `LongType`, `ShortType`, `ByteType`, `DateType`, `FloatType`, `DoubleType`, and `DecimalType` (all five comparison ops), plus `BooleanType` (equality only). Filters on nested `StructType` / `ArrayType` columns, or on `TimestampType`, are not pushed and are evaluated by Spark. (Timestamp filters are deliberately left to Spark pending timezone-parity verification of the literal.)
 - **Aggregate pushdown is partial only.** Each partition emits one partial-aggregate row and Spark performs the final cross-partition merge; `supportCompletePushDown` returns `false`. (Pushed filters and a pushed aggregate do compose — filtered rows are excluded from the accumulation.)
 - **No schema inference.** A schema must be supplied via `.schema(...)`.
 - **One partition per file.** Each matched file maps to exactly one `InputPartition`. There is no intra-file splitting.

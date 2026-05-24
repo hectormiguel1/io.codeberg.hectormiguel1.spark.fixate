@@ -1,0 +1,54 @@
+# Forgejo Actions workflow (Codeberg CI), self-hosted runner.
+#   1. Native Odin unit tests.
+#   2. Build native engine (host linux_x64) + cross-compile Windows x64 + Linux ARM64,
+#      copying each into the JAR's resources/natives/<platform>/ tree.
+#   3. Scala test suite + package the JAR (bundles linux_x64 + linux_arm64 + windows_x64).
+#   4. Upload the JAR as an artifact.
+#
+# All build dependencies (JDK 21, Maven, Node, CMake, mingw + aarch64 cross toolchains,
+# Odin) are baked into the `fixate-ci` image (see ci/Containerfile), built locally on the
+# runner — so this workflow does NO per-run toolchain setup. macOS dylibs aren't built
+# here (no apt-installable Darwin cross-compiler; the Makefile skips them gracefully).
+name: build & test
+
+on:
+  push:
+    branches: [master, "feat/**"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-test-jar:
+    # Self-hosted x86_64 runner (label "docker"). x86 host → linux_x64 native +
+    # linux_arm64 / windows_x64 cross-compiled. Toolchain is preinstalled in the image.
+    runs-on: docker
+    container:
+      image: fixate-ci:latest        # built locally on the runner from ci/Containerfile
+    steps:
+      - name: Checkout (with zlib-ng submodule)
+        uses: https://github.com/actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Native unit tests (odin test)
+        run: make -C fixate-core test
+
+      - name: Build native engine (host + cross-compile Windows x64 / Linux ARM64)
+        run: make build-native
+
+      - name: Scala tests + package JAR (bundles all built native libraries)
+        run: mvn -B -ntp -f fixate-spark/pom.xml package
+
+      - name: List bundled native libraries
+        run: find fixate-spark/src/main/resources/natives -type f -print
+
+      - name: Upload JAR artifact
+        uses: https://github.com/actions/upload-artifact@v3
+        with:
+          name: fixate-spark-jar
+          path: fixate-spark/target/*.jar
+          if-no-files-found: error

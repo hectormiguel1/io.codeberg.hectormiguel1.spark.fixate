@@ -131,7 +131,6 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
     Layouts.EngineConfigLayout.byteSize() shouldBe 64
     Layouts.OutputRowSlotLayout.byteSize() shouldBe 16
     Layouts.RingBuffer1HeaderLayout.byteSize() shouldBe 152
-    Layouts.RingBuffer2HeaderLayout.byteSize() shouldBe 64
   }
 
   test("Delimiter-less Parsing with recordLength option") {
@@ -474,7 +473,7 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
   }
 
   test("Backpressure and Queue blocking under stress (Small Capacities)") {
-    // Use very small ring buffer queues (rb1_size = 512 bytes, rb2_slots = 4)
+    // Use a very small ring buffer (rb1_size = 512 bytes)
     // with a large dataset (1000 lines) to force blocking and backpressure.
     val numLines = 1000
     val sb = new StringBuilder()
@@ -492,7 +491,6 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
       .option("compression", "gzip")
       .schema(schema)
       .option("rb1_size", "512")
-      .option("rb2_slots", "4")
       .load(path)
 
     val rows = df.collect()
@@ -1063,6 +1061,81 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
     r.getLong(2) shouldBe 3L    // COUNT(*) counts every row
   }
 
+  test("Filter pushdown: Byte, Short, Boolean (equality), and Date columns") {
+    import org.apache.spark.sql.functions.{col, lit}
+    // byt(2) sht(4) flag(5) dt(10)  -> 21-byte records
+    val content =
+      "01  10true 2024-01-01\n" +
+      "02  20false2025-06-15\n" +
+      "03  30true 2026-12-31\n"
+    val path = writeGzipFile("pushdown_newtypes.gz", content)
+    val schema = new StructType()
+      .add("byt", ByteType, false, new MetadataBuilder().putLong("length", 2).build())
+      .add("sht", ShortType, false, new MetadataBuilder().putLong("length", 4).build())
+      .add("flag", BooleanType, false, new MetadataBuilder().putLong("length", 5).build())
+      .add("dt", DateType, false, new MetadataBuilder().putLong("length", 10).putString("format", "yyyy-MM-dd").build())
+
+    def read() = spark.read
+      .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
+      .schema(schema)
+      .load(path)
+
+    // Byte equality
+    val byteDf = read().filter(col("byt") === 2.toByte)
+    byteDf.queryExecution.explainString(org.apache.spark.sql.execution.ExplainMode.fromString("simple")) should include("PushedFilters")
+    byteDf.collect().map(_.getByte(0)).toSeq shouldBe Seq(2.toByte)
+
+    // Short ordering
+    read().filter(col("sht") > 15.toShort).collect().map(_.getShort(1)).sorted.toSeq shouldBe Seq(20.toShort, 30.toShort)
+
+    // Boolean equality
+    read().filter(col("flag") === true).collect().map(_.getByte(0)).sorted.toSeq shouldBe Seq(1.toByte, 3.toByte)
+
+    // Date ordering
+    val dateDf = read().filter(col("dt") < lit(java.sql.Date.valueOf("2025-01-01")))
+    dateDf.queryExecution.explainString(org.apache.spark.sql.execution.ExplainMode.fromString("simple")) should include("PushedFilters")
+    dateDf.collect().map(_.getByte(0)).toSeq shouldBe Seq(1.toByte)
+  }
+
+  test("MIN/MAX pushdown over Boolean, Date, and Timestamp columns") {
+    import org.apache.spark.sql.functions.{min, max, col}
+    // flag(5) dt(10) ts(23)  -> 38-byte records
+    val content =
+      "true 2024-01-012024-01-01 00:00:00.000\n" +
+      "false2026-12-312026-12-31 23:59:59.999\n"
+    val path = writeGzipFile("agg_minmax_newtypes.gz", content)
+    val schema = new StructType()
+      .add("flag", BooleanType, true, new MetadataBuilder().putLong("length", 5).build())
+      .add("dt", DateType, true, new MetadataBuilder().putLong("length", 10).putString("format", "yyyy-MM-dd").build())
+      .add("ts", TimestampType, true, new MetadataBuilder().putLong("length", 23).putString("format", "yyyy-MM-dd HH:mm:ss.SSS").build())
+
+    val df = spark.read
+      .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
+      .option("compression", "gzip")
+      .schema(schema)
+      .load(path)
+
+    // Full-parse values for tz-robust parity assertions on the timestamp.
+    val parsed = df.select("ts").collect().map(_.getTimestamp(0))
+    val expMinTs = parsed.minBy(_.getTime)
+    val expMaxTs = parsed.maxBy(_.getTime)
+
+    val aggDf = df.agg(
+      min(col("flag")), max(col("flag")),
+      min(col("dt")), max(col("dt")),
+      min(col("ts")), max(col("ts"))
+    )
+    aggDf.queryExecution.explainString(org.apache.spark.sql.execution.ExplainMode.fromString("simple")) should include("PushedAggregation")
+    val r = aggDf.collect()(0)
+    r.getBoolean(0) shouldBe false                              // MIN(bool)
+    r.getBoolean(1) shouldBe true                               // MAX(bool)
+    r.getDate(2) shouldBe java.sql.Date.valueOf("2024-01-01")   // MIN(date)
+    r.getDate(3) shouldBe java.sql.Date.valueOf("2026-12-31")   // MAX(date)
+    r.getTimestamp(4) shouldBe expMinTs                          // MIN(ts) == full-parse min
+    r.getTimestamp(5) shouldBe expMaxTs                          // MAX(ts) == full-parse max
+  }
+
   test("Support FixateMemoryEstimator reporting and recommendations") {
     val schema = new StructType()
       .add("id", IntegerType)
@@ -1078,7 +1151,6 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
     )
 
     rec.rb1Size should be >= 1024 * 1024L
-    rec.rb2Slots should be >= 1024
     rec.maxRowSize should be > 0L
     rec.totalOffHeapMemoryBytes should be > 0L
 
@@ -1112,20 +1184,6 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
     }
     ex1.getCause shouldBe a[IllegalArgumentException]
     ex1.getCause.getMessage should include("exceeds the executor memory size")
-
-    // Try to read with an invalid rb2_slots that overflows Int.MaxValue
-    val dfHugeRb2 = spark.read
-      .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
-      .option("compression", "gzip")
-      .schema(schema)
-      .option("rb2_slots", "3000000000") // 3 billion (exceeds Int.MaxValue)
-      .load(path)
-
-    val ex2 = intercept[SparkException] {
-      dfHugeRb2.collect()
-    }
-    ex2.getCause shouldBe a[IllegalArgumentException]
-    ex2.getCause.getMessage should include("Invalid 'rb2_slots' configuration")
   }
 
   test("Support BooleanType parsing (Default and Custom true_value)") {

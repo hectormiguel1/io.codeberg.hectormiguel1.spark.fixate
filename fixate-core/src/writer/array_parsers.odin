@@ -1,10 +1,8 @@
 package writer
 
 import "core:mem"
-import "core:strconv"
 import bp "../blueprint"
 import "../engine"
-import "../decimal"
 
 // Dispatches a validated 64-bit array numeric element to the target slot.
 //
@@ -44,7 +42,7 @@ write_array_numeric_value :: proc(writer: ^UnsafeArrayWriter, idx: u32, val: i64
 // Allocator behavior:
 //   This procedure does not allocate dynamic memory.
 parse_and_write_array_numeric :: proc(eng: ^engine.EngineInstance, trimmed: []u8, type_code: bp.FieldType, writer: ^UnsafeArrayWriter, idx: u32) -> bool {
-    val, ok := parse_long_fast(trimmed)
+    val, ok := eng.dispatch.parse_long(trimmed)
     if !ok || !check_numeric_bounds(val, type_code) do return false
     
     if val == 0 && eng.config.zero_numerics_as_null {
@@ -70,9 +68,9 @@ parse_and_write_array_numeric :: proc(eng: ^engine.EngineInstance, trimmed: []u8
 // Allocator behavior:
 //   This procedure does not allocate dynamic memory.
 parse_and_write_array_float_double :: proc(eng: ^engine.EngineInstance, trimmed: []u8, type_code: bp.FieldType, writer: ^UnsafeArrayWriter, idx: u32) -> bool {
-    val, ok := strconv.parse_f64(string(trimmed))
+    val, ok := eng.dispatch.parse_f64(trimmed)
     if !ok do return false
-    
+
     if val == 0.0 && eng.config.zero_numerics_as_null {
         array_writer_write_null(writer, idx)
     } else {
@@ -100,7 +98,7 @@ parse_and_write_array_float_double :: proc(eng: ^engine.EngineInstance, trimmed:
 // Allocator behavior:
 //   This procedure does not allocate dynamic memory.
 parse_and_write_array_decimal :: proc(eng: ^engine.EngineInstance, trimmed: []u8, field_def: ^bp.FieldDefinition, writer: ^UnsafeArrayWriter, idx: u32) -> bool {
-    val, ok := decimal.parse_decimal_fast(trimmed, int(field_def.precision), int(field_def.scale), int(eng.config.decimal_rounding_mode))
+    val, ok := eng.dispatch.parse_decimal(trimmed, int(field_def.precision), int(field_def.scale), int(eng.config.decimal_rounding_mode))
     if !ok do return false
     
     if val == 0 && eng.config.zero_numerics_as_null {

@@ -3,43 +3,43 @@ package io.codeberg.hectormiguel.spark.fixate
 import org.apache.spark.sql.types._
 
 /**
- * BenchmarkSchema encapsulates the wide performance testing schema and documents
- * the record byte layout used by both the generator and the native parser.
+ * BenchmarkSchema defines the performance-testing schemas and the exact record byte
+ * layout shared by the native generator (`fixate-core/src/generator/generator.odin`) and
+ * the native parser. The two MUST stay byte-for-byte in sync.
  *
- * === Record Layout Details ===
- * Total Record Length: 1780 bytes of fields + 1 byte newline ('\n') = 1781 bytes.
+ * === Flat layout — 140 scalar columns, record length 1711 (1710 field bytes + '\n') ===
+ * Each group is 10 columns; offsets are cumulative in this order:
+ *   str    (StringType,        10 × 10B)   bytes    0– 100
+ *   int    (IntegerType,       10 ×  8B)         100– 180
+ *   long   (LongType,          10 × 12B)         180– 300
+ *   dec    (DecimalType(15,4), 10 × 15B)         300– 450   small decimal → i64 inline
+ *   bool   (BooleanType,       10 ×  5B)         450– 500
+ *   dbl    (DoubleType,        10 × 12B)         500– 620
+ *   flt    (FloatType,         10 × 10B)         620– 720
+ *   sht    (ShortType,         10 ×  6B)         720– 780
+ *   byt    (ByteType,          10 ×  4B)         780– 820
+ *   date   (DateType "yyyy-MM-dd", 10 × 10B)     820– 920
+ *   ts     (TimestampType ".SSS", 10 × 23B)      920–1150
+ *   decbig (DecimalType(28,6), 10 × 30B)        1150–1450   large decimal → i128 + BigInteger
+ *   dateint(DateType, no format,10 ×  8B)       1450–1530   integer epoch-days fallback
+ *   tsint  (TimestampType, no format,10 × 18B)  1530–1710   integer epoch-micros fallback
+ * This set covers every flat parse path in the native engine.
  *
- * 1. String Columns (90 columns, 10 bytes each):
- *    - Offsets: 0 to 900
- *    - Fields: str_1 to str_90
- *
- * 2. Integer Columns (90 columns, 8 bytes each):
- *    - Offsets: 900 to 1620
- *    - Fields: int_1 to int_90
- *
- * 3. Struct Columns (5 nested Struct columns, 8 bytes each):
- *    - Offsets: 1620 to 1660
- *    - Fields: struct_1 to struct_5
- *    - Child fields:
- *      - name: String (5 bytes, offset 0 within struct)
- *      - age: Integer (3 bytes, offset 5 within struct)
- *
- * 4. Array Columns (5 Array columns, 8 bytes each):
- *    - Offsets: 1660 to 1700
- *    - Fields: array_1 to array_5
- *    - Elements: 4 elements of 2 bytes each (IntegerType)
- *
- * 5. Array-of-Structs Columns (10 Array-of-Structs columns, 8 bytes each):
- *    - Offsets: 1700 to 1780
- *    - Fields: array_struct_1 to array_struct_10
- *    - Elements: 2 elements of Struct (total 8 bytes).
- *      - Struct layout: val (Integer, 2 bytes), code (String, 2 bytes)
+ * === Wide layout — flat + 30 nested columns, record length 1951 ===
+ *   struct_1..10        (StructType{name:String(5), age:Int(3)}, 8B each)   1710–1790
+ *   array_1..10         (ArrayType[Int], 4 elems × 2B = 8B each)            1790–1870
+ *   array_struct_1..10  (ArrayType[Struct{val:Int(2), code:String(2)}],
+ *                        2 elems × 4B = 8B each)                            1870–1950
  */
 object BenchmarkSchema {
 
-  // The 110 scalar columns shared by both layouts (str/int/long/dec/bool/dbl/flt/
-  // sht/byt/date/ts, 10 each). Returns the built struct and the byte offset that
-  // follows it (where nested columns begin in the wide layout).
+  // The 140 scalar columns shared by both layouts (str/int/long/dec/bool/dbl/flt/
+  // sht/byt/date/ts/decbig/dateint/tsint, 10 each). This set covers EVERY flat parse path
+  // in the native engine: the var-len String path, every inline numeric, the small-decimal
+  // (i64) AND large-decimal (i128 + BigInteger var-len) paths, the format-driven Date/
+  // Timestamp paths, and the integer-epoch fallback Date/Timestamp paths (no format).
+  // Returns the built struct and the byte offset that follows it (where nested columns
+  // begin in the wide layout).
   private def buildFlat(): (StructType, Long) = {
     val s0 = new StructType()
     val (s1, o1) = addCols(s0, "str", StringType, 10, 10, 0L)
@@ -54,10 +54,15 @@ object BenchmarkSchema {
     val (s8, o8) = addCols(s7, "sht", ShortType, 10, 6, o7)
     val (s9, o9) = addCols(s8, "byt", ByteType, 10, 4, o8)
     val (s10, o10) = addCols(s9, "date", DateType, 10, 10, o9, "yyyy-MM-dd")
-    addCols(s10, "ts", TimestampType, 10, 23, o10, "yyyy-MM-dd HH:mm:ss.SSS")
+    val (s11, o11) = addCols(s10, "ts", TimestampType, 10, 23, o10, "yyyy-MM-dd HH:mm:ss.SSS")
+    // decbig: precision > 18 → native i128 accumulator + BigInteger var-len write path.
+    val (s12, o12) = addCols(s11, "decbig", DecimalType(28, 6), 10, 30, o11)
+    // dateint / tsint: NO format → integer epoch-days / epoch-micros fallback parse path.
+    val (s13, o13) = addCols(s12, "dateint", DateType, 10, 8, o12)
+    addCols(s13, "tsint", TimestampType, 10, 18, o13)
   }
 
-  /** Flat layout: 110 scalar columns, no nested struct/array fields. */
+  /** Flat layout: 140 scalar columns, no nested struct/array fields. */
   val flatSchema: StructType = buildFlat()._1
 
   /** Wide layout: flat columns plus 30 nested struct/array/array-of-struct columns. */

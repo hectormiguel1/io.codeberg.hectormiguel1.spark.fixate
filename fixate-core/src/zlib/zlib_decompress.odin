@@ -70,7 +70,11 @@ z_stream :: struct {
     reserved:  c.ulong,
 }
 
-foreign import zlib "system:z"
+// Statically link the project-built zlib-ng (AVX-512) instead of `system:z`, which emits
+// `-lz` and creates a dynamic dependency on whatever libz.so.1 the host happens to ship.
+// Path is relative to THIS source file (fixate-core/src/zlib/); zlib-ng/build/libz.a is built
+// by the Makefile's zlib-ng target before the engine.
+foreign import zlib "../../zlib-ng/build/libz.a"
 
 @(default_calling_convention="c")
 foreign zlib {

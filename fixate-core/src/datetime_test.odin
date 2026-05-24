@@ -8,6 +8,8 @@ import bp "./blueprint"
 import eng "./engine"
 import wr "./writer"
 import dt "./datetime"
+import sh "./search"
+import dec "./decimal"
 
 // ---------------------------------------------------------------------------
 // Layout assertions for FieldDefinition (FFI contract with Scala).
@@ -106,9 +108,105 @@ test_parse_date_malformed :: proc(t: ^testing.T) {
     _, ok = dt.parse_date(transmute([]u8)string("20ab-05-23"), transmute([]u8)string("yyyy-MM-dd"))
     testing.expect(t, !ok, "parse_date with letters should fail")
 
-    // Unsupported format
+    // Pattern/input shape mismatch: "dd-MM-yyyy" against an ISO-looking input
+    // fails on the literal '-' that lands on a digit (input/literal mismatch).
     _, ok = dt.parse_date(transmute([]u8)string("2026-05-23"), transmute([]u8)string("dd-MM-yyyy"))
-    testing.expect(t, !ok, "parse_date unsupported format should fail")
+    testing.expect(t, !ok, "parse_date with mismatched pattern shape should fail")
+
+    // Trailing/unconsumed input must be rejected.
+    _, ok = dt.parse_date(transmute([]u8)string("2026-05-23X"), transmute([]u8)string("yyyy-MM-dd"))
+    testing.expect(t, !ok, "parse_date with leftover input should fail")
+}
+
+// ---------------------------------------------------------------------------
+// General pattern support (ENH-001)
+// ---------------------------------------------------------------------------
+@test
+test_parse_date_general_formats :: proc(t: ^testing.T) {
+    // yyyyMMdd
+    days, ok := dt.parse_date(transmute([]u8)string("20240229"), transmute([]u8)string("yyyyMMdd"))
+    testing.expect(t, ok, "yyyyMMdd 2024-02-29 should succeed")
+    testing.expect(t, days == 19782, fmt.tprintf("2024-02-29 → expected 19782, got %d", days))
+
+    // yyyyMM — day defaults to 1
+    days, ok = dt.parse_date(transmute([]u8)string("202405"), transmute([]u8)string("yyyyMM"))
+    testing.expect(t, ok, "yyyyMM should succeed with default day 1")
+    days2, _ := dt.parse_date(transmute([]u8)string("2024-05-01"), transmute([]u8)string("yyyy-MM-dd"))
+    testing.expect(t, days == days2, fmt.tprintf("yyyyMM 202405 should equal 2024-05-01, got %d vs %d", days, days2))
+
+    // uuuuMMdd — u treated as y
+    days, ok = dt.parse_date(transmute([]u8)string("20260523"), transmute([]u8)string("uuuuMMdd"))
+    testing.expect(t, ok, "uuuuMMdd should succeed")
+    testing.expect(t, days == 20596, fmt.tprintf("uuuuMMdd 20260523 → expected 20596, got %d", days))
+
+    // uuuuMM — day defaults to 1
+    days, ok = dt.parse_date(transmute([]u8)string("202405"), transmute([]u8)string("uuuuMM"))
+    testing.expect(t, ok, "uuuuMM should succeed with default day 1")
+    testing.expect(t, days == days2, fmt.tprintf("uuuuMM 202405 should equal 2024-05-01, got %d", days))
+
+    // yyyy/MM/dd
+    days, ok = dt.parse_date(transmute([]u8)string("2026/05/23"), transmute([]u8)string("yyyy/MM/dd"))
+    testing.expect(t, ok, "yyyy/MM/dd should succeed")
+    testing.expect(t, days == 20596, fmt.tprintf("yyyy/MM/dd → expected 20596, got %d", days))
+
+    // dd-MM-yyyy
+    days, ok = dt.parse_date(transmute([]u8)string("23-05-2026"), transmute([]u8)string("dd-MM-yyyy"))
+    testing.expect(t, ok, "dd-MM-yyyy should succeed")
+    testing.expect(t, days == 20596, fmt.tprintf("dd-MM-yyyy → expected 20596, got %d", days))
+
+    // d/M/yyyy — single-digit month/day
+    days, ok = dt.parse_date(transmute([]u8)string("3/5/2026"), transmute([]u8)string("d/M/yyyy"))
+    testing.expect(t, ok, "d/M/yyyy single-digit should succeed")
+    days3, _ := dt.parse_date(transmute([]u8)string("2026-05-03"), transmute([]u8)string("yyyy-MM-dd"))
+    testing.expect(t, days == days3, fmt.tprintf("d/M/yyyy 3/5/2026 should equal 2026-05-03, got %d vs %d", days, days3))
+
+    // yy-MM-dd — 2-digit year maps to 20yy
+    days, ok = dt.parse_date(transmute([]u8)string("26-05-23"), transmute([]u8)string("yy-MM-dd"))
+    testing.expect(t, ok, "yy-MM-dd should succeed")
+    testing.expect(t, days == 20596, fmt.tprintf("yy-MM-dd 26-05-23 → expected 20596, got %d", days))
+}
+
+// ---------------------------------------------------------------------------
+// Calendar validation (FIX-001 / FIX-009)
+// ---------------------------------------------------------------------------
+@test
+test_parse_date_validation :: proc(t: ^testing.T) {
+    // Accept a real leap day.
+    days, ok := dt.parse_date(transmute([]u8)string("2024-02-29"), transmute([]u8)string("yyyy-MM-dd"))
+    testing.expect(t, ok, "2024-02-29 (leap) should succeed")
+    testing.expect(t, days == 19782, fmt.tprintf("2024-02-29 → expected 19782, got %d", days))
+
+    // Reject Feb 29 in a non-leap year.
+    _, ok = dt.parse_date(transmute([]u8)string("2023-02-29"), transmute([]u8)string("yyyy-MM-dd"))
+    testing.expect(t, !ok, "2023-02-29 (non-leap) should be rejected")
+
+    // Reject Feb 30.
+    _, ok = dt.parse_date(transmute([]u8)string("2021-02-30"), transmute([]u8)string("yyyy-MM-dd"))
+    testing.expect(t, !ok, "2021-02-30 should be rejected")
+
+    // Reject April 31 (30-day month).
+    _, ok = dt.parse_date(transmute([]u8)string("2021-04-31"), transmute([]u8)string("yyyy-MM-dd"))
+    testing.expect(t, !ok, "2021-04-31 should be rejected")
+
+    // Reject month 13.
+    _, ok = dt.parse_date(transmute([]u8)string("2021-13-01"), transmute([]u8)string("yyyy-MM-dd"))
+    testing.expect(t, !ok, "2021-13-01 should be rejected")
+
+    // Reject month 00.
+    _, ok = dt.parse_date(transmute([]u8)string("2021-00-10"), transmute([]u8)string("yyyy-MM-dd"))
+    testing.expect(t, !ok, "2021-00-10 should be rejected")
+
+    // Reject day 00.
+    _, ok = dt.parse_date(transmute([]u8)string("2021-05-00"), transmute([]u8)string("yyyy-MM-dd"))
+    testing.expect(t, !ok, "2021-05-00 should be rejected")
+
+    // 1900 is NOT a leap year (century not divisible by 400).
+    _, ok = dt.parse_date(transmute([]u8)string("1900-02-29"), transmute([]u8)string("yyyy-MM-dd"))
+    testing.expect(t, !ok, "1900-02-29 should be rejected (1900 is not a leap year)")
+
+    // 2000 IS a leap year (divisible by 400).
+    _, ok = dt.parse_date(transmute([]u8)string("2000-02-29"), transmute([]u8)string("yyyy-MM-dd"))
+    testing.expect(t, ok, "2000-02-29 should be accepted (2000 is a leap year)")
 }
 
 // ---------------------------------------------------------------------------
@@ -192,12 +290,227 @@ test_parse_timestamp_malformed :: proc(t: ^testing.T) {
     )
     testing.expect(t, !ok, "Too short timestamp should fail")
 
-    // Unsupported format
+    // Pattern/input shape mismatch: literal '/' lands on a '-' in the input.
     _, ok = dt.parse_timestamp(
         transmute([]u8)string("2026-05-23 14:30:00"),
         transmute([]u8)string("yyyy/MM/dd HH:mm:ss"),
     )
-    testing.expect(t, !ok, "Unsupported format should fail")
+    testing.expect(t, !ok, "Mismatched pattern shape should fail")
+}
+
+// ---------------------------------------------------------------------------
+// General timestamp patterns + clock validation (ENH-001 / FIX-009)
+// ---------------------------------------------------------------------------
+@test
+test_parse_timestamp_general :: proc(t: ^testing.T) {
+    // Compact form yyyyMMddHHmmss.
+    micros, ok := dt.parse_timestamp(
+        transmute([]u8)string("19700101000001"),
+        transmute([]u8)string("yyyyMMddHHmmss"),
+    )
+    testing.expect(t, ok, "yyyyMMddHHmmss epoch+1s should succeed")
+    testing.expect(t, micros == 1_000_000, fmt.tprintf("compact +1s → expected 1000000, got %d", micros))
+
+    // Same compact form at a known instant.
+    micros, ok = dt.parse_timestamp(
+        transmute([]u8)string("20260523143000"),
+        transmute([]u8)string("yyyyMMddHHmmss"),
+    )
+    testing.expect(t, ok, "yyyyMMddHHmmss 2026-05-23 14:30:00 should succeed")
+    testing.expect(t, micros == 1779546600000000,
+        fmt.tprintf("compact 20260523143000 → expected 1779546600000000, got %d", micros))
+
+    // Fractional SSS milliseconds → microseconds (×1000).
+    micros, ok = dt.parse_timestamp(
+        transmute([]u8)string("1970-01-01 00:00:00.123"),
+        transmute([]u8)string("yyyy-MM-dd HH:mm:ss.SSS"),
+    )
+    testing.expect(t, ok, ".SSS should succeed")
+    testing.expect(t, micros == 123_000, fmt.tprintf(".123 → expected 123000, got %d", micros))
+
+    // Six-digit fraction SSSSSS is already microseconds (no scaling).
+    micros, ok = dt.parse_timestamp(
+        transmute([]u8)string("1970-01-01 00:00:00.123456"),
+        transmute([]u8)string("yyyy-MM-dd HH:mm:ss.SSSSSS"),
+    )
+    testing.expect(t, ok, ".SSSSSS should succeed")
+    testing.expect(t, micros == 123_456, fmt.tprintf(".123456 → expected 123456, got %d", micros))
+}
+
+@test
+test_parse_timestamp_clock_validation :: proc(t: ^testing.T) {
+    // Reject seconds == 60 (FIX-009: previously wrongly accepted).
+    _, ok := dt.parse_timestamp(
+        transmute([]u8)string("1970-01-01 00:00:60"),
+        transmute([]u8)string("yyyy-MM-dd HH:mm:ss"),
+    )
+    testing.expect(t, !ok, "seconds == 60 should be rejected")
+
+    // Reject minute == 60.
+    _, ok = dt.parse_timestamp(
+        transmute([]u8)string("1970-01-01 00:60:00"),
+        transmute([]u8)string("yyyy-MM-dd HH:mm:ss"),
+    )
+    testing.expect(t, !ok, "minute == 60 should be rejected")
+
+    // Reject hour == 24.
+    _, ok = dt.parse_timestamp(
+        transmute([]u8)string("1970-01-01 24:00:00"),
+        transmute([]u8)string("yyyy-MM-dd HH:mm:ss"),
+    )
+    testing.expect(t, !ok, "hour == 24 should be rejected")
+
+    // Reject an invalid calendar date in a timestamp too (FIX-001).
+    _, ok = dt.parse_timestamp(
+        transmute([]u8)string("2023-02-29 00:00:00"),
+        transmute([]u8)string("yyyy-MM-dd HH:mm:ss"),
+    )
+    testing.expect(t, !ok, "2023-02-29 (non-leap) timestamp should be rejected")
+}
+
+// ---------------------------------------------------------------------------
+// Per-column timezone support (offset tokens + constant TZ suffix)
+// ---------------------------------------------------------------------------
+@test
+test_parse_timestamp_offset_xxx :: proc(t: ^testing.T) {
+    // 2024-01-01T12:00:00+05:00 → instant is 07:00:00Z.
+    micros, ok := dt.parse_timestamp(
+        transmute([]u8)string("2024-01-01T12:00:00+05:00"),
+        transmute([]u8)string("yyyy-MM-dd'T'HH:mm:ssXXX"),
+    )
+    testing.expect(t, ok, "XXX +05:00 should succeed")
+    expected, _ := dt.parse_timestamp(
+        transmute([]u8)string("2024-01-01T07:00:00"),
+        transmute([]u8)string("yyyy-MM-dd'T'HH:mm:ss"),
+    )
+    testing.expect(t, micros == expected,
+        fmt.tprintf("+05:00 → expected %d (07:00Z), got %d", expected, micros))
+
+    // Same wall-clock with Z → no shift, 12:00:00Z.
+    micros, ok = dt.parse_timestamp(
+        transmute([]u8)string("2024-01-01T12:00:00Z"),
+        transmute([]u8)string("yyyy-MM-dd'T'HH:mm:ssXXX"),
+    )
+    testing.expect(t, ok, "XXX Z should succeed")
+    expectedZ, _ := dt.parse_timestamp(
+        transmute([]u8)string("2024-01-01T12:00:00"),
+        transmute([]u8)string("yyyy-MM-dd'T'HH:mm:ss"),
+    )
+    testing.expect(t, micros == expectedZ,
+        fmt.tprintf("Z → expected %d (12:00Z), got %d", expectedZ, micros))
+
+    // Negative offset -06:00 → instant is 18:00:00Z.
+    micros, ok = dt.parse_timestamp(
+        transmute([]u8)string("2024-01-01T12:00:00-06:00"),
+        transmute([]u8)string("yyyy-MM-dd'T'HH:mm:ssXXX"),
+    )
+    testing.expect(t, ok, "XXX -06:00 should succeed")
+    expectedNeg, _ := dt.parse_timestamp(
+        transmute([]u8)string("2024-01-01T18:00:00"),
+        transmute([]u8)string("yyyy-MM-dd'T'HH:mm:ss"),
+    )
+    testing.expect(t, micros == expectedNeg,
+        fmt.tprintf("-06:00 → expected %d (18:00Z), got %d", expectedNeg, micros))
+}
+
+@test
+test_parse_timestamp_offset_xx :: proc(t: ^testing.T) {
+    // XX → sign+HHMM (no colon). +0530 → instant 06:30:00Z.
+    micros, ok := dt.parse_timestamp(
+        transmute([]u8)string("2024-01-01T12:00:00+0530"),
+        transmute([]u8)string("yyyy-MM-dd'T'HH:mm:ssXX"),
+    )
+    testing.expect(t, ok, "XX +0530 should succeed")
+    expected, _ := dt.parse_timestamp(
+        transmute([]u8)string("2024-01-01T06:30:00"),
+        transmute([]u8)string("yyyy-MM-dd'T'HH:mm:ss"),
+    )
+    testing.expect(t, micros == expected,
+        fmt.tprintf("+0530 → expected %d (06:30Z), got %d", expected, micros))
+}
+
+@test
+test_parse_timestamp_offset_x :: proc(t: ^testing.T) {
+    // X → sign+HH. +05 → instant 07:00:00Z.
+    micros, ok := dt.parse_timestamp(
+        transmute([]u8)string("2024-01-01T12:00:00+05"),
+        transmute([]u8)string("yyyy-MM-dd'T'HH:mm:ssX"),
+    )
+    testing.expect(t, ok, "X +05 should succeed")
+    expected, _ := dt.parse_timestamp(
+        transmute([]u8)string("2024-01-01T07:00:00"),
+        transmute([]u8)string("yyyy-MM-dd'T'HH:mm:ss"),
+    )
+    testing.expect(t, micros == expected,
+        fmt.tprintf("+05 → expected %d (07:00Z), got %d", expected, micros))
+
+    // X with Z → no shift.
+    micros, ok = dt.parse_timestamp(
+        transmute([]u8)string("2024-01-01T12:00:00Z"),
+        transmute([]u8)string("yyyy-MM-dd'T'HH:mm:ssX"),
+    )
+    testing.expect(t, ok, "X Z should succeed")
+    expectedZ, _ := dt.parse_timestamp(
+        transmute([]u8)string("2024-01-01T12:00:00"),
+        transmute([]u8)string("yyyy-MM-dd'T'HH:mm:ss"),
+    )
+    testing.expect(t, micros == expectedZ,
+        fmt.tprintf("X Z → expected %d, got %d", expectedZ, micros))
+}
+
+@test
+test_parse_timestamp_const_tz_suffix :: proc(t: ^testing.T) {
+    // "yyyy-MM-dd HH:mm:ss\x00TZ-21600" with "2024-01-01 06:00:00":
+    // const offset = -21600s (−06:00). instant = wall − (−21600) = wall + 6h = 12:00:00Z.
+    format := transmute([]u8)string("yyyy-MM-dd HH:mm:ss\x00TZ-21600")
+    micros, ok := dt.parse_timestamp(transmute([]u8)string("2024-01-01 06:00:00"), format)
+    testing.expect(t, ok, "const TZ suffix should succeed")
+    expected, _ := dt.parse_timestamp(
+        transmute([]u8)string("2024-01-01 12:00:00"),
+        transmute([]u8)string("yyyy-MM-dd HH:mm:ss"),
+    )
+    testing.expect(t, micros == expected,
+        fmt.tprintf("TZ-21600 → expected %d (12:00Z), got %d", expected, micros))
+
+    // Positive const offset +05:30 = 19800s with "2024-01-01 12:00:00":
+    // instant = wall − 19800s = 06:30:00Z.
+    format2 := transmute([]u8)string("yyyy-MM-dd HH:mm:ss\x00TZ19800")
+    micros, ok = dt.parse_timestamp(transmute([]u8)string("2024-01-01 12:00:00"), format2)
+    testing.expect(t, ok, "const TZ +19800 should succeed")
+    expected2, _ := dt.parse_timestamp(
+        transmute([]u8)string("2024-01-01 06:30:00"),
+        transmute([]u8)string("yyyy-MM-dd HH:mm:ss"),
+    )
+    testing.expect(t, micros == expected2,
+        fmt.tprintf("TZ19800 → expected %d (06:30Z), got %d", expected2, micros))
+}
+
+@test
+test_parse_timestamp_default_utc_unchanged :: proc(t: ^testing.T) {
+    // No offset token and no TZ suffix → wall-clock treated as UTC (unchanged).
+    micros, ok := dt.parse_timestamp(
+        transmute([]u8)string("2024-01-01 12:00:00"),
+        transmute([]u8)string("yyyy-MM-dd HH:mm:ss"),
+    )
+    testing.expect(t, ok, "default UTC should succeed")
+    // 2024-01-01 = epoch day 19723; 12:00:00 = 43200s.
+    days := dt.parse_date(transmute([]u8)string("2024-01-01"), transmute([]u8)string("yyyy-MM-dd")) or_else 0
+    expected := i64(days) * 86400_000_000 + 43200_000_000
+    testing.expect(t, micros == expected,
+        fmt.tprintf("default UTC → expected %d, got %d", expected, micros))
+}
+
+@test
+test_parse_date_ignores_tz_suffix :: proc(t: ^testing.T) {
+    // parse_date must strip a stray \x00TZ suffix gracefully and stay tz-independent.
+    days, ok := dt.parse_date(
+        transmute([]u8)string("2024-01-01"),
+        transmute([]u8)string("yyyy-MM-dd\x00TZ-21600"),
+    )
+    testing.expect(t, ok, "parse_date with TZ suffix should succeed")
+    expected, _ := dt.parse_date(transmute([]u8)string("2024-01-01"), transmute([]u8)string("yyyy-MM-dd"))
+    testing.expect(t, days == expected,
+        fmt.tprintf("parse_date TZ suffix → expected %d, got %d", expected, days))
 }
 
 // ---------------------------------------------------------------------------
@@ -225,6 +538,13 @@ make_test_engine :: proc(arena_buf: []u8, blank_as_null: bool) -> ^eng.EngineIns
     engine_inst.null_bitset_size = 8     // (1 field + 63)/64 * 8
     engine_inst.initial_var_offset = 16  // 8 (null bitset) + 1 field * 8
     engine_inst.fixed_bounds_safe = false
+    // parse_field_flat now invokes parse kernels through engine.dispatch.
+    engine_inst.dispatch = eng.Dispatch{
+        char_search   = sh.char_search_select(),
+        parse_long    = wr.parse_long_fast,
+        parse_f64     = wr.parse_f64_fast,
+        parse_decimal = dec.parse_decimal_fast,
+    }
     return engine_inst
 }
 

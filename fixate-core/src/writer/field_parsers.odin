@@ -1,10 +1,8 @@
 package writer
 
 import "core:mem"
-import "core:strconv"
 import bp "../blueprint"
 import "../engine"
-import "../decimal"
 
 // Checks whether a trimmed byte slice matches null sentinel conditions.
 //
@@ -17,7 +15,7 @@ import "../decimal"
 //
 // Allocator behavior:
 //   This procedure does not allocate dynamic memory.
-is_field_null :: proc(eng: ^engine.EngineInstance, trimmed: []u8) -> bool {
+is_field_null :: #force_inline proc(eng: ^engine.EngineInstance, trimmed: []u8) -> bool {
     if eng.config.blank_as_null && len(trimmed) == 0 {
         return true
     }
@@ -124,7 +122,7 @@ write_numeric_value :: proc(writer: ^UnsafeRowWriter, field_idx: u32, val: i64, 
 // Allocator behavior:
 //   This procedure does not allocate dynamic memory.
 parse_and_write_numeric :: proc(eng: ^engine.EngineInstance, trimmed: []u8, type_code: bp.FieldType, writer: ^UnsafeRowWriter, field_idx: u32) -> bool {
-    val, ok := parse_long_fast(trimmed)
+    val, ok := eng.dispatch.parse_long(trimmed)
     if !ok || !check_numeric_bounds(val, type_code) do return false
     
     if val == 0 && eng.config.zero_numerics_as_null {
@@ -150,9 +148,9 @@ parse_and_write_numeric :: proc(eng: ^engine.EngineInstance, trimmed: []u8, type
 // Allocator behavior:
 //   This procedure does not allocate dynamic memory.
 parse_and_write_float_double :: proc(eng: ^engine.EngineInstance, trimmed: []u8, type_code: bp.FieldType, writer: ^UnsafeRowWriter, field_idx: u32) -> bool {
-    val, ok := strconv.parse_f64(string(trimmed))
+    val, ok := eng.dispatch.parse_f64(trimmed)
     if !ok do return false
-    
+
     if val == 0.0 && eng.config.zero_numerics_as_null {
         row_writer_write_null(writer, field_idx)
     } else {
@@ -180,7 +178,7 @@ parse_and_write_float_double :: proc(eng: ^engine.EngineInstance, trimmed: []u8,
 // Allocator behavior:
 //   This procedure does not allocate dynamic memory.
 parse_and_write_decimal :: proc(eng: ^engine.EngineInstance, trimmed: []u8, field_def: ^bp.FieldDefinition, writer: ^UnsafeRowWriter, field_idx: u32) -> bool {
-    val, ok := decimal.parse_decimal_fast(trimmed, int(field_def.precision), int(field_def.scale), int(eng.config.decimal_rounding_mode))
+    val, ok := eng.dispatch.parse_decimal(trimmed, int(field_def.precision), int(field_def.scale), int(eng.config.decimal_rounding_mode))
     if !ok do return false
     
     if val == 0 && eng.config.zero_numerics_as_null {

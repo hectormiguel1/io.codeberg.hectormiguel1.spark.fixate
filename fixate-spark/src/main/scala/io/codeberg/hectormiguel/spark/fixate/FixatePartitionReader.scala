@@ -33,7 +33,8 @@ case class FixateReaderContext(
     serializableConf: SerializableConfiguration,
     limit: Int,
     pushedFilters: Array[sources.Filter],
-    aggSpec: Option[io.codeberg.hectormiguel.spark.fixate.compiler.FixateAggSpec] = None
+    aggSpec: Option[io.codeberg.hectormiguel.spark.fixate.compiler.FixateAggSpec] = None,
+    uncompressedAcc: org.apache.spark.util.LongAccumulator = null
 )
 
 /**
@@ -56,8 +57,18 @@ class FixatePartitionReader(
   private var rb1Addr: MemorySegment = MemorySegment.NULL
   private var rb1Capacity: Long = 0
   private val maxBatch: Int = FixateConstants.MAX_BATCH_SIZE
+  // Decode (local_buf) size: the buffer inflate decompresses into and the parser consumes
+  // from. A small fixed size (decoupled from io_buffer_size) so it stays L2-resident — see
+  // FixateConstants.DECODE_BUFFER_SIZE for the perf rationale (bigger only adds inflate cache
+  // misses).
+  private val decodeBufferSize: Long = FixateConstants.DECODE_BUFFER_SIZE
   private var rowPtrsSegment: MemorySegment = _
   private var rowSizesSegment: MemorySegment = _
+  // The off-heap ptr/size arrays are bulk-copied into these reused JVM arrays once per
+  // batch, so the per-row hot path indexes plain Java arrays (JIT-friendly, no Panama
+  // scope/bounds checks) instead of a MemorySegment.get per field.
+  private val rowAddrs: Array[Long] = new Array[Long](maxBatch)
+  private val rowSizesArr: Array[Int] = new Array[Int](maxBatch)
   private var batchIdx: Int = 0
   private var batchSize: Int = 0
   private var metricsSegment: MemorySegment = _
@@ -159,9 +170,17 @@ class FixatePartitionReader(
       seg.set(ValueLayout.JAVA_INT, offset + 0, f.fieldIdx)
       seg.set(ValueLayout.JAVA_BYTE, offset + 4, f.typeCode)
       seg.set(ValueLayout.JAVA_BYTE, offset + 5, f.op)
+      // precision/scale (offsets 6,7) are used only by Decimal filters.
+      seg.set(ValueLayout.JAVA_BYTE, offset + 6, f.precision)
+      seg.set(ValueLayout.JAVA_BYTE, offset + 7, f.scale)
       seg.set(ValueLayout.JAVA_INT, offset + 8, f.valInt)
       seg.set(ValueLayout.JAVA_LONG, offset + 16, f.valLong)
-      
+      // Float/Double comparand overlays the val_long slot as an f64 (native reads it back as
+      // the f64 bit pattern); Decimal carries its literal in val_str (written below).
+      if (f.typeCode == FixateFieldType.Double || f.typeCode == FixateFieldType.Float) {
+        seg.set(ValueLayout.JAVA_DOUBLE, offset + 16, f.valDouble)
+      }
+
       if (f.valStr != null) {
         val bytes = f.valStr.getBytes("UTF-8")
         val strSeg = arena.allocate(ValueLayout.JAVA_BYTE.byteSize() * bytes.length, 1)
@@ -196,7 +215,7 @@ class FixatePartitionReader(
       throw new IllegalArgumentException(
         s"Required off-heap memory for ring buffers ($requiredMemorySize bytes) " +
         s"exceeds the executor memory size ($executorMemory bytes). " +
-        s"Please reduce 'rb1_size' or 'rb2_slots', or increase 'spark.executor.memory'."
+        s"Please reduce 'rb1_size', or increase 'spark.executor.memory'."
       )
     }
   }
@@ -223,8 +242,9 @@ class FixatePartitionReader(
   private def getRequiredMemory(filterCount: Int, filtersSegment: MemorySegment): Long = {
     NativeLibLoader.fixate_get_required_memory_size.invoke(
       blueprintSegment, headerBlueprintSegment, trailerBlueprintSegment, configSegment,
-      JInteger.valueOf(config.rb2Slots), JLong.valueOf(config.rb1Size), JLong.valueOf(config.rb2Slots.toLong),
-      JInteger.valueOf(limit), JInteger.valueOf(filterCount), filtersSegment
+      JLong.valueOf(config.rb1Size),
+      JInteger.valueOf(limit), JInteger.valueOf(filterCount), filtersSegment,
+      JLong.valueOf(decodeBufferSize)
     ).asInstanceOf[Long]
   }
 
@@ -240,9 +260,10 @@ class FixatePartitionReader(
   private def callFixateInitialize(filterCount: Int, filtersSegment: MemorySegment, nativeArenaSegment: MemorySegment, requiredMemorySize: Long): MemorySegment = {
     NativeLibLoader.fixate_initialize.invoke(
       blueprintSegment, headerBlueprintSegment, trailerBlueprintSegment, configSegment,
-      JInteger.valueOf(config.rb2Slots), JLong.valueOf(config.rb1Size), JLong.valueOf(config.rb2Slots.toLong),
+      JLong.valueOf(config.rb1Size),
       JByte.valueOf(config.lineDelimiter), nativeArenaSegment, JLong.valueOf(requiredMemorySize),
-      JInteger.valueOf(limit), JInteger.valueOf(filterCount), filtersSegment
+      JInteger.valueOf(limit), JInteger.valueOf(filterCount), filtersSegment,
+      JLong.valueOf(decodeBufferSize)
     ).asInstanceOf[MemorySegment]
   }
 
@@ -290,30 +311,40 @@ class FixatePartitionReader(
   private def setupAggregates(): Unit = {
     aggSpec.foreach { spec =>
       val n = spec.defs.length
-      val seg = arena.allocate(32L * n, 8)
+      val seg = arena.allocate(48L * n, 8)
       for (i <- 0 until n) {
         val d = spec.defs(i)
-        val base = i * 32L
+        val base = i * 48L
         seg.set(ValueLayout.JAVA_BYTE, base + 0, d.op)
         seg.set(ValueLayout.JAVA_BYTE, base + 1, d.typeCode)
         seg.set(ValueLayout.JAVA_BYTE, base + 2, d.precision)
         seg.set(ValueLayout.JAVA_BYTE, base + 3, d.scale)
         seg.set(ValueLayout.JAVA_INT, base + 4, d.srcOffset)
         seg.set(ValueLayout.JAVA_INT, base + 8, d.srcLength)
-        d.nullValue.filter(_.nonEmpty) match {
-          case Some(sentinel) =>
-            val bytes = sentinel.getBytes("UTF-8")
-            val nvSeg = arena.allocate(bytes.length.toLong)
-            MemorySegment.copy(bytes, 0, nvSeg, ValueLayout.JAVA_BYTE, 0L, bytes.length)
-            seg.set(ValueLayout.JAVA_INT, base + 12, bytes.length)
-            seg.set(ValueLayout.ADDRESS, base + 16, nvSeg)
-          case None =>
-            seg.set(ValueLayout.JAVA_INT, base + 12, 0)
-            seg.set(ValueLayout.ADDRESS, base + 16, MemorySegment.NULL)
-        }
-        seg.set(ValueLayout.JAVA_LONG, base + 24, 0L)
+        // Layout: null_value_len@12, null_value_ptr@16, format_len@24, _pad0@28,
+        // format_ptr@32, _padding@40 (matches Odin FixateAggDef, 48 bytes). The arena
+        // zero-inits, so the pad words at 28/40 are already 0.
+        writeOptionalAggString(seg, base + 12, base + 16, d.nullValue) // null sentinel
+        writeOptionalAggString(seg, base + 24, base + 32, d.format)    // Date/Timestamp format
       }
       NativeLibLoader.fixate_set_aggregates.invoke(engineHandle, JInteger.valueOf(n), seg)
+    }
+  }
+
+  /** Writes an optional UTF-8 string into an arena segment and stores (len, ptr) at the
+   * given offsets; writes (0, NULL) when absent. The bytes live in the reader arena, which
+   * outlives the native engine, so the pointer copied into the agg def stays valid. */
+  private def writeOptionalAggString(seg: MemorySegment, lenOff: Long, ptrOff: Long, s: Option[String]): Unit = {
+    s.filter(_.nonEmpty) match {
+      case Some(str) =>
+        val bytes = str.getBytes("UTF-8")
+        val strSeg = arena.allocate(bytes.length.toLong)
+        MemorySegment.copy(bytes, 0, strSeg, ValueLayout.JAVA_BYTE, 0L, bytes.length)
+        seg.set(ValueLayout.JAVA_INT, lenOff, bytes.length)
+        seg.set(ValueLayout.ADDRESS, ptrOff, strSeg)
+      case None =>
+        seg.set(ValueLayout.JAVA_INT, lenOff, 0)
+        seg.set(ValueLayout.ADDRESS, ptrOff, MemorySegment.NULL)
     }
   }
 
@@ -346,6 +377,9 @@ class FixatePartitionReader(
         if (res > 0) {
           batchSize = res
           batchIdx = 0
+          // Bulk-copy the off-heap pointer/size arrays into the reused JVM arrays once.
+          MemorySegment.copy(rowPtrsSegment, ValueLayout.JAVA_LONG, 0L, rowAddrs, 0, res)
+          MemorySegment.copy(rowSizesSegment, ValueLayout.JAVA_INT, 0L, rowSizesArr, 0, res)
           loaded = true
         } else if (res == 0) {
           return false // EOF
@@ -358,9 +392,9 @@ class FixatePartitionReader(
       }
     }
     
-    val rowAddr = rowPtrsSegment.get(ValueLayout.JAVA_LONG, batchIdx * 8)
-    val rowSize = rowSizesSegment.get(ValueLayout.JAVA_INT, batchIdx * 4)
-    
+    val rowAddr = rowAddrs(batchIdx)
+    val rowSize = rowSizesArr(batchIdx)
+
     reusableRow.pointTo(null, rowAddr, rowSize)
     currentInternalRow = reusableRow
     recordsEmitted += 1
@@ -475,10 +509,9 @@ class FixatePartitionReader(
     Array(
       FixateTaskMetric("rb1_full_stalls_count", counters._1),
       FixateTaskMetric("rb1_full_stalls_time_ms", counters._2 / 1000000L),
-      FixateTaskMetric("rb2_full_stalls_count", counters._3),
-      FixateTaskMetric("rb2_full_stalls_time_ms", counters._4 / 1000000L),
-      FixateTaskMetric("rb2_empty_stalls_count", counters._5),
-      FixateTaskMetric("rb2_empty_stalls_time_ms", counters._6 / 1000000L),
+      FixateTaskMetric("empty_stalls_count", counters._3),
+      FixateTaskMetric("empty_stalls_time_ms", counters._4 / 1000000L),
+      FixateTaskMetric("uncompressed_bytes_read", counters._5),
       FixateTaskMetric("splits_count", 1L),
       FixateTaskMetric("size_of_files", fileSize),
       FixateTaskMetric("file_index", fileIndex.toLong)
@@ -493,6 +526,11 @@ class FixatePartitionReader(
     isClosed = true
 
     telemetryLogger.logTelemetry(recordsEmitted)
+    // Publish this task's uncompressed (decompressed) byte count to the driver-side
+    // accumulator. logTelemetry above refreshed finalUncompressedBytes from the live engine.
+    if (ctx.uncompressedAcc != null) {
+      ctx.uncompressedAcc.add(telemetryLogger.finalUncompressedBytes)
+    }
     InputFileBlockHolderAccessor.unset()
     if (backgroundReader != null) {
       backgroundReader.stop()

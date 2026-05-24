@@ -1,10 +1,12 @@
 package io.codeberg.hectormiguel.spark.fixate
 
+import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.connector.read._
 import org.apache.spark.sql.connector.metric.CustomMetric
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.sql.sources
+import org.apache.spark.util.LongAccumulator
 import io.codeberg.hectormiguel.spark.fixate.metric._
 import io.codeberg.hectormiguel.spark.fixate.compiler.FixateAggSpec
 
@@ -27,6 +29,13 @@ class FixateScan(
     val aggSpec: Option[FixateAggSpec] = None
 ) extends Scan {
 
+  // Driver-side accumulator summing each task's uncompressed (decompressed) bytes, read from
+  // the native engine at task end. Unlike the DSv2 custom metric (which Spark does not surface
+  // as a task accumulable), a named accumulator reliably appears in SparkListenerTaskEnd, so
+  // benchmarks/tooling can read the total uncompressed footprint of the scan.
+  private val uncompressedAcc: LongAccumulator =
+    SparkSession.active.sparkContext.longAccumulator("fixate_uncompressed_bytes")
+
   /**
    * Returns the schema to be read: the partial-aggregate schema when an aggregate
    * was pushed, otherwise the pruned column schema.
@@ -39,7 +48,7 @@ class FixateScan(
    * @return A Batch instance.
    */
   override def toBatch(): Batch = {
-    new FixateBatch(originalSchema, prunedSchema, options, limitValue, pushedFilters, aggSpec)
+    new FixateBatch(originalSchema, prunedSchema, options, limitValue, pushedFilters, aggSpec, uncompressedAcc)
   }
 
   /**
@@ -74,10 +83,9 @@ class FixateScan(
     Array(
       new RingBuffer1FullStallsCountMetric(),
       new RingBuffer1FullStallsTimeMetric(),
-      new RingBuffer2FullStallsCountMetric(),
-      new RingBuffer2FullStallsTimeMetric(),
-      new RingBuffer2EmptyStallsCountMetric(),
-      new RingBuffer2EmptyStallsTimeMetric(),
+      new EmptyStallsCountMetric(),
+      new EmptyStallsTimeMetric(),
+      new UncompressedBytesReadMetric(),
       new SplitsCountMetric(),
       new SizeOfFilesMetric(),
       new FileIndexMetric()

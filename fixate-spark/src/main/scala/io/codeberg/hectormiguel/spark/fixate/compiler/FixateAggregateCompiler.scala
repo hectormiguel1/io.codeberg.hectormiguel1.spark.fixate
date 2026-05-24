@@ -28,7 +28,8 @@ object FixateAggOp {
  */
 case class FixateAggDef(
     op: Byte, typeCode: Byte, precision: Byte, scale: Byte,
-    srcOffset: Int, srcLength: Int, nullValue: Option[String] = None)
+    srcOffset: Int, srcLength: Int, nullValue: Option[String] = None,
+    format: Option[String] = None)
 
 /**
  * Result of accepting an aggregate pushdown.
@@ -85,27 +86,27 @@ object FixateAggregateCompiler {
 
     case c: Count if !c.isDistinct =>
       colInfo(c.column(), schema, positions).map { info =>
-        (FixateAggDef(FixateAggOp.Count, info.typeCode, info.precision, info.scale, info.offset, info.length, info.nullValue),
+        (FixateAggDef(FixateAggOp.Count, info.typeCode, info.precision, info.scale, info.offset, info.length, info.nullValue, info.format),
           StructField(s"count_${info.name}", LongType, nullable = false))
       }
 
     case s: Sum if !s.isDistinct =>
       colInfo(s.column(), schema, positions).flatMap { info =>
         sumType(info.dataType).map { st =>
-          (FixateAggDef(FixateAggOp.Sum, info.typeCode, info.precision, info.scale, info.offset, info.length, info.nullValue),
+          (FixateAggDef(FixateAggOp.Sum, info.typeCode, info.precision, info.scale, info.offset, info.length, info.nullValue, info.format),
             StructField(s"sum_${info.name}", st, nullable = true))
         }
       }
 
     case m: Min =>
-      colInfo(m.column(), schema, positions).filter(i => isNumeric(i.dataType)).map { info =>
-        (FixateAggDef(FixateAggOp.Min, info.typeCode, info.precision, info.scale, info.offset, info.length, info.nullValue),
+      colInfo(m.column(), schema, positions).filter(i => isMinMaxable(i.dataType)).map { info =>
+        (FixateAggDef(FixateAggOp.Min, info.typeCode, info.precision, info.scale, info.offset, info.length, info.nullValue, info.format),
           StructField(s"min_${info.name}", info.dataType, nullable = true))
       }
 
     case m: Max =>
-      colInfo(m.column(), schema, positions).filter(i => isNumeric(i.dataType)).map { info =>
-        (FixateAggDef(FixateAggOp.Max, info.typeCode, info.precision, info.scale, info.offset, info.length, info.nullValue),
+      colInfo(m.column(), schema, positions).filter(i => isMinMaxable(i.dataType)).map { info =>
+        (FixateAggDef(FixateAggOp.Max, info.typeCode, info.precision, info.scale, info.offset, info.length, info.nullValue, info.format),
           StructField(s"max_${info.name}", info.dataType, nullable = true))
       }
 
@@ -115,7 +116,7 @@ object FixateAggregateCompiler {
   private case class ColInfo(
       name: String, dataType: DataType, typeCode: Byte,
       precision: Byte, scale: Byte, offset: Int, length: Int,
-      nullValue: Option[String])
+      nullValue: Option[String], format: Option[String])
 
   private def colInfo(
       expr: org.apache.spark.sql.connector.expressions.Expression,
@@ -135,7 +136,24 @@ object FixateAggregateCompiler {
               if (field.metadata != null && field.metadata.contains("null_value"))
                 Some(field.metadata.getString("null_value"))
               else None
-            ColInfo(name, field.dataType, tc, p, s, offset, length, nullValue)
+            val rawFormat =
+              if (field.metadata != null && field.metadata.contains("format"))
+                field.metadata.getString("format")
+              else ""
+            // For a Timestamp column, apply the per-column timezone resolution so MIN/MAX/COUNT
+            // over it respect the same instant as the full-parse path. Other types pass through.
+            val format = field.dataType match {
+              case TimestampType =>
+                val timezone =
+                  if (field.metadata != null && field.metadata.contains("timezone"))
+                    Some(field.metadata.getString("timezone"))
+                  else None
+                val eff = FixateSchemaCompiler.effectiveTimestampFormat(rawFormat, timezone)
+                if (eff.nonEmpty) Some(eff) else None
+              case _ =>
+                if (rawFormat.nonEmpty) Some(rawFormat) else None
+            }
+            ColInfo(name, field.dataType, tc, p, s, offset, length, nullValue, format)
           }
         }
       }
@@ -155,7 +173,18 @@ object FixateAggregateCompiler {
     case _ => false
   }
 
+  /** Types Fixate can MIN/MAX natively: the numerics plus the ordered Date/Timestamp
+   * (compared as epoch days/micros) and Boolean (false < true). */
+  private def isMinMaxable(dt: DataType): Boolean = dt match {
+    case DateType | TimestampType | BooleanType => true
+    case other                                  => isNumeric(other)
+  }
+
   private def fieldType(dt: DataType): Option[Byte] = dt match {
+    // String is included so COUNT(col) can push (it only needs null detection, which the
+    // native CountCol path does for any leaf type). SUM/MIN/MAX still decline on String via
+    // their sumType / isMinMaxable filters, so String never reaches a numeric accumulator.
+    case StringType     => Some(FixateFieldType.String)
     case IntegerType    => Some(FixateFieldType.Int)
     case LongType       => Some(FixateFieldType.Long)
     case _: DecimalType => Some(FixateFieldType.Decimal)
@@ -163,6 +192,9 @@ object FixateAggregateCompiler {
     case FloatType      => Some(FixateFieldType.Float)
     case ShortType      => Some(FixateFieldType.Short)
     case ByteType       => Some(FixateFieldType.ByteType)
+    case DateType       => Some(FixateFieldType.Date)
+    case TimestampType  => Some(FixateFieldType.Timestamp)
+    case BooleanType    => Some(FixateFieldType.Boolean)
     case _              => None
   }
 

@@ -111,14 +111,14 @@ object PerformanceBenchmark {
       System.getProperty("benchmark.run.baseline2", "false").toBoolean
     val numFiles = System.getProperty("benchmark.num.files", "5").toInt
 
-    // Layout selects the record shape: "flat" (110 scalar columns) or "nested"
-    // (flat + 30 struct/array/array-of-struct columns). Files live under
-    // <benchmarkDir>/<layout>/ so the two layouts coexist.
+    // Layout selects the record shape: "flat" (140 scalar columns, covering every flat
+    // parse path) or "nested" (flat + 30 struct/array/array-of-struct columns). Files live
+    // under <benchmarkDir>/<layout>/ so the two layouts coexist.
     val layout = System.getProperty("benchmark.layout", "nested").toLowerCase
     val flat = layout == "flat"
     val schema =
       if (flat) BenchmarkSchema.flatSchema else BenchmarkSchema.wideSchema
-    val recordLen = if (flat) 1151 else 1391
+    val recordLen = if (flat) 1711 else 1951
     val typeDir = new File(benchmarkDir, layout)
 
     println(
@@ -163,11 +163,17 @@ object PerformanceBenchmark {
       schema: org.apache.spark.sql.types.StructType
   ): DataFrame = {
     val path = new File(typeDir, "benchmark_*.gz").getAbsolutePath
+    // RB1 (compressed-input ring) and the reader's IO chunk are tunable for the benchmark.
+    // Default RB1 = 16 MB (8x the IO chunk) — keeps the inflate consumer fed and cuts the
+    // wrap-around copy / producer-stall frequency. io_buffer_size default 4 MB.
+    val rb1Size = System.getProperty("benchmark.rb1.size", (16 * 1024 * 1024).toString)
+    val ioBufSize = System.getProperty("benchmark.io.buffer", (4 * 1024 * 1024).toString)
     val readDf = spark.read
       .format("io.codeberg.hectormiguel.spark.fixate.FixateDataSource")
       .option("compression", "gzip")
       .schema(schema)
-      .option("io_buffer_size", (2 * 1024 * 1024).toString)
+      .option("io_buffer_size", ioBufSize)
+      .option("rb1_size", rb1Size)
       .load(path)
     println("=== SAMPLE DATAFRAME ===")
     readDf.show(5, truncate = false)
@@ -218,8 +224,10 @@ object PerformanceBenchmark {
           (df: DataFrame) => df.select(prunedColumns.map(col): _*)),
         (3, "PHASE 3: LIMIT QUERY (100,000 ROWS)",
           (df: DataFrame) => df.limit(100000)),
-        (4, "PHASE 4: PREDICATE PUSHDOWN (str_1 = 'str_val')",
-          (df: DataFrame) => df.filter("str_1 = 'str_val'")),
+        // str_1 cycles through strval_0..strval_9, so this matches ~10% of rows — a real
+        // selective string-predicate pushdown (not the all-matching no-op it used to be).
+        (4, "PHASE 4: PREDICATE PUSHDOWN (str_1 = 'strval_3', ~10% selective)",
+          (df: DataFrame) => df.filter("str_1 = 'strval_3'")),
         (5, "PHASE 5: COUNT(*) AGGREGATE",
           (df: DataFrame) => df.agg(countAgg.head, countAgg.tail: _*)),
         (6, "PHASE 6: SUM AGGREGATE (7 NUMERIC COLUMNS)",
@@ -245,6 +253,10 @@ object PerformanceBenchmark {
       .map(_.toInt)
       .toSet
 
+    // Measurement iterations per phase (-Dbenchmark.runs, default 3) — bump it for tighter
+    // averages when the per-run variance matters.
+    val numRuns = System.getProperty("benchmark.runs", "3").toInt
+
     val results = phases.filter(p => selected.contains(p._1)).map {
       case (_, label, op) =>
         (
@@ -254,7 +266,7 @@ object PerformanceBenchmark {
             () => op(readDf),
             () => baselineDfOpt.map(op),
             () => baseline2DfOpt.map(op),
-            3,
+            numRuns,
             ctx.spark,
             ctx.listener
           )

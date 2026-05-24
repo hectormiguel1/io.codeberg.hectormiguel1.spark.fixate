@@ -18,11 +18,13 @@ all: libfixate_core.so fixate_generator
 zlib-ng: $(ZLIB_STATIC)
 
 $(ZLIB_STATIC):
-	@if [ ! -d "$(ZLIB_DIR)" ]; then \
+	@if [ ! -f "$(ZLIB_DIR)/CMakeLists.txt" ]; then \
+		echo "zlib-ng source missing — cloning..."; \
+		rm -rf $(ZLIB_DIR); \
 		git clone --depth 1 https://github.com/zlib-ng/zlib-ng.git $(ZLIB_DIR); \
 	fi
 	mkdir -p $(ZLIB_DIR)/build
-	cd $(ZLIB_DIR)/build && cmake -DZLIB_COMPAT=ON -DBUILD_TESTING=OFF -DCMAKE_BUILD_TYPE=Release ..
+	cd $(ZLIB_DIR)/build && cmake -DZLIB_COMPAT=ON -DBUILD_TESTING=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_BUILD_TYPE=Release ..
 	cd $(ZLIB_DIR)/build && cmake --build . --config Release
 
 libfixate_core.so: $(ZLIB_STATIC) src/*.odin src/*/*.odin
@@ -38,12 +40,31 @@ libfixate_core_arm64.so: src/*.odin
 			git clone --depth 1 https://github.com/zlib-ng/zlib-ng.git $(ZLIB_DIR); \
 		fi; \
 		if [ ! -f zlib-ng/build-arm64/libz.a ]; then \
-			mkdir -p zlib-ng/build-arm64 && (cd zlib-ng/build-arm64 && cmake -DZLIB_COMPAT=ON -DBUILD_TESTING=OFF -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=aarch64 -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc -DCMAKE_BUILD_TYPE=Release .. && make -j$$(nproc)); \
+			mkdir -p zlib-ng/build-arm64 && (cd zlib-ng/build-arm64 && cmake -DZLIB_COMPAT=ON -DBUILD_TESTING=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=aarch64 -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc -DCMAKE_BUILD_TYPE=Release .. && make -j$$(nproc)); \
 		fi; \
 		odin build src -build-mode:obj -target:linux_arm64 -out:fixate_core_arm64.o $(ODIN_FLAGS) && \
 		aarch64-linux-gnu-gcc -shared -o libfixate_core_arm64.so fixate_core_arm64.o zlib-ng/build-arm64/libz.a -lpthread; \
 	else \
 		echo "Skipping ARM64 cross-compile (aarch64-linux-gnu-gcc not found)"; \
+	fi
+
+# x86_64 Linux library. When the host is already x86_64, `all` produces it (skip here).
+# Otherwise (e.g. building on an arm64 host) cross-compile with x86_64-linux-gnu-gcc.
+libfixate_core_amd64.so: src/*.odin src/*/*.odin
+	@if [ "$$(uname -m)" = "x86_64" ]; then \
+		echo "Host is x86_64 — linux_x64 comes from 'all'; skipping amd64 cross target."; \
+	elif command -v x86_64-linux-gnu-gcc >/dev/null 2>&1; then \
+		echo "Found x86_64-linux-gnu-gcc, cross-compiling x86_64 library..."; \
+		if [ ! -d "$(ZLIB_DIR)" ]; then \
+			git clone --depth 1 https://github.com/zlib-ng/zlib-ng.git $(ZLIB_DIR); \
+		fi; \
+		if [ ! -f zlib-ng/build-amd64/libz.a ]; then \
+			rm -rf zlib-ng/build-amd64 && mkdir -p zlib-ng/build-amd64 && (cd zlib-ng/build-amd64 && cmake -DZLIB_COMPAT=ON -DBUILD_TESTING=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=x86_64 -DCMAKE_C_COMPILER=x86_64-linux-gnu-gcc -DCMAKE_BUILD_TYPE=Release .. && make -j$$(nproc)); \
+		fi; \
+		odin build src -build-mode:obj -target:linux_amd64 -out:fixate_core_amd64.o $(ODIN_FLAGS) && \
+		x86_64-linux-gnu-gcc -shared -o libfixate_core_amd64.so fixate_core_amd64.o zlib-ng/build-amd64/libz.a -lpthread; \
+	else \
+		echo "Skipping x86_64 cross-compile (x86_64-linux-gnu-gcc not found)"; \
 	fi
 
 fixate_core.dll: src/*.odin
@@ -53,7 +74,7 @@ fixate_core.dll: src/*.odin
 			git clone --depth 1 https://github.com/zlib-ng/zlib-ng.git $(ZLIB_DIR); \
 		fi; \
 		if [ ! -f zlib-ng/build-win64/libz.a ]; then \
-			rm -rf zlib-ng/build-win64 && mkdir -p zlib-ng/build-win64 && (cd zlib-ng/build-win64 && cmake -DZLIB_COMPAT=ON -DBUILD_TESTING=OFF -DCMAKE_SYSTEM_NAME=Windows -DCMAKE_C_COMPILER=x86_64-w64-mingw32-gcc -DCMAKE_CXX_COMPILER=x86_64-w64-mingw32-g++ -DCMAKE_BUILD_TYPE=Release .. && make -j$$(nproc)); \
+			rm -rf zlib-ng/build-win64 && mkdir -p zlib-ng/build-win64 && (cd zlib-ng/build-win64 && cmake -DZLIB_COMPAT=ON -DBUILD_TESTING=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_SYSTEM_NAME=Windows -DCMAKE_C_COMPILER=x86_64-w64-mingw32-gcc -DCMAKE_CXX_COMPILER=x86_64-w64-mingw32-g++ -DCMAKE_BUILD_TYPE=Release .. && make -j$$(nproc)); \
 		fi; \
 		odin build src -build-mode:obj -target:windows_amd64 -out:fixate_core_win64.o $(ODIN_FLAGS) && \
 		x86_64-w64-mingw32-gcc -shared -o fixate_core.dll fixate_core_win64.o zlib-ng/build-win64/libz.a -lbcrypt -lsynchronization -lntdll; \
@@ -91,5 +112,5 @@ test: $(ZLIB_STATIC)
 	odin test src -extra-linker-flags:"$(ZLIB_STATIC) -lpthread"
 
 clean:
-	rm -f libfixate_core.so libfixate_core_arm64.so fixate_core.dll libfixate_core_darwin_amd64.dylib libfixate_core_darwin_arm64.dylib fixate_generator *.o
+	rm -f libfixate_core.so libfixate_core_amd64.so libfixate_core_arm64.so fixate_core.dll libfixate_core_darwin_amd64.dylib libfixate_core_darwin_arm64.dylib fixate_generator *.o
 	rm -rf $(ZLIB_DIR)/build zlib-ng/build-arm64 zlib-ng/build-win64
