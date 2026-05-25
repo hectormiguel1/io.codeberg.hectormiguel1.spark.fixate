@@ -232,4 +232,15 @@ object NativeLibLoader {
       ValueLayout.ADDRESS
     )
   )
+
+  /** MethodHandle for native `fixate_set_predicate_nodes` (engine, node_count, nodes ptr).
+   *  Installs the V2 predicate tree (AND/OR/NOT over the leaf filters) post-initialize. */
+  val fixate_set_predicate_nodes: MethodHandle = linker.downcallHandle(
+    findAddress("fixate_set_predicate_nodes"),
+    FunctionDescriptor.ofVoid(
+      ValueLayout.ADDRESS,
+      ValueLayout.JAVA_INT,
+      ValueLayout.ADDRESS
+    )
+  )
 }

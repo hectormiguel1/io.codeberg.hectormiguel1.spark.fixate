@@ -5,9 +5,8 @@ import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.connector.read._
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
-import org.apache.spark.sql.sources
 import org.apache.spark.util.{SerializableConfiguration, LongAccumulator}
-import io.codeberg.hectormiguel.spark.fixate.compiler.FixateAggSpec
+import io.codeberg.hectormiguel.spark.fixate.compiler.{FixateAggSpec, FixatePredicateCompiler}
 
 /**
  * Defines the physical batch scan execution unit.
@@ -16,7 +15,7 @@ import io.codeberg.hectormiguel.spark.fixate.compiler.FixateAggSpec
  * @param prunedSchema Pruned columns schema.
  * @param options Case-insensitive scan options.
  * @param limitValue Limit value pushed down.
- * @param pushedFilters Filters pushed down.
+ * @param program Compiled native filter program (leaf comparisons + AND/OR/NOT node tree).
  * @param aggSpec Pushed aggregate spec, if any.
  */
 class FixateBatch(
@@ -24,7 +23,7 @@ class FixateBatch(
     val prunedSchema: StructType,
     val options: CaseInsensitiveStringMap,
     val limitValue: Int,
-    val pushedFilters: Array[sources.Filter],
+    val program: FixatePredicateCompiler.PredicateProgram,
     val aggSpec: Option[FixateAggSpec] = None,
     val uncompressedAcc: LongAccumulator = null
 ) extends Batch {
@@ -52,6 +51,6 @@ class FixateBatch(
     val optionsMap = new util.HashMap[String, String](options)
     val hadoopConf = SparkSession.active.sparkContext.hadoopConfiguration
     val serializableConf = new SerializableConfiguration(hadoopConf)
-    new FixatePartitionReaderFactory(originalSchema, prunedSchema, optionsMap, serializableConf, limitValue, pushedFilters, aggSpec, uncompressedAcc)
+    new FixatePartitionReaderFactory(originalSchema, prunedSchema, optionsMap, serializableConf, limitValue, program, aggSpec, uncompressedAcc)
   }
 }

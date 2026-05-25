@@ -104,6 +104,11 @@ FixateAggDef :: struct #packed {
 // in EngineInstance (part of the single arena allocation) — no post-init allocation.
 MAX_AGGS :: 64
 
+// MAX_PREDICATE_NODES bounds the V2 predicate-tree node array so it fits the arena reserve
+// computed in fixate_get_required_memory_size. The Scala compiler declines larger trees (Spark
+// evaluates them post-scan), so this is a safety clamp, not a hard query limit.
+MAX_PREDICATE_NODES :: 1024
+
 // AggState holds the running accumulator for a single aggregate definition.
 AggState :: struct {
     // Integer accumulator for integral types (Byte/Short/Int/Long/Date/Timestamp)
@@ -247,6 +252,12 @@ EngineInstance :: struct {
     emitted_count:      i32,
     filter_count:       i32,
     filters:            []bp.FilterDefinition,
+    // Optional predicate TREE composing filters[] with AND/OR/NOT (V2 Predicate pushdown).
+    // When node_count == 0 the engine ANDs all filters[] (legacy / pure-conjunction parity);
+    // otherwise it evaluates the tree from the root at nodes[node_count-1]. Populated post-init
+    // by fixate_set_predicate_nodes (copied into the arena, no hot-path allocation).
+    node_count:         i32,
+    nodes:              []bp.FilterNode,
     dispatch:           Dispatch,
     schedule:           bp.ParseSchedule,
     // The record currently being parsed. Set once per record in parse_normal_fields so the

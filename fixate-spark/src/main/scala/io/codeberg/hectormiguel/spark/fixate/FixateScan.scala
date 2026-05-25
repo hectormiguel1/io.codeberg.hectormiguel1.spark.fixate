@@ -2,13 +2,14 @@ package io.codeberg.hectormiguel.spark.fixate
 
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.connector.read._
+import org.apache.spark.sql.connector.expressions.{Expressions, NamedReference}
+import org.apache.spark.sql.connector.expressions.filter.Predicate
 import org.apache.spark.sql.connector.metric.CustomMetric
-import org.apache.spark.sql.types.StructType
+import org.apache.spark.sql.types._
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
-import org.apache.spark.sql.sources
 import org.apache.spark.util.LongAccumulator
 import io.codeberg.hectormiguel.spark.fixate.metric._
-import io.codeberg.hectormiguel.spark.fixate.compiler.FixateAggSpec
+import io.codeberg.hectormiguel.spark.fixate.compiler.{FixateAggSpec, FixateFilterCompiler, FixatePredicateCompiler}
 
 /**
  * Defines the logical scan for the pruned schema.
@@ -17,7 +18,7 @@ import io.codeberg.hectormiguel.spark.fixate.compiler.FixateAggSpec
  * @param prunedSchema Schema with pruned columns.
  * @param options Scan options.
  * @param limitValue Limit value pushed down.
- * @param pushedFilters Filters pushed down.
+ * @param pushedPredicates V2 predicates pushed down (the static ones reported by the builder).
  * @param aggSpec Pushed aggregate spec; when present its partial schema is the read schema.
  */
 class FixateScan(
@@ -25,14 +26,20 @@ class FixateScan(
     val prunedSchema: StructType,
     val options: CaseInsensitiveStringMap,
     val limitValue: Int,
-    val pushedFilters: Array[sources.Filter],
+    val pushedPredicates: Array[Predicate],
     val aggSpec: Option[FixateAggSpec] = None
-) extends Scan with SupportsReportStatistics {
+) extends Scan with SupportsReportStatistics with SupportsRuntimeV2Filtering {
+
+  // Runtime (dynamic) predicates supplied by Spark at execution time — e.g. the matching join
+  // keys derived from the broadcast side of a star-schema join (SupportsRuntimeV2Filtering).
+  // Spark calls filter() on this single Scan instance before toBatch(), so they are AND-combined
+  // with the static predicates into the batch's native filter program: the per-partition engine
+  // then prunes fact rows that cannot match, with no user-written filter.
+  @volatile private var runtimePredicates: Array[Predicate] = Array.empty
 
   // Driver-side accumulator summing each task's uncompressed (decompressed) bytes, read from
-  // the native engine at task end. Unlike the DSv2 custom metric (which Spark does not surface
-  // as a task accumulable), a named accumulator reliably appears in SparkListenerTaskEnd, so
-  // benchmarks/tooling can read the total uncompressed footprint of the scan.
+  // the native engine at task end. A named accumulator reliably appears in SparkListenerTaskEnd,
+  // so benchmarks/tooling can read the total uncompressed footprint of the scan.
   private val uncompressedAcc: LongAccumulator =
     SparkSession.active.sparkContext.longAccumulator("fixate_uncompressed_bytes")
 
@@ -55,26 +62,63 @@ class FixateScan(
   }
 
   /**
-   * Creates the batch representation.
-   *
-   * @return A Batch instance.
+   * Compiles the static + runtime predicates into the native filter program (leaf comparisons +
+   * AND/OR/NOT node tree). Compiling the union here means static pushdown and runtime/DPP filters
+   * compose conjunctively and uniformly — `FixatePredicateCompiler` ANDs all top-level predicates.
    */
-  override def toBatch(): Batch = {
-    new FixateBatch(originalSchema, prunedSchema, options, limitValue, pushedFilters, aggSpec, uncompressedAcc)
+  private def compiledProgram(): FixatePredicateCompiler.PredicateProgram = {
+    val all = if (runtimePredicates.isEmpty) pushedPredicates else pushedPredicates ++ runtimePredicates
+    if (all.isEmpty) FixatePredicateCompiler.PredicateProgram.empty
+    else {
+      val positions = FixateFilterCompiler.fieldPositions(originalSchema, options)
+      FixatePredicateCompiler.compile(all, originalSchema, positions).program
+    }
   }
 
   /**
-   * Scan description shown in the physical plan, following the same `Key: value`
-   * convention as Spark's built-in DataSource V2 scans (FileScan / JDBCScan):
-   * only-present pushdowns are listed, then ReadSchema. Appears after Spark's
-   * `BatchScan <table>[output]` prefix in the plan.
-   *
-   * @return A formatted description string.
+   * Creates the batch representation.
+   */
+  override def toBatch(): Batch = {
+    new FixateBatch(originalSchema, prunedSchema, options, limitValue, compiledProgram(), aggSpec, uncompressedAcc)
+  }
+
+  /**
+   * Columns Spark may supply a runtime filter for (SupportsRuntimeV2Filtering). We advertise the
+   * top-level columns whose type the native In filter supports (Int/Long/Short/Byte/String) — the
+   * plausible join keys of a fixed-width fact table. (Timestamp is excluded for tz parity, see
+   * ENH-004; Date/Boolean/float In are not yet supported by the native In comparator.) Declined
+   * entirely when an aggregate is pushed (the scan then emits partial rows, not filterable data).
+   */
+  override def filterAttributes(): Array[NamedReference] = {
+    if (aggSpec.isDefined) return Array.empty
+    readSchema().fields.collect {
+      case f if isRuntimeFilterable(f.dataType) => Expressions.column(f.name)
+    }
+  }
+
+  /**
+   * Receives runtime predicates (typically `In(joinKey, broadcastKeys)`) at execution time.
+   * Stored here and AND-combined into the batch's program by toBatch(); each compiles through the
+   * same predicate compiler as a static predicate (an uncompilable one is simply dropped — the
+   * join itself is the correctness backstop, so a dropped runtime filter only forgoes pruning).
+   */
+  override def filter(predicates: Array[Predicate]): Unit = {
+    runtimePredicates = if (predicates == null) Array.empty else predicates
+  }
+
+  private def isRuntimeFilterable(dt: DataType): Boolean = dt match {
+    case IntegerType | LongType | ShortType | ByteType | StringType => true
+    case _ => false
+  }
+
+  /**
+   * Scan description shown in the physical plan: pushed predicates, aggregation, limit, then
+   * ReadSchema — mirroring Spark's built-in DataSource V2 scans.
    */
   override def description(): String = {
     val parts = scala.collection.mutable.ArrayBuffer.empty[String]
-    if (pushedFilters.nonEmpty) {
-      parts += s"PushedFilters: [${pushedFilters.mkString(", ")}]"
+    if (pushedPredicates.nonEmpty) {
+      parts += s"PushedFilters: [${pushedPredicates.map(_.describe()).mkString(", ")}]"
     }
     aggSpec.foreach { spec =>
       parts += s"PushedAggregation: [${spec.partialSchema.fieldNames.mkString(", ")}]"
@@ -88,8 +132,6 @@ class FixateScan(
 
   /**
    * Defines supported custom task metrics.
-   *
-   * @return Array of CustomMetric objects.
    */
   override def supportedCustomMetrics(): Array[CustomMetric] = {
     Array(

@@ -32,7 +32,7 @@ case class FixateReaderContext(
     options: util.Map[String, String],
     serializableConf: SerializableConfiguration,
     limit: Int,
-    pushedFilters: Array[sources.Filter],
+    program: FixatePredicateCompiler.PredicateProgram,
     aggSpec: Option[io.codeberg.hectormiguel.spark.fixate.compiler.FixateAggSpec] = None,
     uncompressedAcc: org.apache.spark.util.LongAccumulator = null
 )
@@ -208,6 +208,24 @@ class FixatePartitionReader(
   }
 
   /**
+   * Marshals the V2 predicate-tree nodes into an off-heap FilterNode[] segment for
+   * fixate_set_predicate_nodes. Each node is 12 bytes: kind(u8) + pad(3) + child_a(i32) +
+   * child_b(i32). The root is the last node (post-order materialization).
+   */
+  private def allocateNodesSegment(nodes: Array[FixatePredicateCompiler.CompiledNode], arena: Arena): MemorySegment = {
+    val nodeSize = Layouts.FilterNodeLayout.byteSize()
+    val seg = arena.allocate(nodeSize * nodes.length, 4)
+    for (i <- nodes.indices) {
+      val n = nodes(i)
+      val off = i * nodeSize
+      seg.set(ValueLayout.JAVA_BYTE, off + 0, n.kind)
+      seg.set(ValueLayout.JAVA_INT, off + 4, n.childA)
+      seg.set(ValueLayout.JAVA_INT, off + 8, n.childB)
+    }
+    seg
+  }
+
+  /**
    * Validates that the requested native parser memory footprint fits inside JVM limits.
    *
    * @param requiredMemorySize The estimated native memory requirement in bytes.
@@ -279,21 +297,30 @@ class FixatePartitionReader(
    * Initializes the native parser engine downcall setup.
    */
   private def initializeNativeEngine(): Unit = {
-    // Compile filters against the ORIGINAL schema (not the pruned one) so a filter on a
-    // column excluded from the projection still resolves its byte offset/length.
-    val pushedFiltersList = FixateFilterCompiler.compileFilters(pushedFilters, originalSchema, options)
-    val filtersSegment = allocateFiltersSegment(pushedFiltersList, arena)
-    val reqMem = getRequiredMemory(pushedFiltersList.length, filtersSegment)
-    
+    // The leaf comparisons were already compiled (against the ORIGINAL schema's byte offsets) by
+    // FixatePredicateCompiler in FixateScan, so a filter on a pruned column still resolves; the
+    // reader only marshals them. The parallel node tree (program.nodes) composes them with
+    // AND/OR/NOT and is installed post-init via fixate_set_predicate_nodes.
+    val leaves = program.leaves
+    val filtersSegment = allocateFiltersSegment(leaves, arena)
+    val reqMem = getRequiredMemory(leaves.length, filtersSegment)
+
     checkMemoryLimit(reqMem)
-    
+
     val nativeArenaSegment = arena.allocate(reqMem, 64)
-    engineHandle = callFixateInitialize(pushedFiltersList.length, filtersSegment, nativeArenaSegment, reqMem)
-    
+    engineHandle = callFixateInitialize(leaves.length, filtersSegment, nativeArenaSegment, reqMem)
+
     if (engineHandle == null || engineHandle.address() == 0) {
       throw new RuntimeException("Failed to initialize native Fixate engine instance")
     }
-    
+
+    // Install the V2 predicate tree (OR/AND/NOT). Empty ⇒ engine ANDs the leaves (flat parity).
+    if (program.nodes.nonEmpty) {
+      val nodesSegment = allocateNodesSegment(program.nodes, arena)
+      NativeLibLoader.fixate_set_predicate_nodes.invoke(
+        engineHandle, JInteger.valueOf(program.nodes.length), nodesSegment)
+    }
+
     setupRingBuffer1(NativeLibLoader.fixate_get_raw_buffer_address.invoke(engineHandle).asInstanceOf[MemorySegment])
     rowPtrsSegment = arena.allocate(ValueLayout.JAVA_LONG.byteSize() * maxBatch, 8)
     rowSizesSegment = arena.allocate(ValueLayout.JAVA_INT.byteSize() * maxBatch, 4)

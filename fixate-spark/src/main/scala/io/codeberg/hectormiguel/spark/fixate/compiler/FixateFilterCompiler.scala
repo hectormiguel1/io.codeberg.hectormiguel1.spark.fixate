@@ -2,6 +2,9 @@ package io.codeberg.hectormiguel.spark.fixate.compiler
 
 import org.apache.spark.sql.sources
 import org.apache.spark.sql.types._
+import org.apache.spark.sql.connector.expressions.{Expression, Literal, NamedReference}
+import org.apache.spark.sql.connector.expressions.filter.Predicate
+import org.apache.spark.unsafe.types.UTF8String
 import io.codeberg.hectormiguel.spark.fixate.jni.FixateFieldType
 
 /**
@@ -88,6 +91,67 @@ object FixateFilterCompiler {
     case sources.In(attr, values)                => buildInFilter(attr, values, schema, positions)
     case sources.StringStartsWith(attr, prefix)  => buildStartsWithFilter(attr, prefix, schema, positions)
     case _                                       => None
+  }
+
+  /**
+   * V2 (Proposal 00): compiles a single LEAF V2 `Predicate` (a comparison, IS_NULL/IS_NOT_NULL,
+   * IN, or STARTS_WITH over a top-level column and literal operands) to a PushedFilter, reusing
+   * the exact same per-type builders and guardrails (FIX-002 all-or-nothing, AUDIT-D001 window,
+   * FIX-015 NaN, etc.) as the V1 path. AND/OR/NOT are handled by FixatePredicateCompiler, which
+   * calls this for the leaves. Returns None for anything not pushable (col-vs-col, nested ref,
+   * unsupported op/type, non-literal operand) so the whole predicate falls back to Spark.
+   */
+  def compilePredicateLeaf(
+      p: Predicate,
+      schema: StructType,
+      positions: Map[String, (Int, Int)]
+  ): Option[PushedFilter] = {
+    val ch = p.children()
+    p.name() match {
+      case op @ ("=" | "<" | "<=" | ">" | ">=") if ch.length == 2 =>
+        for {
+          attr <- refName(ch(0)); v <- litValue(ch(1))
+          pf <- buildPushedFilter(attr, cmpOpCode(op), v, schema, positions)
+        } yield pf
+      case "IS_NULL" if ch.length == 1 =>
+        refName(ch(0)).flatMap(a => buildOperandlessFilter(a, 5.toByte, schema, positions))
+      case "IS_NOT_NULL" if ch.length == 1 =>
+        refName(ch(0)).flatMap(a => buildOperandlessFilter(a, 6.toByte, schema, positions))
+      case "STARTS_WITH" if ch.length == 2 =>
+        for {
+          attr <- refName(ch(0)); v <- litValue(ch(1)) if v != null
+          pf <- buildStartsWithFilter(attr, v.toString, schema, positions)
+        } yield pf
+      case "IN" if ch.length >= 2 =>
+        refName(ch(0)).flatMap { attr =>
+          val vals = ch.drop(1).map(litValue)
+          if (vals.exists(_.isEmpty)) None
+          else buildInFilter(attr, vals.map(_.get), schema, positions)
+        }
+      case _ => None
+    }
+  }
+
+  private def cmpOpCode(name: String): Byte = name match {
+    case "="  => 0; case "<"  => 1; case "<=" => 2; case ">"  => 3; case ">=" => 4
+  }
+
+  /** Extracts a single-part (top-level) column name from a V2 NamedReference; None for a nested
+   *  or non-reference expression (we only push top-level columns). */
+  private def refName(e: Expression): Option[String] = e match {
+    case r: NamedReference if r.fieldNames().length == 1 => Some(r.fieldNames()(0))
+    case _ => None
+  }
+
+  /** Converts a V2 literal operand to the external value the per-type builders expect (Catalyst
+   *  stores Strings as UTF8String; Dates as epoch-day Int; Decimals as Spark Decimal — all of
+   *  which the builders already handle). None for a non-literal operand (e.g. col-vs-col). */
+  private def litValue(e: Expression): Option[Any] = e match {
+    case l: Literal[_] => l.value() match {
+      case u: UTF8String => Some(u.toString)
+      case other         => Some(other)
+    }
+    case _ => None
   }
 
   /**

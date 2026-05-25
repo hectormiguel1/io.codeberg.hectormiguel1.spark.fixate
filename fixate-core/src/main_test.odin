@@ -2331,3 +2331,113 @@ test_capabilities_populated :: proc(t: ^testing.T) {
     fixate_destroy(engine_ptr)
     context = saved_context
 }
+
+// ---------------------------------------------------------------------------
+// R2 (DPP / large In): fixate_get_required_memory_size must reserve the ACTUAL
+// per-filter val_str_len (the In value-set blob), not a flat slack — otherwise a
+// large runtime-DPP key set deep-copied at init_filters would over-run the arena.
+// ---------------------------------------------------------------------------
+@test
+test_r2_large_in_filter_sizing :: proc(t: ^testing.T) {
+    children := [2]bp.FieldDefinition {
+        { type_code = .String, offset = 0, length = 5 },
+        { type_code = .Long,   offset = 5, length = 12 },
+    }
+    blueprint := bp.FieldDefinition {
+        type_code = .Struct, offset = 0, length = 17,
+        nested_fields = transmute([^]bp.FieldDefinition)&children[0], field_count = 2,
+    }
+    config := eng.EngineConfig {
+        mode = .FailFast, compressed = false, corrupt_field_idx = -1,
+        record_length = 0, header_field_idx = -1, trailer_field_idx = -1, record_type_col_idx = -1,
+    }
+
+    size0 := fixate_get_required_memory_size(&blueprint, nil, nil, &config, 1024, 0, 0, nil, 1024 * 1024)
+
+    // A large In blob (e.g. 4000 packed i64 keys = 32000 bytes), like a broadcast DPP key set.
+    BLOB :: 32000
+    blob := make([]u8, BLOB); defer delete(blob)
+    filt := bp.FilterDefinition {
+        field_idx = 1, type_code = .Long, op = .In,
+        val_int = 4000,
+        val_str_ptr = raw_data(blob), val_str_len = BLOB,
+        src_offset = 5, src_length = 12,
+    }
+    size1 := fixate_get_required_memory_size(&blueprint, nil, nil, &config, 1024, 0, 1, &filt, 1024 * 1024)
+
+    // The size with the filter must exceed the size without it by at least the blob length,
+    // so init_filters' deep copy of the blob fits inside the caller-allocated arena.
+    testing.expect(t, size1 - size0 >= BLOB,
+        fmt.tprintf("R2: arena must grow by >= blob (%d), grew by %d", BLOB, size1 - size0))
+}
+
+// ---------------------------------------------------------------------------
+// V2 Predicate pushdown: a predicate TREE (Or over two EqualTo leaves) set via
+// fixate_set_predicate_nodes must evaluate with OR semantics — something the flat
+// AND-only filter list cannot express. id == "00005" OR id == "00007".
+// ---------------------------------------------------------------------------
+@test
+test_predicate_tree_or :: proc(t: ^testing.T) {
+    saved_context := context
+
+    children := [2]bp.FieldDefinition {
+        { type_code = .String, offset = 0, length = 5 },
+        { type_code = .String, offset = 5, length = 5 },
+    }
+    blueprint := bp.FieldDefinition {
+        type_code = .Struct, offset = 0, length = 10,
+        nested_fields = transmute([^]bp.FieldDefinition)&children[0], field_count = 2,
+    }
+    config := eng.EngineConfig {
+        mode = .FailFast, compressed = false, corrupt_field_idx = -1,
+        record_length = 0, header_field_idx = -1, trailer_field_idx = -1, record_type_col_idx = -1,
+    }
+
+    // Two EqualTo leaves on the id column (offset 0, len 5).
+    v0 := transmute([]u8)string("00005")
+    v1 := transmute([]u8)string("00007")
+    filts := [2]bp.FilterDefinition {
+        { field_idx = 0, type_code = .String, op = .EqualTo, val_str_ptr = raw_data(v0), val_str_len = 5, src_offset = 0, src_length = 5 },
+        { field_idx = 0, type_code = .String, op = .EqualTo, val_str_ptr = raw_data(v1), val_str_len = 5, src_offset = 0, src_length = 5 },
+    }
+    // Tree: nodes[0]=Leaf(0), nodes[1]=Leaf(1), nodes[2]=Or(0,1). Root = last node.
+    nodes := [3]bp.FilterNode {
+        { kind = .Leaf, child_a = 0 },
+        { kind = .Leaf, child_a = 1 },
+        { kind = .Or,   child_a = 0, child_b = 1 },
+    }
+
+    // 5 records; ids: 00000, 00005, 00007, 00009, 00005. OR matches rec1, rec2, rec4 => 3 rows.
+    data := transmute([]u8)string("00000AAAAA\n00005BBBBB\n00007CCCCC\n00009DDDDD\n00005EEEEE\n")
+
+    size := fixate_get_required_memory_size(&blueprint, nil, nil, &config, 1024, 0, 2, &filts[0], 1024 * 1024)
+    arena_buf := make([]u8, size); defer delete(arena_buf)
+    engine_ptr := fixate_initialize(&blueprint, nil, nil, &config, 1024, '\n', raw_data(arena_buf), len(arena_buf), 0, 2, &filts[0], 1024 * 1024)
+    context = saved_context
+    testing.expect(t, engine_ptr != nil, "engine")
+
+    fixate_set_predicate_nodes(engine_ptr, 3, &nodes[0])
+    context = saved_context
+
+    rb1_addr := fixate_get_raw_buffer_address(engine_ptr)
+    rb1_hdr := transmute(^rb.RingBuffer1Header)rb1_addr
+    rb1_data_ptr := rawptr(uintptr(rb1_addr) + uintptr(size_of(rb.RingBuffer1Header)))
+    mem.copy(rb1_data_ptr, &data[0], len(data))
+    rb1_hdr.write_ptr = i64(len(data))
+    fixate_notify_pushed(engine_ptr)
+    fixate_signal_eof(engine_ptr)
+
+    ptrs:  [64]uintptr
+    sizes: [64]i32
+    total := 0
+    for {
+        r := fixate_next_rows(engine_ptr, 64, raw_data(ptrs[:]), raw_data(sizes[:]))
+        if r > 0 { total += int(r); continue }
+        break
+    }
+    context = saved_context
+    testing.expect(t, total == 3, fmt.tprintf("OR(id=00005, id=00007) should keep 3 rows, got %d", total))
+
+    fixate_destroy(engine_ptr)
+    context = saved_context
+}

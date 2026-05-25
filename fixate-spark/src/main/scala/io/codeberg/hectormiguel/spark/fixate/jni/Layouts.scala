@@ -136,6 +136,17 @@ object Layouts {
     MemoryLayout.paddingLayout(4)
   )
 
+  /** FilterNode struct layout matching Odin (12 bytes): one node of the V2 predicate tree.
+   *  kind: 0=Leaf,1=And,2=Or,3=Not. For Leaf, child_a indexes the FilterDefinition[] array;
+   *  for And/Or, child_a/child_b index the node array; for Not, child_a is the only child.
+   *  Root = the last node. */
+  val FilterNodeLayout: StructLayout = MemoryLayout.structLayout(
+    ValueLayout.JAVA_BYTE.withName("kind"),
+    MemoryLayout.paddingLayout(3),
+    ValueLayout.JAVA_INT.withName("child_a"),
+    ValueLayout.JAVA_INT.withName("child_b")
+  )
+
   /** EngineCapabilities struct layout matching Odin (48 bytes). Populated at engine start and
    *  read once via fixate_get_capabilities to log the runtime optimization tier. */
   val EngineCapabilitiesLayout: StructLayout = MemoryLayout.structLayout(

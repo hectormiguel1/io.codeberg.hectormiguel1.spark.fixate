@@ -539,8 +539,35 @@ check_date_filter :: proc(eng: ^engine.EngineInstance, trimmed: []u8, filter: ^b
 // Allocator behavior:
 //   This procedure does not allocate dynamic memory.
 evaluate_early_filters :: proc(engine: ^engine.EngineInstance, record: []u8) -> bool {
+    // V2 Predicate pushdown: when a node tree is present, evaluate the boolean expression from
+    // its root (the last node). Recursion depth is the (small, init-bounded) tree depth and uses
+    // the C stack, not the allocator, so the panic-allocator/no-hot-path-alloc invariant holds.
+    if engine.node_count > 0 {
+        return eval_predicate_node(engine, record, int(engine.node_count) - 1)
+    }
+    // Legacy / pure-conjunction parity: AND all leaf filters, short-circuiting on first failure.
     for i in 0..<engine.filter_count {
         if !check_single_filter(engine, record, &engine.filters[i]) do return false
+    }
+    return true
+}
+
+// eval_predicate_node evaluates the predicate tree node at `idx`. Leaves dispatch to
+// check_single_filter on filters[child_a]; And/Or short-circuit over their two child nodes; Not
+// negates its single child. No dynamic allocation.
+eval_predicate_node :: proc(engine: ^engine.EngineInstance, record: []u8, idx: int) -> bool {
+    n := &engine.nodes[idx]
+    switch n.kind {
+    case .Leaf:
+        return check_single_filter(engine, record, &engine.filters[n.child_a])
+    case .Not:
+        return !eval_predicate_node(engine, record, int(n.child_a))
+    case .And:
+        return eval_predicate_node(engine, record, int(n.child_a)) &&
+               eval_predicate_node(engine, record, int(n.child_b))
+    case .Or:
+        return eval_predicate_node(engine, record, int(n.child_a)) ||
+               eval_predicate_node(engine, record, int(n.child_b))
     }
     return true
 }

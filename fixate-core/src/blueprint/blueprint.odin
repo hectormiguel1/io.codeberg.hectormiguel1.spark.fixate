@@ -295,3 +295,27 @@ FilterDefinition :: struct {
     src_length:     u32,
 }
 #assert(size_of(FilterDefinition) == 48)
+
+// FilterNodeKind tags a node in the pushed-down predicate TREE. The flat FilterDefinition[]
+// array carries the leaf comparisons (unchanged); this parallel node program composes them
+// with boolean AND/OR/NOT so the V2 Predicate API can push `(a < 5 OR b > 10) AND c IS NOT NULL`
+// as one native pass. Integer values are part of the FFI contract with the Scala compiler.
+FilterNodeKind :: enum u8 {
+    Leaf = 0, // evaluate filters[child_a]
+    And  = 1, // child_a AND child_b
+    Or   = 2, // child_a OR  child_b
+    Not  = 3, // NOT child_a
+}
+
+// FilterNode is one node of the predicate tree. Leaves reference the existing FilterDefinition
+// array by index (child_a); And/Or reference two child NODES (child_a, child_b); Not references
+// one child node (child_a). The tree is evaluated from the root (the LAST node, index
+// node_count-1), so the Scala compiler must emit children before their parent (post-order).
+// 12-byte fixed layout — must match the Scala FilterNodeLayout.
+FilterNode :: struct {
+    kind:    FilterNodeKind,
+    _pad:    [3]u8,
+    child_a: i32,
+    child_b: i32,
+}
+#assert(size_of(FilterNode) == 12)

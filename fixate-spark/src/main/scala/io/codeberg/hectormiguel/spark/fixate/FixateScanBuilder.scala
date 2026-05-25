@@ -2,11 +2,11 @@ package io.codeberg.hectormiguel.spark.fixate
 
 import org.apache.spark.sql.connector.read._
 import org.apache.spark.sql.connector.expressions.aggregate.Aggregation
+import org.apache.spark.sql.connector.expressions.filter.Predicate
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
-import org.apache.spark.sql.sources
 
-import io.codeberg.hectormiguel.spark.fixate.compiler.{FixateAggregateCompiler, FixateAggSpec, FixateFilterCompiler}
+import io.codeberg.hectormiguel.spark.fixate.compiler.{FixateAggregateCompiler, FixateAggSpec, FixateFilterCompiler, FixatePredicateCompiler}
 
 /**
  * Scan builder that supports required column push-down, limit push-down, filter
@@ -21,12 +21,12 @@ class FixateScanBuilder(
 ) extends ScanBuilder
   with SupportsPushDownRequiredColumns
   with SupportsPushDownLimit
-  with SupportsPushDownFilters
+  with SupportsPushDownV2Filters
   with SupportsPushDownAggregates {
 
   private var prunedSchema: StructType = schema
   private var limitValue: Int = -1
-  private var pushedFiltersArray: Array[sources.Filter] = Array.empty
+  private var pushedPredicatesArray: Array[Predicate] = Array.empty
   private var pushedAgg: Option[FixateAggSpec] = None
 
   /**
@@ -85,36 +85,29 @@ class FixateScanBuilder(
   }
 
   /**
-   * Pushes down filters to the scanner.
+   * Pushes down V2 predicates (Proposal 00). Each top-level Predicate is compiled — including
+   * AND/OR/NOT trees and IN/IS NULL/STARTS_WITH leaves — to the native filter program, all-or-
+   * nothing. A predicate is reported as pushed iff its entire tree compiles (generalizing the
+   * FIX-002 contract); anything that does not is returned for Spark to evaluate post-scan, so a
+   * partially-supported predicate never silently drops rows. OR composition — which the legacy
+   * V1 list API could not express — now pushes natively as one pass.
    *
-   * FIX-002: a filter is reported as pushed if and only if it actually compiles to a
-   * PushedFilter via the compiler's single source of truth (FixateFilterCompiler.compileOne).
-   * Previously a separate isFilterSupported heuristic could mark a filter "pushed" that the
-   * compiler then failed to build (e.g. a Date literal of an unexpected type, or an
-   * unparseable Int/Long literal), so the filter was silently dropped from BOTH the pushed
-   * set and Spark's post-scan set — returning wrong rows. Now every supported-but-uncompilable
-   * filter is returned to Spark for post-scan evaluation.
-   *
-   * @param filters Input array of filters.
-   * @return Filters Spark must still evaluate (everything that did not compile).
+   * @param predicates Input array of V2 predicates.
+   * @return Predicates Spark must still evaluate (everything that did not fully compile).
    */
-  override def pushFilters(filters: Array[sources.Filter]): Array[sources.Filter] = {
-    // Resolve positions against the full schema (same as the partition reader at init time)
-    // so a filter on a pruned column still compiles identically.
+  override def pushPredicates(predicates: Array[Predicate]): Array[Predicate] = {
+    // Resolve positions against the full schema (same as the reader at init) so a predicate on a
+    // pruned column still compiles identically.
     val positions = FixateFilterCompiler.fieldPositions(schema, options)
-    val (pushed, postScan) = filters.partition { f =>
-      FixateFilterCompiler.compileOne(f, schema, positions).isDefined
-    }
-    this.pushedFiltersArray = pushed
-    postScan
+    val result = FixatePredicateCompiler.compile(predicates, schema, positions)
+    this.pushedPredicatesArray = result.pushed
+    result.residual
   }
 
   /**
-   * Returns currently pushed down filters.
-   *
-   * @return Array of pushed filters.
+   * Returns the predicates pushed to the native engine.
    */
-  override def pushedFilters(): Array[sources.Filter] = pushedFiltersArray
+  override def pushedPredicates(): Array[Predicate] = pushedPredicatesArray
 
   /**
    * Attempts to push a global aggregate (COUNT/SUM/MIN/MAX, no GROUP BY) to the
@@ -152,6 +145,6 @@ class FixateScanBuilder(
    * @return A Scan instance.
    */
   override def build(): Scan = {
-    new FixateScan(schema, prunedSchema, options, limitValue, pushedFiltersArray, pushedAgg)
+    new FixateScan(schema, prunedSchema, options, limitValue, pushedPredicatesArray, pushedAgg)
   }
 }
