@@ -147,6 +147,12 @@ def main():
     ap.add_argument("--dso", default="libfixate_core")
     ap.add_argument("--callgraph", action="store_true",
                     help="include caller-view call-graph (SLOW on multi-GB captures)")
+    ap.add_argument("--auto-annotate", type=int, default=0, metavar="N",
+                    help="auto-annotate the top-N cycles self-time symbols")
+    ap.add_argument("--compare", metavar="BASE.data",
+                    help="diff cycles self-time vs an earlier capture (BASE - this)")
+    ap.add_argument("--compare-stat", metavar="BASE-stat.txt",
+                    help="diff the aggregate metrics vs an earlier stat file")
     args = ap.parse_args()
 
     print(f"# perf analysis: {args.data}\n")
@@ -162,11 +168,30 @@ def main():
                 print(f"- **{k}**: {m[k]:.3f}")
         print()
 
+    cur_events = parse_report(args.data, max(args.top, 40), args.dso)
     print("## Self-time per event (native DSO only)\n")
-    for ev, rows in parse_report(args.data, args.top, args.dso).items():
+    for ev, rows in cur_events.items():
         print(f"### {ev}")
-        for pct, sym in rows:
+        for pct, sym in rows[:args.top]:
             print(f"  {pct:6.2f}%  {sym}")
+        print()
+
+    if args.compare:
+        base = {s: p for p, s in parse_report(args.compare, 200, args.dso).get("cycles:u", [])}
+        cur = {s: p for p, s in cur_events.get("cycles:u", [])}
+        deltas = sorted(((cur.get(s, 0.0) - base.get(s, 0.0), s)
+                         for s in set(base) | set(cur)), key=lambda x: abs(x[0]), reverse=True)
+        print(f"## Cycles self-time delta vs {args.compare} (negative = improved)\n")
+        for d, s in deltas[:20]:
+            if abs(d) >= 0.2:
+                print(f"  {d:+6.2f}pp  {s}  ({base.get(s,0):.2f} -> {cur.get(s,0):.2f})")
+        if args.compare_stat and args.stat:
+            _, mb = parse_stat(args.compare_stat)
+            _, mc = parse_stat(args.stat)
+            print("\n### metric delta")
+            for k in ("IPC", "l1_dcache_miss_%", "frontend_stall_%", "wall_s"):
+                if k in mb and k in mc:
+                    print(f"  {k}: {mb[k]:.3f} -> {mc[k]:.3f}  ({mc[k]-mb[k]:+.3f})")
         print()
 
     if args.callgraph:
@@ -176,6 +201,9 @@ def main():
         print("```\n")
 
     syms = [s for s in args.annotate.split(",") if s.strip()]
+    if args.auto_annotate:
+        syms += [s for _, s in cur_events.get("cycles:u", [])[:args.auto_annotate]
+                 if s not in syms and "::" in s]  # native symbols only
     if syms:
         print("## Instruction-level hotspots (annotate)\n")
         for sym in syms:
