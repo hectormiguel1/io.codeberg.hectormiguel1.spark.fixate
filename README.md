@@ -325,9 +325,10 @@ classDiagram
 
 `DateType` / `TimestampType` are parsed by a general pattern interpreter (native `fixdatetime`) driven by the column's `format` metadata — **any well-formed fixed-width pattern works**, not a fixed allow-list:
 
-- **Date/time tokens:** `yyyy`/`uuuu` (4-digit year), `yy`/`uu` (2-digit → `20yy`), `MM`/`M`, `dd`/`d`, `HH`/`H`, `mm`/`m`, `ss`/`s`, `SSS…` (fractional seconds). Any other character is a literal that must match (`-`, `/`, `:`, ` `, `.`), and `'…'` quotes a literal section (e.g. the `'T'` in `yyyy-MM-dd'T'HH:mm:ss`). Examples: `yyyyMMdd`, `yyyyMM` (day ⇒ 1), `uuuuMMdd`, `dd-MM-yyyy`, `yyyyMMddHHmmss`.
+- **Date/time tokens:** `yyyy`/`uuuu` (4-digit year), `yy`/`uu` (2-digit → `20yy`), `MM`/`M`, `dd`/`d`, `HH`/`H`, `mm`/`m`, `ss`/`s`, `SSS…` (fractional seconds). Any other character is a literal that must match (`-`, `/`, `:`, ` `, `.`), and `'…'` quotes a literal section (e.g. the `'T'` in `yyyy-MM-dd'T'HH:mm:ss`). Examples: `yyyyMMdd`, `yyyyMM` (day ⇒ 1), `uuuuMMdd`, `dd-MM-yyyy`, `yyyyMMddHHmmss`, `yyyy-MM-dd HH:mm:ss.SSS`.
+- **Year token semantics:** `yyyy` (year-of-era) requires a positive year and rejects year 0 (1 BCE). The proleptic `uuuu` token accepts year 0. Pathological/overflowing year values yield null rather than error.
 - **Calendar validation:** months and per-month day counts are validated with correct leap-year rules — `2023-02-29` (non-leap) and `2021-04-31` are rejected (null in `PERMISSIVE`, error in `FAILFAST`).
-- **Timezone (Timestamp only).** The instant is resolved as: (1) an **offset token** in the value — `X` (`+05`/`Z`), `XX` (`+0530`), `XXX` (`+05:30`) — read per row (DST-correct); else (2) the column's **`timezone` metadata** (a fixed offset); else (3) **UTC**. `DateType` is timezone-independent.
+- **Timezone (Timestamp only).** The instant is resolved as: (1) an **offset token** in the value — `X` (`+05`/`Z`), `XX` (`+0530`), `XXX` (`+05:30`) — read per row (DST-correct); else (2) the column's **`timezone` metadata** (a fixed offset); else (3) **UTC**. DST-bearing IANA zones in `timezone` metadata are rejected — use an offset token for per-row DST correctness. `DateType` is timezone-independent.
 - **No format** ⇒ the field is read as an integer epoch value (epoch-days for Date, epoch-micros for Timestamp).
 
 ---
@@ -395,8 +396,8 @@ flowchart TD
     Prune["pruneColumns()\nOnly requested columns\ncompiled into blueprint"]:::green
     LimitQ{"LIMIT\npushed?"}:::green
     Limit["pushLimit(n)\nEngine stops after n records\nSpark re-checks as safety net"]:::green
-    FilterQ{"Filter on top-level\nString / Int / Long / Short / Byte / Date / Float / Double / Decimal\n(all 5 ops) or Boolean (= only)?"}:::green
-    Filter["pushFilters()\nEqualTo + LessThan/LTE/GT/GTE\n(Boolean: = only)\npassed to native FilterDefinition\nTimestamp / nested → Spark"]:::green
+    FilterQ{"Filter on top-level column\n(EqualTo/LT/LTE/GT/GTE/IsNull/IsNotNull/In/StringStartsWith\nfor supported types)?"}:::green
+    Filter["pushFilters()\ncomparison ops on String/Int/Long/Short/Byte/Date/Float/Double/Decimal\nIsNull + IsNotNull on any top-level column\nIn on Int/Long/Short/Byte/String\nStringStartsWith on String\n(Boolean: EqualTo only)\nTimestamp / nested → Spark"]:::green
     FilterFB["Unsupported filters\nreturned to Spark"]:::green
     AggQ{"Global aggregate\nno GROUP BY?"}:::green
     Agg["pushAggregation()\nCOUNT★, COUNT(col), SUM, MIN, MAX\nApplies any pushed filters, then accumulates\none partial row/partition; Spark merges"]:::green
@@ -428,37 +429,45 @@ flowchart TD
 |---|---|
 | `SupportsPushDownRequiredColumns` | Only columns referenced by the query are compiled into the native blueprint and parsed. |
 | `SupportsPushDownLimit` | The limit value is forwarded to the native engine. `pushLimit` returns `false` so Spark re-enforces the limit as a safety net. |
-| `SupportsPushDownFilters` | `EqualTo`, `LessThan`, `LessThanOrEqual`, `GreaterThan`, `GreaterThanOrEqual` on top-level `StringType`, `IntegerType`, `LongType`, `ShortType`, `ByteType`, `DateType`, `FloatType`, `DoubleType`, and `DecimalType` columns; `EqualTo` only on `BooleanType`. Predicates on `TimestampType` or nested columns (and any literal that fails to coerce) are returned to Spark for post-scan evaluation. |
-| `SupportsPushDownAggregates` | Global COUNT(\*), COUNT(col), SUM, MIN, MAX with no GROUP BY. Aggregate pushdown **composes with filter pushdown** — the native accumulator path applies any pushed filters before accumulating, so only matching rows are counted/summed. Each partition emits one partial-aggregate row; Spark performs the final merge. `supportCompletePushDown` returns `false`. **Declined under `mode=DROPMALFORMED`** — the accumulator fast-path treats a malformed field as null and never drops a record, so it cannot reproduce DROPMALFORMED's row-drop; Spark does the full parse + drop + aggregate instead (FAILFAST/PERMISSIVE push normally). |
+| `SupportsPushDownFilters` | Comparison ops (`EqualTo`, `LessThan`, `LessThanOrEqual`, `GreaterThan`, `GreaterThanOrEqual`) on top-level `StringType`, `IntegerType`, `LongType`, `ShortType`, `ByteType`, `DateType`, `FloatType`, `DoubleType`, and `DecimalType` columns; `EqualTo` only on `BooleanType`; `IsNull` / `IsNotNull` on any top-level column; `In` on `IntegerType`, `LongType`, `ShortType`, `ByteType`, and `StringType`; `StringStartsWith` on `StringType`. Additional constraints: out-of-range Int/Short/Byte literals are NOT pushed (Spark evaluates post-scan); `-0.0` Float/Double literals are normalized to `+0.0`; NaN/±Infinity literals are not pushed; filter windows exceeding `record_length` are not pushed. Predicates on `TimestampType` or nested columns (and any literal that fails to coerce) are returned to Spark for post-scan evaluation. |
+| `SupportsPushDownAggregates` | Global COUNT(\*), COUNT(col), SUM, MIN, MAX with no GROUP BY. `Decimal SUM` is intentionally not pushed (see *Aggregate-pushdown type coverage*). Aggregate pushdown **composes with filter pushdown** — the native accumulator path applies any pushed filters before accumulating, so only matching rows are counted/summed. Each partition emits one partial-aggregate row; Spark performs the final merge. `supportCompletePushDown` returns `false`. **Declined under `mode=DROPMALFORMED`** — the accumulator fast-path treats a malformed field as null and never drops a record, so it cannot reproduce DROPMALFORMED's row-drop; Spark does the full parse + drop + aggregate instead (FAILFAST/PERMISSIVE push normally). |
 
 ### Filter-pushdown type coverage
 
 A filter on a top-level column is pushed to the native engine only for the types below; the byte position is resolved against the **original** schema, so a filter on a column pruned from the output still locates its bytes. Date filters carry the column's `format` (epoch-day comparison); a Date column with no `format` compares as integer epoch days. Everything else falls back to post-scan evaluation in Spark.
 
-| Spark column type | `=` (EqualTo) | `<` / `<=` / `>` / `>=` (ordering) | Notes |
-|---|:---:|:---:|---|
-| `StringType` | ✅ | ✅ | byte-wise comparison |
-| `IntegerType` | ✅ | ✅ | |
-| `LongType` | ✅ | ✅ | |
-| `ShortType` | ✅ | ✅ | shares the native integer path |
-| `ByteType` | ✅ | ✅ | shares the native integer path |
-| `DateType` | ✅ | ✅ | format-aware; compared as epoch days |
-| `BooleanType` | ✅ | ❌ | equality only (no ordering predicates) |
-| `FloatType` / `DoubleType` | ✅ | ✅ | parsed via the fast-float kernel; compared at the column's precision (Float at f32) |
-| `DecimalType(p,s)` | ✅ | ✅ | field and literal parsed to the same unscaled `p`/`s` and compared exactly |
-| `TimestampType` | ❌ | ❌ | **not pushed** → post-scan in Spark (literal timezone-parity needs verification) |
-| nested `StructType` / `ArrayType` | ❌ | ❌ | only top-level columns are pushable |
+Additional constraints applied before pushing any filter:
+- **Out-of-range literals:** an `Int`/`Short`/`Byte` literal that falls outside the column type's range is NOT pushed — Spark evaluates post-scan with the correct semantics.
+- **`-0.0` normalization:** a `-0.0` Float/Double literal is normalized to `+0.0` (adding 0.0) so the pushed comparand's bits match Spark's `-0.0 == +0.0` semantics.
+- **NaN / ±Infinity:** non-finite Float/Double literals are never pushed; the native comparator uses raw IEEE compares (`NaN != NaN`) which diverges from Spark.
+- **Record bounds:** a filter whose source window (`offset + length`) exceeds the declared `record_length` is not pushed.
+
+| Spark column type | `=` (EqualTo) | `<` / `<=` / `>` / `>=` (ordering) | `IsNull` / `IsNotNull` | `In` | `StringStartsWith` | Notes |
+|---|:---:|:---:|:---:|:---:|:---:|---|
+| `StringType` | ✅ | ✅ | ✅ | ✅ | ✅ | byte-wise comparison |
+| `IntegerType` | ✅ | ✅ | ✅ | ✅ | ❌ | out-of-range literals not pushed |
+| `LongType` | ✅ | ✅ | ✅ | ✅ | ❌ | |
+| `ShortType` | ✅ | ✅ | ✅ | ✅ | ❌ | shares the native integer path; out-of-range not pushed |
+| `ByteType` | ✅ | ✅ | ✅ | ✅ | ❌ | shares the native integer path; out-of-range not pushed |
+| `DateType` | ✅ | ✅ | ✅ | ❌ | ❌ | format-aware; compared as epoch days |
+| `BooleanType` | ✅ | ❌ | ✅ | ❌ | ❌ | equality only (no ordering predicates) |
+| `FloatType` / `DoubleType` | ✅ | ✅ | ✅ | ❌ | ❌ | parsed via the fast-float kernel; compared at the column's precision (Float at f32); `-0.0` normalized; NaN/Inf not pushed |
+| `DecimalType(p,s)` | ✅ | ✅ | ✅ | ❌ | ❌ | field and literal parsed to the same unscaled `p`/`s` and compared exactly |
+| `TimestampType` | ❌ | ❌ | ✅ | ❌ | ❌ | comparison ops **not pushed** → post-scan in Spark (literal timezone-parity needs verification); `IsNull`/`IsNotNull` still pushed |
+| nested `StructType` / `ArrayType` | ❌ | ❌ | ❌ | ❌ | ❌ | only top-level scalar columns support filter pushdown |
 
 ### Aggregate-pushdown type coverage
 
-Pushed aggregates are global only (no GROUP BY). `COUNT(*)` works regardless of column type. Date/Timestamp MIN/MAX compare as epoch days / epoch micros; Boolean compares as `false < true`. `SUM` stays numeric-only (Spark disallows SUM on date/timestamp/boolean).
+Pushed aggregates are global only (no GROUP BY). `COUNT(*)` works regardless of column type. Date/Timestamp MIN/MAX compare as epoch days / epoch micros; Boolean compares as `false < true`. `SUM` is numeric-only (Spark disallows SUM on date/timestamp/boolean) — and **`Decimal SUM` is intentionally declined** (see the note below).
 
 | Aggregate | Supported source types |
 |---|---|
 | `COUNT(*)` | any (no column referenced) |
 | `COUNT(col)` | `String` + numeric (`Byte`/`Short`/`Int`/`Long`/`Float`/`Double`/`Decimal`) + `Date` + `Timestamp` + `Boolean` (any leaf type — `COUNT(col)` only needs null detection) |
 | `MIN` / `MAX` | numeric (`Byte`/`Short`/`Int`/`Long`/`Float`/`Double`/`Decimal`) + `Date` (epoch days) + `Timestamp` (epoch micros) + `Boolean` (`false < true`) |
-| `SUM` | numeric only: `Byte`/`Short`/`Int`/`Long` → `Long`; `Float`/`Double` → `Double`; `Decimal(p,s)` → `Decimal(min(38, p+10), s)` |
+| `SUM` | `Byte`/`Short`/`Int`/`Long` → `Long`; `Float`/`Double` → `Double`. **`Decimal(p,s)` SUM is NOT pushed** — see note below. |
+
+**Why Decimal SUM is not pushed.** Spark 3.5's V2 aggregate-pushdown rewrite always casts the pushed partial column back to the original `Sum.child` type (`Decimal(p,s)`) before re-summing. A per-partition partial that exceeds precision `p` overflows to NULL at that cast. No choice of partial type survives: declaring the partial as `Decimal(p,s)` causes the native partial value itself to overflow; declaring it as `Decimal(p+10,s)` causes Spark's forced `CAST(partial AS Decimal(p,s))` to overflow. Since Spark always narrows back to the source precision, `FixateAggregateCompiler` declines Decimal SUM entirely and lets Spark compute it with its own lossless widening to `Decimal(p+10,s)`. MIN/MAX/COUNT over Decimal still push normally (their partials are actual element values that fit within `Decimal(p,s)`).
 
 If any aggregate in the query references an unsupported function (e.g. distinct), or a type not listed for that aggregate, the **entire** aggregation is declined and Spark performs it.
 
@@ -530,13 +539,21 @@ Each partition emits one partial-aggregate row; Spark performs the final cross-p
 | Mode | Behaviour on malformed record |
 |---|---|
 | `FAILFAST` (default) | Engine sets `error_flagged = true`. `fixate_next_rows` returns `-1`. `FixatePartitionReader.next()` throws `SparkException`. |
-| `PERMISSIVE` | Failed fields are set to null. If `column_name_of_corrupt_record` exists in the schema, the raw record bytes are written to it as a UTF-8 string. |
+| `PERMISSIVE` | Failed fields are set to null (see fixed-width contract below). If `column_name_of_corrupt_record` exists in the schema, the raw record bytes are written to it as a UTF-8 string. |
 | `DROPMALFORMED` | Malformed records are silently discarded and never emitted. |
 
 A record is considered malformed if:
 - In fixed-length mode (`record_length > 0`): the record byte count does not equal `record_length`.
 - A field fails a bounds check (parsed integer outside the target type's range).
 - A decimal parse fails entirely.
+
+### Fixed-width PERMISSIVE null-all contract
+
+When a fixed-width record fails bounds validation (its byte count does not equal `record_length`), **PERMISSIVE nulls ALL non-corrupt fields and routes the raw bytes to `_corrupt_record`** — it does NOT attempt to salvage leading fields that appear to be present. In fixed-width framing, a record that fails bounds validation cannot have trusted field boundaries: a "present" leading field may be a truncation artifact. This differs deliberately from Spark CSV PERMISSIVE, which salvages parsed tokens up to the parse failure. Only the per-field parse-failure path (a field whose value fails to parse, e.g. a non-numeric integer) preserves successfully-parsed sibling fields; the short/oversize-record path null-alls. (Verified in `ParseModeEdgeSpec` Gap#3 test.)
+
+### Oversize records
+
+Records that exceed the native decode buffer (~1 MiB, `FixateConstants.DECODE_BUFFER_SIZE`) are treated as malformed and **honor the configured parse mode** rather than always raising a hard error. Under `DROPMALFORMED`, the oversize record is silently dropped and parsing continues. Under `PERMISSIVE`, the buffered prefix is routed to `_corrupt_record` and the remainder is drained. Under `FAILFAST`, the engine flags an error and the task fails. (Verified in `ParseModeEdgeSpec` E2/BUG-004 tests.)
 
 ---
 
@@ -608,6 +625,16 @@ make clean
 | macOS x64 / ARM64 | ❌ | ❌ | needs a Darwin toolchain (osxcross) or a macOS runner |
 
 All Linux/Windows artifacts are cross-compiled from one x86_64 host (`make build-native`); zlib-ng is statically linked into each (no system `libz` dependency at runtime). macOS needs an Apple toolchain not available via apt.
+
+### Minimum CPU requirement (x86_64)
+
+The Linux x86_64 native library is compiled with `-microarch:x86-64-v3`, which sets `x86-64-v3` as the baseline ISA (Haswell 2013+, AMD Excavator 2015+). This enables BMI/BMI2 (`tzcnt`, `pdep`, `pext`), FMA, and unaligned SSE/AVX access in scalar code. **Any cloud or EMR instance type in active use today meets this baseline** — only pre-2013 x86 hardware (before Intel Haswell / AMD Excavator) would not. The ARM64 and Windows cross-compiled libraries do not inherit this flag and set their own architecture-appropriate defaults.
+
+SIMD paths (AVX-512 delimiter scan, AVX2, SSE2) are still selected at **runtime** by CPUID, so a Haswell CPU without AVX-512 uses the AVX2 path without error — the `-microarch:x86-64-v3` flag only affects the scalar code generation baseline.
+
+### Performance analysis tooling
+
+`scripts/perf_analyze.py` is a streamlined native perf-data analysis script for the Fixate engine. It processes a `perf.data` file (and optional `perf stat` output) and emits a structured Markdown report covering per-event self-time filtered to the native `.so`, call-graph top callers, and instruction-level hotspots for chosen symbols. See the script's docstring for usage.
 
 ### Required JVM flags at runtime
 
@@ -742,9 +769,12 @@ Benchmark data files are stored under `benchmark_data/<layout>/benchmark_N.gz` a
 
 ## Known Limitations
 
-- **`DateType` / `TimestampType` parse a general `format` pattern** (see *Date & timestamp parsing*) with full calendar/leap-year validation. With no `format`, the field is read as an integer epoch value (epoch-days for Date, epoch-micros for Timestamp). Timestamp timezone is taken from an offset token in the value, else the `timezone` metadata, else UTC; **DST-bearing IANA zones in `timezone` metadata are rejected** (a fixed column offset can't represent DST — use an offset token in the `format` instead).
-- **Filter pushdown is limited to top-level scalar columns.** Pushable types are `StringType`, `IntegerType`, `LongType`, `ShortType`, `ByteType`, `DateType`, `FloatType`, `DoubleType`, and `DecimalType` (all five comparison ops), plus `BooleanType` (equality only). Filters on nested `StructType` / `ArrayType` columns, or on `TimestampType`, are not pushed and are evaluated by Spark. (Timestamp filters are deliberately left to Spark pending timezone-parity verification of the literal.)
+- **`DateType` / `TimestampType` parse a general `format` pattern** (see *Date & timestamp parsing*) with full calendar/leap-year validation. With no `format`, the field is read as an integer epoch value (epoch-days for Date, epoch-micros for Timestamp). Timestamp timezone is taken from an offset token in the value, else the `timezone` metadata, else UTC; **DST-bearing IANA zones in `timezone` metadata are rejected** (a fixed column offset can't represent DST — use an offset token in the `format` instead). The proleptic year-of-era token `uuuu` accepts year 0 (1 BCE); the calendar year-of-era token `yyyy` rejects year 0. Pathological / overflowing year values yield null rather than error.
+- **Filter pushdown is limited to top-level scalar columns.** Comparison ops (`EqualTo` / `LessThan` / `LessThanOrEqual` / `GreaterThan` / `GreaterThanOrEqual`) are pushed for `StringType`, `IntegerType`, `LongType`, `ShortType`, `ByteType`, `DateType`, `FloatType`, `DoubleType`, and `DecimalType`; `EqualTo` only for `BooleanType`. `IsNull` / `IsNotNull` are pushed for any top-level column. `In` is pushed for `Int`/`Long`/`Short`/`Byte`/`String`. `StringStartsWith` is pushed for `String`. Timestamp comparison filters are deliberately left to Spark pending timezone-parity verification. Filters on nested `StructType` / `ArrayType` columns, out-of-range literals, and filter windows exceeding `record_length` are not pushed. NaN and ±Infinity Float/Double literals are not pushed.
+- **Decimal SUM is not pushed.** `SUM` over `Decimal(p,s)` is declined because Spark 3.5's V2 SUM rewrite casts the pushed partial column back to `Decimal(p,s)` before re-summing, causing any partition partial that exceeds precision `p` to overflow to NULL. Spark computes decimal SUM itself with lossless widening. `MIN` / `MAX` / `COUNT` over Decimal still push.
+- **PERMISSIVE fixed-width null-all.** A short/malformed fixed-width record (byte count ≠ `record_length`) under PERMISSIVE nulls ALL fields and routes raw bytes to `_corrupt_record` — field boundaries in a truncated record are unreliable. This differs from Spark CSV PERMISSIVE, which salvages parsed tokens up to the failure point.
 - **Aggregate pushdown is partial only.** Each partition emits one partial-aggregate row and Spark performs the final cross-partition merge; `supportCompletePushDown` returns `false`. (Pushed filters and a pushed aggregate do compose — filtered rows are excluded from the accumulation.)
 - **No schema inference.** A schema must be supplied via `.schema(...)`.
 - **One partition per file.** Each matched file maps to exactly one `InputPartition`. There is no intra-file splitting.
 - **Fixed-width `ArrayType` only.** Arrays are read as a fixed-count slice of the record. Variable-length or delimited arrays are not supported.
+- **Trailing trailer records dropped by LIMIT.** When a `LIMIT` is pushed and the engine stops early, the trailing `skip_trailer_lines` records may not be buffered yet; they are silently dropped. This is a known limitation of the cooperative row-count limit mechanism.
