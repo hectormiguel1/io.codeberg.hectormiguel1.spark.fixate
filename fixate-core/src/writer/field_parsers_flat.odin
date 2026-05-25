@@ -257,14 +257,170 @@ write_nested_array_flat :: proc(
     
     array_writer: UnsafeArrayWriter
     write_nested_array_init(array_buf, num_elements, null_bitset_size, fixed_section_size, header_fixed_size, &array_writer)
-    
+
+    // Homogeneous-array fast lane. build_parse_schedule (parse_schedule.odin
+    // populate_field_instructions, Array case) expands every array element from the SAME
+    // def.array_element template, so all element instructions are byte-identical except
+    // src_offset (= base + i*array_element_len) and dst_field (= i): identical type_code,
+    // flags, src_length, precision, scale. The generic loop below reloads that 88-byte
+    // instruction and re-dispatches inst.type_code per element; the profile charged the
+    // per-element type_code reload (`mov 0x8(%rdi,%rax,1),%eax`) ~3.9% of this symbol.
+    //
+    // For the hot homogeneous element types (String/Boolean/Byte/Short/Int/Long) we hoist
+    // type_code/flags/src_length/the src_offset base/stride out of the loop ONCE (read from
+    // the template instruction), branch on the type ONCE, and run a tight per-type loop that
+    // only advances start (base + i*stride) and the element index per element. The template
+    // instruction pointer (`tmpl`) is still passed to trim_and_check_null / evaluate_boolean_flat
+    // / array_writer_write_string — those read only loop-invariant fields (flags,
+    // null_value_ptr, true_value_ptr, encoding), which are identical across all elements — so
+    // the output is byte-identical to the generic per-element path below.
+    //
+    // Homogeneity is guaranteed structurally (one template stamped for every index), but the
+    // fast lane is still GUARDED: only the listed scalar type_codes take it, and within those
+    // only when .HasFormat is absent (Date/Timestamp with a format, Double/Float, Decimal,
+    // Struct, and any Array element still fall through to the generic loop which routes them to
+    // parse_array_element_flat / parse_array_element_flat_cold). Anything else falls back. The
+    // per-element bounds check, the mid-array null / short fallback, and zero_numerics_as_null
+    // (which can write a null bitset bit mid-array) are all preserved exactly.
+    if num_elements > 0 {
+        tmpl := &instructions[inst.nested_start]
+        tc := tmpl.type_code
+        is_hot := tc == .String || tc == .Boolean || tc == .Byte ||
+                  tc == .Short || tc == .Int || tc == .Long
+        if is_hot {
+            record := eng.cur_record
+            rec_len := len(record)
+            base := int(tmpl.src_offset)
+            stride := int(inst.array_element_len)
+            length := int(tmpl.src_length)
+            zna := eng.config.zero_numerics_as_null
+            #partial switch tc {
+            case .String:
+                enc := u8(eng.config.encoding)
+                for i in 0..<num_elements {
+                    start := base + int(i) * stride
+                    if start + length > rec_len {
+                        array_writer_write_null(&array_writer, i)
+                        continue
+                    }
+                    trimmed, is_null := trim_and_check_null(eng, record[start : start + length], tmpl)
+                    if is_null {
+                        array_writer_write_null(&array_writer, i)
+                        continue
+                    }
+                    array_writer_write_string(&array_writer, i, trimmed, enc)
+                }
+            case .Boolean:
+                for i in 0..<num_elements {
+                    start := base + int(i) * stride
+                    if start + length > rec_len {
+                        array_writer_write_null(&array_writer, i)
+                        continue
+                    }
+                    trimmed, is_null := trim_and_check_null(eng, record[start : start + length], tmpl)
+                    if is_null {
+                        array_writer_write_null(&array_writer, i)
+                        continue
+                    }
+                    is_true := evaluate_boolean_flat(trimmed, tmpl)
+                    array_writer_write_boolean(&array_writer, i, is_true)
+                }
+            case .Byte:
+                for i in 0..<num_elements {
+                    start := base + int(i) * stride
+                    if start + length > rec_len {
+                        array_writer_write_null(&array_writer, i)
+                        continue
+                    }
+                    trimmed, is_null := trim_and_check_null(eng, record[start : start + length], tmpl)
+                    if is_null {
+                        array_writer_write_null(&array_writer, i)
+                        continue
+                    }
+                    val, parse_ok := parse_long_inline(eng, trimmed)
+                    if !parse_ok || val < -128 || val > 127 do return false
+                    if val == 0 && zna {
+                        array_writer_write_null(&array_writer, i)
+                    } else {
+                        array_writer_write_byte(&array_writer, i, u8(val))
+                    }
+                }
+            case .Short:
+                for i in 0..<num_elements {
+                    start := base + int(i) * stride
+                    if start + length > rec_len {
+                        array_writer_write_null(&array_writer, i)
+                        continue
+                    }
+                    trimmed, is_null := trim_and_check_null(eng, record[start : start + length], tmpl)
+                    if is_null {
+                        array_writer_write_null(&array_writer, i)
+                        continue
+                    }
+                    val, parse_ok := parse_long_inline(eng, trimmed)
+                    if !parse_ok || val < -32768 || val > 32767 do return false
+                    if val == 0 && zna {
+                        array_writer_write_null(&array_writer, i)
+                    } else {
+                        array_writer_write_short(&array_writer, i, i16(val))
+                    }
+                }
+            case .Int:
+                for i in 0..<num_elements {
+                    start := base + int(i) * stride
+                    if start + length > rec_len {
+                        array_writer_write_null(&array_writer, i)
+                        continue
+                    }
+                    trimmed, is_null := trim_and_check_null(eng, record[start : start + length], tmpl)
+                    if is_null {
+                        array_writer_write_null(&array_writer, i)
+                        continue
+                    }
+                    val, parse_ok := parse_long_inline(eng, trimmed)
+                    if !parse_ok || val < -2147483648 || val > 2147483647 do return false
+                    if val == 0 && zna {
+                        array_writer_write_null(&array_writer, i)
+                    } else {
+                        array_writer_write_int(&array_writer, i, i32(val))
+                    }
+                }
+            case .Long:
+                for i in 0..<num_elements {
+                    start := base + int(i) * stride
+                    if start + length > rec_len {
+                        array_writer_write_null(&array_writer, i)
+                        continue
+                    }
+                    trimmed, is_null := trim_and_check_null(eng, record[start : start + length], tmpl)
+                    if is_null {
+                        array_writer_write_null(&array_writer, i)
+                        continue
+                    }
+                    val, parse_ok := parse_long_inline(eng, trimmed)
+                    if !parse_ok do return false
+                    if val == 0 && zna {
+                        array_writer_write_null(&array_writer, i)
+                    } else {
+                        array_writer_write_long(&array_writer, i, val)
+                    }
+                }
+            }
+            array_size_hot := array_writer.current_var_offset
+            slot_offset_hot := parent_writer.null_bitset_size + int(inst.dst_field) * 8
+            (transmute(^u64)&parent_writer.buffer[slot_offset_hot])^ = (u64(offset) << 32) | u64(u32(array_size_hot))
+            parent_writer.current_var_offset += (array_size_hot + 7) & ~int(7)
+            return true
+        }
+    }
+
     for i in 0..<num_elements {
         child_inst := &instructions[inst.nested_start + i]
         if !parse_array_element_flat(eng, child_inst, &array_writer) {
             return false
         }
     }
-    
+
     array_size := array_writer.current_var_offset
     slot_offset := parent_writer.null_bitset_size + int(inst.dst_field) * 8
     (transmute(^u64)&parent_writer.buffer[slot_offset])^ = (u64(offset) << 32) | u64(u32(array_size))
