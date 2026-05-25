@@ -41,12 +41,47 @@ class FixateScanBuilder(
   /**
    * Captures the limit value pushed down by Spark.
    *
+   * Normally returns false so Spark keeps its own GlobalLimit/CollectLimit as a backstop:
+   * the native engine bounds DATA rows precisely, so Spark's check is a no-op and there is
+   * no semantic risk.
+   *
+   * D1 EXCEPTION: when header/trailer routing is configured, the engine emits up to `limit`
+   * DATA rows PLUS the header/trailer rows that are flushed at EOF (these are NOT data rows
+   * and must survive a data-row limit, matching a no-limit read). That total exceeds `limit`,
+   * so a retained Spark limit would truncate and drop the trailer. In that case we report the
+   * limit as fully pushed (true) so Spark removes its own limit operator and returns every row
+   * the engine emits — the limited data rows and the EOF-flushed trailer/header rows.
+   *
    * @param limit Limit value.
-   * @return False (Spark still checks the limit).
+   * @return True when header/trailer routing is active (engine owns the limit), else false.
    */
   override def pushLimit(limit: Int): Boolean = {
     this.limitValue = limit
-    false
+    hasHeaderTrailerRouting
+  }
+
+  /**
+   * Mirrors the native engine's `has_trailer_routing` predicate: a record-type indicator
+   * column, a header/trailer struct column, or skip_header/trailer_lines all cause the engine
+   * to emit header/trailer rows that are independent of the data-row limit. Detected from the
+   * same option keys and schema column names the reader config uses.
+   */
+  private def hasHeaderTrailerRouting: Boolean = {
+    def opt(keys: String*): Option[String] =
+      keys.iterator.map(options.get).find(_ != null)
+    def intOpt(default: Int, keys: String*): Int =
+      opt(keys: _*).flatMap(s => scala.util.Try(s.trim.toInt).toOption).getOrElse(default)
+
+    val skipHeaderLines = intOpt(0, "skip_header_lines", "skipheaderlines")
+    val skipTrailerLines = intOpt(0, "skip_trailer_lines", "skiptrailerlines")
+    val recordTypeColName =
+      opt("record_type_column", "recordtypecolumn").getOrElse("record_type")
+    val recordTypeColIdx = schema.fieldNames.indexOf(recordTypeColName)
+    val headerFieldIdx = schema.fieldNames.indexOf("header")
+    val trailerFieldIdx = schema.fieldNames.indexOf("trailer")
+
+    recordTypeColIdx >= 0 || trailerFieldIdx >= 0 || headerFieldIdx >= 0 ||
+      skipHeaderLines > 0 || skipTrailerLines > 0
   }
 
   /**

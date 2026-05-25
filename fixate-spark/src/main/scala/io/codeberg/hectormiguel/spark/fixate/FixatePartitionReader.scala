@@ -181,12 +181,20 @@ class FixatePartitionReader(
         seg.set(ValueLayout.JAVA_DOUBLE, offset + 16, f.valDouble)
       }
 
-      if (f.valStr != null) {
-        val bytes = f.valStr.getBytes("UTF-8")
-        val strSeg = arena.allocate(ValueLayout.JAVA_BYTE.byteSize() * bytes.length, 1)
-        MemorySegment.copy(MemorySegment.ofArray(bytes), 0L, strSeg, 0L, bytes.length)
+      // Gap #4: an In filter carries a raw binary value-set blob in valBytes (packed i64s for
+      // numeric columns, length-prefixed strings for String columns) written verbatim to the
+      // val_str_ptr/val_str_len slots; val_int holds the element count. All other filters carry
+      // their (optional) operand as a UTF-8 string in valStr (StringStartsWith prefix, Decimal
+      // literal, Date format, string comparand).
+      val operandBytes: Array[Byte] =
+        if (f.valBytes != null) f.valBytes
+        else if (f.valStr != null) f.valStr.getBytes("UTF-8")
+        else null
+      if (operandBytes != null) {
+        val strSeg = arena.allocate(ValueLayout.JAVA_BYTE.byteSize() * operandBytes.length, 1)
+        MemorySegment.copy(MemorySegment.ofArray(operandBytes), 0L, strSeg, 0L, operandBytes.length)
         seg.set(ValueLayout.ADDRESS, offset + 24, strSeg)
-        seg.set(ValueLayout.JAVA_INT, offset + 32, bytes.length)
+        seg.set(ValueLayout.JAVA_INT, offset + 32, operandBytes.length)
       } else {
         seg.set(ValueLayout.ADDRESS, offset + 24, MemorySegment.NULL)
         seg.set(ValueLayout.JAVA_INT, offset + 32, 0)

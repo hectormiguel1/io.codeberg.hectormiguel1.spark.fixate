@@ -4,11 +4,18 @@ ZLIB_STATIC=$(ZLIB_DIR)/build/libz.a
 DEBUG ?= 0
 ifeq ($(DEBUG), 1)
   ODIN_FLAGS=-o:none -debug
+  # NATIVE_MICROARCH stays empty in debug builds.
+  NATIVE_MICROARCH=
 else
   # -no-bounds-check / -disable-assert: the engine guards every record/field access
   # with explicit length checks (validate_record_bounds, start+length > len(record)),
   # so Odin's automatic per-access bounds checks are pure overhead on the hot path.
   ODIN_FLAGS=-o:speed -no-bounds-check -disable-assert
+  # x86-64-v3 (Haswell, 2015+) enables BMI/tzcnt/FMA and unaligned access across the
+  # scalar code. Safe for every cloud/EMR CPU. NATIVE-ONLY: applied to the host x64
+  # libfixate_core.so / fixate_generator builds, NOT to the arm64/windows/darwin cross
+  # targets (those set their own -target and must not inherit an x86 -microarch).
+  NATIVE_MICROARCH=-microarch:x86-64-v3
 endif
 
 .PHONY: all clean test zlib-ng
@@ -24,14 +31,17 @@ $(ZLIB_STATIC):
 		git clone --depth 1 https://github.com/zlib-ng/zlib-ng.git $(ZLIB_DIR); \
 	fi
 	mkdir -p $(ZLIB_DIR)/build
+	# NOTE: zlib-ng manages its own LTO and disables it for the per-file SIMD/arch units
+	# (it probes -fno-lto), so CMAKE_INTERPROCEDURAL_OPTIMIZATION is a no-op here and would
+	# only risk clobbering inflate_fast_avx512's target attributes — intentionally NOT set.
 	cd $(ZLIB_DIR)/build && cmake -DZLIB_COMPAT=ON -DBUILD_TESTING=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_BUILD_TYPE=Release ..
 	cd $(ZLIB_DIR)/build && cmake --build . --config Release
 
 libfixate_core.so: $(ZLIB_STATIC) src/*.odin src/*/*.odin
-	odin build src -build-mode:shared -out:libfixate_core.so $(ODIN_FLAGS) -extra-linker-flags:"$(ZLIB_STATIC) -lpthread"
+	odin build src -build-mode:shared -out:libfixate_core.so $(ODIN_FLAGS) $(NATIVE_MICROARCH) -extra-linker-flags:"$(ZLIB_STATIC) -lpthread"
 
 fixate_generator: $(ZLIB_STATIC) src/generator/*.odin src/zlib/*.odin
-	odin build src/generator -out:fixate_generator $(ODIN_FLAGS) -extra-linker-flags:"$(ZLIB_STATIC) -lpthread"
+	odin build src/generator -out:fixate_generator $(ODIN_FLAGS) $(NATIVE_MICROARCH) -extra-linker-flags:"$(ZLIB_STATIC) -lpthread"
 
 libfixate_core_arm64.so: src/*.odin src/*/*.odin
 	@if command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then \

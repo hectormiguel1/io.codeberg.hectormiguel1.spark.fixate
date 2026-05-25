@@ -28,6 +28,27 @@ is_field_null :: #force_inline proc(eng: ^engine.EngineInstance, trimmed: []u8) 
     return false
 }
 
+// trim_and_check_null is the shared scalar prologue for the flat row and array element
+// parsers: it trims the source field bytes and applies the global null rules (skipped
+// entirely when eng.has_null_rules is false) and the per-column null sentinel. The caller
+// owns the actual null write (row writer vs array writer differ), so this returns only the
+// trimmed slice and whether the field is null. Factoring it keeps the two hot paths in lock
+// step (the SWAR trim and the has_null_rules hoist both apply to arrays too).
+trim_and_check_null :: #force_inline proc(eng: ^engine.EngineInstance, field: []u8, inst: ^bp.ParseInstruction) -> (trimmed: []u8, is_null: bool) {
+    trimmed = trim_space_bytes(field)
+    if eng.has_null_rules && is_field_null(eng, trimmed) {
+        return trimmed, true
+    }
+    // Per-column sentinel: gated on a schema-level bool (false for the common no-sentinel
+    // schema, eliding the per-field flag read), then a first-cache-line flag bit instead of
+    // the cold-tail null_value_len field.
+    if eng.has_per_col_sentinels && .HasNullSentinel in inst.flags &&
+       mem.compare(trimmed, inst.null_value_ptr[:inst.null_value_len]) == 0 {
+        return trimmed, true
+    }
+    return trimmed, false
+}
+
 // Validates whether parsed integer fits inside target type bounds.
 //
 // Parameters:

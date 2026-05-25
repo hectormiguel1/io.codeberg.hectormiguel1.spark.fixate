@@ -244,8 +244,50 @@ io_thread_ensure_buffer_space :: proc(
     
     avail_out := len(local_buf) - write_offset^
     if avail_out == 0 {
-        engine.error_flagged = true
-        return false
+        // E2/BUG-004: the buffer is completely full after compaction, so a single record
+        // exceeds the decode buffer. This is NOT unconditionally fatal — honor the parse
+        // mode. In fixed-width mode the record can still be sliced normally, so only the
+        // delimited case (no record boundary buffered) reaches here as "oversize".
+        if engine.config.record_length != 0 {
+            // Fixed-width: a full buffer always contains at least one complete record,
+            // so this state is genuinely unexpected — keep the hard error.
+            engine.error_flagged = true
+            return false
+        }
+        // Delimited oversize record. Route the buffered prefix through the mode-aware
+        // malformed handler (FAILFAST -> error, PERMISSIVE -> corrupt row, DROPMALFORMED
+        // -> drop), then discard the buffered partial record and enter drain mode so the
+        // record's remaining bytes (up to its next delimiter) are skipped.
+        handle_malformed_record(engine, local_buf[:write_offset^])
+        if engine.error_flagged do return false   // FAILFAST
+        write_offset^ = 0
+        read_offset^ = 0
+        engine.draining_oversize = true
+        return true
     }
+    return true
+}
+
+// io_thread_drain_oversize discards buffered bytes belonging to an oversize record that
+// has already been accounted for (see io_thread_ensure_buffer_space). It scans for the
+// next delimiter; everything up to and including it is dropped, after which drain mode is
+// cleared and normal parsing resumes. Returns true while still draining (delimiter not yet
+// seen — caller should pull more input), false once the record boundary was consumed.
+// No dynamic memory allocations are made by this procedure.
+io_thread_drain_oversize :: proc(engine: ^engine.EngineInstance) -> (still_draining: bool) {
+    span := engine.local_write_offset - engine.local_read_offset
+    if span > 0 {
+        slice_to_scan := engine.local_buf[engine.local_read_offset : engine.local_write_offset]
+        idx := engine.dispatch.char_search(raw_data(slice_to_scan), engine.delimiter, len(slice_to_scan))
+        if idx >= 0 {
+            // Consume up to and including the delimiter; resume normal parsing.
+            engine.local_read_offset += idx + 1
+            engine.draining_oversize = false
+            return false
+        }
+    }
+    // No delimiter buffered yet: discard everything and keep draining.
+    engine.local_read_offset = 0
+    engine.local_write_offset = 0
     return true
 }

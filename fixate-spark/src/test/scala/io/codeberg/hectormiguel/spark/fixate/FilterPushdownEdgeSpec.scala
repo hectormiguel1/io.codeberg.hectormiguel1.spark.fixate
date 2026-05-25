@@ -238,6 +238,69 @@ class FilterPushdownEdgeSpec extends FixateTestBase {
     vals(read().filter(col("val") < new java.math.BigDecimal("20.5000"))) shouldBe Seq(10.5)
   }
 
+  // =======================================================================================
+  // Gap #4 — Extended pushdown parity (RED feature tests).
+  //
+  // The compiler (FixateFilterCompiler.compileOne) only handles the 5 comparison ops
+  // (EqualTo/LessThan/LessThanOrEqual/GreaterThan/GreaterThanOrEqual); everything else hits
+  // `case _ => None`, so IsNull / IsNotNull / In / StringStartsWith all fall back to Spark
+  // and never appear in PushedFilters. These tests assert the DESIRED state: each predicate
+  // is pushed to the native engine AND returns correct rows. They are RED until the compiler
+  // (and native filter ABI) learn these ops.
+  // =======================================================================================
+
+  test("Gap#4: IsNull / IsNotNull are pushed to native and correct") {
+    // name(5): one row is the null sentinel "NULL ".
+    val content =
+      "Alice\n" +
+      "NULL \n" +
+      "Carol\n"
+    val path = writeGzipFile("pushdown_isnull.gz", content)
+
+    val schema = new StructType()
+      .add("name", StringType, true, new MetadataBuilder().putLong("length", 5).build())
+
+    def read() = spark.read.format(FORMAT).option("compression", "gzip")
+      .option("nullGuard", "NULL").schema(schema).load(path)
+
+    val nullDf = read().filter(col("name").isNull)
+    planOf(nullDf) should include("PushedFilters")
+    nullDf.collect().length shouldBe 1
+
+    val notNullDf = read().filter(col("name").isNotNull)
+    planOf(notNullDf) should include("PushedFilters")
+    notNullDf.collect().map(_.getString(0)).sorted.toSeq shouldBe Seq("Alice", "Carol")
+  }
+
+  test("Gap#4: In (isin) is pushed to native and correct") {
+    // id(3): 001/002/003.
+    val content = "001\n002\n003\n"
+    val path = writeGzipFile("pushdown_in.gz", content)
+    val schema = new StructType()
+      .add("id", IntegerType, false, new MetadataBuilder().putLong("length", 3).build())
+
+    val df = spark.read.format(FORMAT).option("compression", "gzip").schema(schema).load(path)
+      .filter(col("id").isin(1, 3))
+    planOf(df) should include("PushedFilters")
+    df.collect().map(_.getInt(0)).sorted.toSeq shouldBe Seq(1, 3)
+  }
+
+  test("Gap#4: StringStartsWith is pushed to native and correct") {
+    // name(6): two start with "Al", one does not.
+    val content =
+      "Alice \n" +
+      "Albert\n" +
+      "Carol \n"
+    val path = writeGzipFile("pushdown_startswith.gz", content)
+    val schema = new StructType()
+      .add("name", StringType, false, new MetadataBuilder().putLong("length", 6).build())
+
+    val df = spark.read.format(FORMAT).option("compression", "gzip").schema(schema).load(path)
+      .filter(col("name").startsWith("Al"))
+    planOf(df) should include("PushedFilters")
+    df.collect().map(_.getString(0).trim).sorted.toSeq shouldBe Seq("Albert", "Alice")
+  }
+
   // ---- TEST-H3: the bundled linux_x64 .so statically links zlib-ng (no libz.so dependency) ----
 
   test("static zlib-ng: the linux_x64 native lib has no dynamic libz dependency") {

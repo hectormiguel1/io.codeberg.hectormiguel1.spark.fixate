@@ -152,10 +152,22 @@ validate_record_bounds :: proc(engine: ^engine.EngineInstance, record: []u8) -> 
         // All field offsets pre-validated against record_length at init; the
         // per-field loop below would be redundant.
         if engine.fixed_bounds_safe do return true
+    } else {
+        // Delimited mode: a single compare against the hoisted max scalar requirement
+        // proves every scalar top-level field is in-bounds, replacing the full per-field
+        // walk over the (colder) FieldDefinition array for the common full-length record.
+        // Only when the record is short do we fall through to the exact per-field loop,
+        // so malformed-routing semantics are byte-identical.
+        if len(record) >= engine.max_required_len do return true
     }
 
+    // Hoist the special-column indices so the inner loop keeps them in registers instead of
+    // re-loading them from the EngineInstance on every iteration.
+    corrupt_idx := engine.config.corrupt_field_idx
+    header_idx  := engine.config.header_field_idx
+    trailer_idx := engine.config.trailer_field_idx
     for i in 0..<engine.blueprint.field_count {
-        if i32(i) == engine.config.corrupt_field_idx || i32(i) == engine.config.header_field_idx || i32(i) == engine.config.trailer_field_idx {
+        if i32(i) == corrupt_idx || i32(i) == header_idx || i32(i) == trailer_idx {
             continue
         }
         child := &engine.blueprint.nested_fields[i]
@@ -198,6 +210,64 @@ check_string_filter :: proc(trimmed: []u8, filter: ^bp.FilterDefinition) -> bool
     return true
 }
 
+// check_starts_with_filter evaluates a StringStartsWith pushed-down filter: the field is kept
+// when its trimmed bytes begin with the filter's prefix (carried in val_str_ptr/val_str_len).
+//
+// Allocator behavior:
+//   This procedure does not allocate dynamic memory.
+check_starts_with_filter :: proc(trimmed: []u8, filter: ^bp.FilterDefinition) -> bool {
+    prefix_len := int(filter.val_str_len)
+    if prefix_len <= 0 do return true
+    if len(trimmed) < prefix_len do return false
+    prefix := filter.val_str_ptr[:prefix_len]
+    return mem.compare(trimmed[:prefix_len], prefix) == 0
+}
+
+// check_in_filter evaluates an In (membership) pushed-down filter. The value-set blob is
+// carried in val_str_ptr/val_str_len with the element count in val_int. For numeric columns
+// (Int/Long/Short/Byte) the blob is a packed array of val_int little-endian i64 values and
+// the field is parsed to an integer (range-checked for Byte/Short/Int) before membership
+// testing. For String columns the blob is a sequence of (i32 little-endian length, bytes)
+// entries compared against the trimmed field bytes.
+//
+// Allocator behavior:
+//   This procedure does not allocate dynamic memory.
+check_in_filter :: proc(eng: ^engine.EngineInstance, trimmed: []u8, filter: ^bp.FilterDefinition) -> bool {
+    count := int(filter.val_int)
+    if count <= 0 do return false
+    blob_len := int(filter.val_str_len)
+    if blob_len <= 0 do return false
+    blob := filter.val_str_ptr[:blob_len]
+
+    #partial switch filter.type_code {
+    case .Int, .Long, .Short, .Byte:
+        val, parse_ok := eng.dispatch.parse_long(trimmed)
+        if !parse_ok do return false
+        if val == 0 && eng.config.zero_numerics_as_null do return false
+        if !writer.check_numeric_bounds(val, filter.type_code) do return false
+        // Packed i64 little-endian values.
+        if blob_len < count * 8 do return false
+        for i in 0..<count {
+            cand := (transmute(^i64)&blob[i * 8])^
+            if cand == val do return true
+        }
+        return false
+    case .String:
+        // Sequence of (i32 little-endian length, bytes) entries.
+        pos := 0
+        for _ in 0..<count {
+            if pos + 4 > blob_len do return false
+            elem_len := int((transmute(^i32)&blob[pos])^)
+            pos += 4
+            if elem_len < 0 || pos + elem_len > blob_len do return false
+            if mem.compare(trimmed, blob[pos : pos + elem_len]) == 0 do return true
+            pos += elem_len
+        }
+        return false
+    }
+    return false
+}
+
 // Evaluates an Int pushed-down filter: parses the field as an integer and compares against
 // the filter's int value per its operator. A parse failure, or a zero treated as null,
 // excludes the record.
@@ -216,7 +286,13 @@ check_int_filter :: proc(eng: ^engine.EngineInstance, trimmed: []u8, filter: ^bp
     val, parse_ok := eng.dispatch.parse_long(trimmed)
     if !parse_ok do return false
     if val == 0 && eng.config.zero_numerics_as_null do return false
-    
+    // C1: the field value must fit in the column's declared integer range
+    // (Byte −128..127, Short −32768..32767, Int −2^31..2^31−1). Without this a
+    // value beyond i32 range (e.g. 2^32) would silently truncate via i32(val) and
+    // could falsely match a threshold (e.g. EqualTo 0). The full-parse path rejects
+    // such fields as corrupt; the pushed-filter path must likewise exclude them.
+    if !writer.check_numeric_bounds(val, filter.type_code) do return false
+
     #partial switch filter.op {
     case .EqualTo:
         return i32(val) == filter.val_int
@@ -286,10 +362,30 @@ check_single_filter :: proc(engine: ^engine.EngineInstance, record: []u8, filter
     start := int(filter.src_offset)
     length := int(filter.src_length)
     if start + length > len(record) do return false
-    
+
     trimmed := writer.trim_space_bytes(record[start : start + length])
-    if writer.is_field_null(engine, trimmed) do return false
-    
+
+    // Gap #4: IsNull / IsNotNull are evaluated on the field's null status and must be
+    // handled BEFORE the generic null short-circuit below (which excludes null fields).
+    field_null := writer.is_field_null(engine, trimmed)
+    #partial switch filter.op {
+    case .IsNull:
+        return field_null
+    case .IsNotNull:
+        return !field_null
+    }
+
+    if field_null do return false
+
+    // Gap #4: StringStartsWith and In dispatch on the operator (independent of the
+    // five comparison ops handled by the per-type comparators below).
+    #partial switch filter.op {
+    case .StringStartsWith:
+        return check_starts_with_filter(trimmed, filter)
+    case .In:
+        return check_in_filter(engine, trimmed, filter)
+    }
+
     #partial switch filter.type_code {
     case .String:
         return check_string_filter(trimmed, filter)
@@ -467,10 +563,13 @@ evaluate_early_filters :: proc(engine: ^engine.EngineInstance, record: []u8) -> 
 parse_normal_fields :: proc(engine: ^engine.EngineInstance, record: []u8, wr: ^writer.UnsafeRowWriter) -> (corrupt: bool) {
     // The corrupt/header/trailer columns are special-cased only when configured.
     // In the common case all three indices are -1, so a single hoisted branch lets
-    // the loop skip three per-field comparisons.
-    has_special := engine.config.corrupt_field_idx >= 0 ||
-                   engine.config.header_field_idx >= 0 ||
-                   engine.config.trailer_field_idx >= 0
+    // the loop skip three per-field comparisons. has_special_cols is resolved once at
+    // init (engine.EngineInstance) rather than re-derived on every record.
+    has_special := engine.has_special_cols
+
+    // Publish the record once so the per-field parser reads it via eng instead of taking a
+    // by-value slice argument on every field call.
+    engine.cur_record = record
 
     for i in 0..<engine.schedule.top_level_count {
         if has_special {
@@ -485,11 +584,11 @@ parse_normal_fields :: proc(engine: ^engine.EngineInstance, record: []u8, wr: ^w
         success: bool
         when PROFILE_COLUMNS {
             start_cycles := time.read_cycle_counter()
-            success = writer.parse_field_flat(engine, record, inst, wr, engine.schedule.instructions)
+            success = writer.parse_field_flat(engine, inst, wr)
             end_cycles := time.read_cycle_counter()
             engine.col_parse_cycles[i] += end_cycles - start_cycles
         } else {
-            success = writer.parse_field_flat(engine, record, inst, wr, engine.schedule.instructions)
+            success = writer.parse_field_flat(engine, inst, wr)
         }
 
         if !success {
@@ -609,9 +708,22 @@ buffer_pending_record :: proc(engine: ^engine.EngineInstance, record: []u8, T: i
 // Allocator behavior:
 //   This procedure does not itself allocate; variable-width writes may grow the row buffer.
 parse_single_record :: proc(engine: ^engine.EngineInstance, record: []u8) {
+    // Fast route: with no record-type discriminator column and no header skipping, every
+    // record is Data — skip determine_record_type and its per-record field re-derivation.
+    if engine.is_plain_data_stream {
+        engine.lines_parsed += 1
+        T := int(engine.config.skip_trailer_lines)
+        if T == 0 {
+            parse_normal_record(engine, record)
+        } else {
+            buffer_pending_record(engine, record, T)
+        }
+        return
+    }
+
     rec_type := determine_record_type(engine, record)
     engine.lines_parsed += 1
-    
+
     if rec_type == .Header {
         if engine.config.header_field_idx >= 0 {
             writer.write_header_row(engine, record)

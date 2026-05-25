@@ -127,6 +127,31 @@ class DateTimeFormatSpec extends FixateTestBase {
       utcInstant("2024-01-01T07:00:00"), utcInstant("2024-01-01T18:00:00"))
   }
 
+  test("M2: in-pattern offset token (X) reads a per-row Z (UTC) and sign+HH offset") {
+    // X accepts `Z` (→ UTC, offset 0) or sign+HH. A bare-`Z` record is 20 bytes
+    // while a sign+HH record is 22 bytes, so the two cases use separate fixed-width
+    // files (one per length).
+    val zPath = writeGzipFile("tz_token_z.gz", "2024-01-01T12:00:00Z\n")
+    val zRows = readTimestamp(zPath, 20, "yyyy-MM-dd'T'HH:mm:ssX", None).collect()
+    // `Z` → offset 0 → instant equals the wall-clock as UTC.
+    zRows.map(_.getTimestamp(0).toInstant).toSeq shouldBe Seq(utcInstant("2024-01-01T12:00:00"))
+
+    val hhPath = writeGzipFile("tz_token_hh.gz", "2024-01-01T12:00:00+05\n2024-01-01T12:00:00-06\n")
+    val hhRows = readTimestamp(hhPath, 22, "yyyy-MM-dd'T'HH:mm:ssX", None).collect()
+    // +05 → 07:00Z; -06 → 18:00Z.
+    hhRows.map(_.getTimestamp(0).toInstant).toSeq shouldBe Seq(
+      utcInstant("2024-01-01T07:00:00"), utcInstant("2024-01-01T18:00:00"))
+  }
+
+  test("M2: in-pattern offset token (XX) reads a sign+HHMM offset (+0530)") {
+    // XX → `Z` or sign+HHMM (no colon). "+0530" → 5h30m east → instant 06:30Z.
+    val path = writeGzipFile("tz_token_xx.gz", "2024-01-01T12:00:00+0530\n2024-01-01T12:00:00-0045\n")
+    val rows = readTimestamp(path, 24, "yyyy-MM-dd'T'HH:mm:ssXX", None).collect()
+    // +0530 → 12:00 − 5:30 = 06:30Z;  -0045 → 12:00 + 0:45 = 12:45Z.
+    rows.map(_.getTimestamp(0).toInstant).toSeq shouldBe Seq(
+      utcInstant("2024-01-01T06:30:00"), utcInstant("2024-01-01T12:45:00"))
+  }
+
   test("TZ: default (no token, no metadata) stays UTC") {
     val path = writeGzipFile("tz_default_utc.gz", "2024-01-01 12:00:00\n")
     val rows = readTimestamp(path, 19, "yyyy-MM-dd HH:mm:ss", None).collect()

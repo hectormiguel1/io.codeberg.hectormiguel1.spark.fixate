@@ -16,3 +16,10 @@ out/
 *.obj
 fixate-spark/src/main/resources/natives/
 ci/pom.xml
+
+# Transient model-audit / perf-analysis logs — not code-relevant, regenerated as needed
+docs/audits/audit-*.md
+docs/audits/perf-audit-*.md
+
+# Claude Code agent worktrees / local state
+.claude/

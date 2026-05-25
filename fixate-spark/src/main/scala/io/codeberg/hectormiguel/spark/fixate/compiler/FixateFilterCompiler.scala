@@ -28,7 +28,11 @@ case class PushedFilter(
     // field and literal to the same unscaled basis.
     valDouble: Double = 0.0,
     precision: Byte = 0,
-    scale: Byte = 0
+    scale: Byte = 0,
+    // Gap #4: raw operand bytes for the In value-set blob (numeric: packed little-endian i64
+    // array; String: (i32 length, bytes) entries). When non-null this is written verbatim to
+    // the val_str_ptr/val_str_len slots instead of valStr's UTF-8 encoding.
+    valBytes: Array[Byte] = null
 )
 
 /**
@@ -77,6 +81,12 @@ object FixateFilterCompiler {
     case sources.LessThanOrEqual(attr, value)    => buildPushedFilter(attr, 2.toByte, value, schema, positions)
     case sources.GreaterThan(attr, value)        => buildPushedFilter(attr, 3.toByte, value, schema, positions)
     case sources.GreaterThanOrEqual(attr, value) => buildPushedFilter(attr, 4.toByte, value, schema, positions)
+    // Gap #4 — extended pushdown ops (opcodes match the native FilterType enum):
+    //   IsNull=5, IsNotNull=6, In=7, StringStartsWith=8.
+    case sources.IsNull(attr)                    => buildOperandlessFilter(attr, 5.toByte, schema, positions)
+    case sources.IsNotNull(attr)                 => buildOperandlessFilter(attr, 6.toByte, schema, positions)
+    case sources.In(attr, values)                => buildInFilter(attr, values, schema, positions)
+    case sources.StringStartsWith(attr, prefix)  => buildStartsWithFilter(attr, prefix, schema, positions)
     case _                                       => None
   }
 
@@ -102,6 +112,13 @@ object FixateFilterCompiler {
     if (fieldIdx < 0) return None
     val (off, len) = positions.getOrElse(attr, return None)
 
+    // AUDIT-D001: when a fixed record_length is declared, a filter whose source window
+    // (off + len) exceeds it must NOT be pushed — the native engine would slice a short
+    // record and keep/drop the wrong rows. Decline so Spark evaluates the predicate against
+    // the correctly-parsed/null field. record_length 0 (delimited / unknown) skips the check.
+    val recordLength = positions.get(RecordLengthKey).map(_._1).getOrElse(0)
+    if (recordLength > 0 && off + len > recordLength) return None
+
     val field = schema.fields(fieldIdx)
     field.dataType match {
       case StringType =>
@@ -109,11 +126,16 @@ object FixateFilterCompiler {
       case IntegerType =>
         // FIX-002: an unparseable literal must NOT default to 0 (that would silently change
         // the threshold); a None propagates "not pushed" so Spark filters post-scan.
-        buildIntVal(value).map(v => PushedFilter(fieldIdx, FixateFieldType.Int, op, v, 0L, null, off, len))
+        // AUDIT-C004: an out-of-Int-range literal must NOT be pushed (intValue() would wrap),
+        // so buildBoundedIntVal declines when the value does not fit the target column type.
+        buildBoundedIntVal(value, Int.MinValue.toLong, Int.MaxValue.toLong)
+          .map(v => PushedFilter(fieldIdx, FixateFieldType.Int, op, v, 0L, null, off, len))
       case ShortType =>
-        buildIntVal(value).map(v => PushedFilter(fieldIdx, FixateFieldType.Short, op, v, 0L, null, off, len))
+        buildBoundedIntVal(value, Short.MinValue.toLong, Short.MaxValue.toLong)
+          .map(v => PushedFilter(fieldIdx, FixateFieldType.Short, op, v, 0L, null, off, len))
       case ByteType =>
-        buildIntVal(value).map(v => PushedFilter(fieldIdx, FixateFieldType.ByteType, op, v, 0L, null, off, len))
+        buildBoundedIntVal(value, Byte.MinValue.toLong, Byte.MaxValue.toLong)
+          .map(v => PushedFilter(fieldIdx, FixateFieldType.ByteType, op, v, 0L, null, off, len))
       case LongType =>
         buildLongVal(value).map(v => PushedFilter(fieldIdx, FixateFieldType.Long, op, 0, v, null, off, len))
       case FloatType =>
@@ -149,6 +171,94 @@ object FixateFilterCompiler {
     }
   }
 
+  /**
+   * Gap #4: resolves a column's (fieldIdx, off, len, typeCode) for the operand-carrying ops
+   * below, applying the same fieldIdx/position/record_length validation as buildPushedFilter.
+   * Returns None when the column is absent or its window runs past a declared record_length.
+   */
+  private def resolveColumn(
+      attr: String, schema: StructType, positions: Map[String, (Int, Int)]
+  ): Option[(Int, Int, Int, StructField)] = {
+    val fieldIdx = schema.fieldNames.indexOf(attr)
+    if (fieldIdx < 0) return None
+    val (off, len) = positions.getOrElse(attr, return None)
+    val recordLength = positions.get(RecordLengthKey).map(_._1).getOrElse(0)
+    if (recordLength > 0 && off + len > recordLength) return None
+    Some((fieldIdx, off, len, schema.fields(fieldIdx)))
+  }
+
+  /** Gap #4: builds an operand-less IsNull/IsNotNull pushed filter for any top-level column. */
+  private def buildOperandlessFilter(
+      attr: String, op: Byte, schema: StructType, positions: Map[String, (Int, Int)]
+  ): Option[PushedFilter] =
+    resolveColumn(attr, schema, positions).map { case (idx, off, len, field) =>
+      PushedFilter(idx, nativeTypeCodeOf(field), op, 0, 0L, null, off, len)
+    }
+
+  /** Gap #4: builds a StringStartsWith pushed filter (String columns only); the prefix is
+   * carried in valStr (serialized as UTF-8 bytes, like the string-comparison ops). */
+  private def buildStartsWithFilter(
+      attr: String, prefix: String, schema: StructType, positions: Map[String, (Int, Int)]
+  ): Option[PushedFilter] =
+    resolveColumn(attr, schema, positions).flatMap { case (idx, off, len, field) =>
+      if (field.dataType != StringType || prefix == null) None
+      else Some(PushedFilter(idx, FixateFieldType.String, 8.toByte, 0, 0L, prefix, off, len))
+    }
+
+  /** Gap #4: builds an In (membership) pushed filter. The value set is serialized to a raw
+   * binary blob in valBytes (numeric columns: packed little-endian i64; String columns:
+   * (i32 length, bytes) entries) and the element count is carried in valInt. Declines (None)
+   * if any element fails to coerce/fit, leaving the whole In to Spark. */
+  private def buildInFilter(
+      attr: String, values: Array[Any], schema: StructType, positions: Map[String, (Int, Int)]
+  ): Option[PushedFilter] = {
+    if (values == null || values.isEmpty) return None
+    resolveColumn(attr, schema, positions).flatMap { case (idx, off, len, field) =>
+      field.dataType match {
+        case IntegerType | LongType | ShortType | ByteType =>
+          val (min, max) = field.dataType match {
+            case IntegerType => (Int.MinValue.toLong, Int.MaxValue.toLong)
+            case ShortType   => (Short.MinValue.toLong, Short.MaxValue.toLong)
+            case ByteType    => (Byte.MinValue.toLong, Byte.MaxValue.toLong)
+            case _           => (Long.MinValue, Long.MaxValue)
+          }
+          val longs = values.map(v => buildLongVal(v).filter(x => x >= min && x <= max))
+          if (longs.exists(_.isEmpty)) None
+          else {
+            val bb = java.nio.ByteBuffer.allocate(longs.length * 8).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            longs.foreach(o => bb.putLong(o.get))
+            Some(PushedFilter(idx, nativeTypeCodeOf(field), 7.toByte, longs.length, 0L, null, off, len, valBytes = bb.array()))
+          }
+        case StringType =>
+          val strs = values.map(v => if (v != null) Some(v.toString) else None)
+          if (strs.exists(_.isEmpty)) None
+          else {
+            val encoded = strs.map(_.get.getBytes("UTF-8"))
+            val total = encoded.map(_.length + 4).sum
+            val bb = java.nio.ByteBuffer.allocate(total).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            encoded.foreach { b => bb.putInt(b.length); bb.put(b) }
+            Some(PushedFilter(idx, FixateFieldType.String, 7.toByte, encoded.length, 0L, null, off, len, valBytes = bb.array()))
+          }
+        case _ => None
+      }
+    }
+  }
+
+  /** Maps a column's Spark DataType to the native FixateFieldType code (Gap #4 helper). */
+  private def nativeTypeCodeOf(field: StructField): Byte = field.dataType match {
+    case IntegerType   => FixateFieldType.Int
+    case LongType      => FixateFieldType.Long
+    case ShortType     => FixateFieldType.Short
+    case ByteType      => FixateFieldType.ByteType
+    case StringType    => FixateFieldType.String
+    case DoubleType    => FixateFieldType.Double
+    case FloatType     => FixateFieldType.Float
+    case BooleanType   => FixateFieldType.Boolean
+    case DateType      => FixateFieldType.Date
+    case _: DecimalType => FixateFieldType.Decimal
+    case _             => FixateFieldType.String
+  }
+
   /** Converts a Spark DateType filter value to epoch days, accepting the external
    * java.sql.Date / java.time.LocalDate forms (and a numeric epoch-day fallback). */
   private def epochDaysOf(value: Any): Option[Int] = value match {
@@ -174,19 +284,28 @@ object FixateFilterCompiler {
       out.put(field.name, (off, len))
       running = off + len
     }
+    // AUDIT-D001: thread the declared fixed record_length (option "record_length", 0 when
+    // absent/delimited) into the positions map under a reserved key so compileOne can decline
+    // to push a filter whose source window (offset+length) runs past the record. Field names
+    // cannot collide with this key (it contains '$' delimiters not valid in a Spark column).
+    val recordLength =
+      try options.getOrDefault("record_length", "0").toInt catch { case _: NumberFormatException => 0 }
+    out.put(RecordLengthKey, (recordLength, 0))
     out.toMap
   }
 
+  /** Reserved positions-map key carrying the fixed record_length (AUDIT-D001). */
+  private val RecordLengthKey = "$record_length$"
+
   /**
-   * Coerces filter values to integer. FIX-002: returns None (rather than a misleading 0)
-   * for null or any value that cannot be parsed, so the caller treats the filter as not
-   * pushed instead of compiling a wrong `== 0` style threshold.
+   * AUDIT-C004: Coerces a filter value to an Int comparand, but ONLY if it fits within the
+   * target column type's [min, max] range. The value is first resolved as a Long (no lossy
+   * intValue() truncation) and then bounds-checked; an out-of-range or unparseable literal
+   * returns None so the filter is not pushed (and Spark evaluates the semantically-correct
+   * predicate post-scan) rather than being silently wrapped to a wrong threshold.
    */
-  private def buildIntVal(value: Any): Option[Int] = value match {
-    case n: Number => Some(n.intValue())
-    case s: String => try Some(s.trim.toInt) catch { case _: NumberFormatException => None }
-    case _         => None
-  }
+  private def buildBoundedIntVal(value: Any, min: Long, max: Long): Option[Int] =
+    buildLongVal(value).filter(v => v >= min && v <= max).map(_.toInt)
 
   /**
    * Coerces filter values to long. FIX-002: returns None for unparseable/null values
@@ -208,7 +327,12 @@ object FixateFilterCompiler {
       case s: String => try Some(s.trim.toDouble) catch { case _: NumberFormatException => None }
       case _         => None
     }
-    d.filter(v => !v.isNaN && !v.isInfinite)
+    // AUDIT-C003: the native comparator uses raw IEEE compares, so a signed-zero (-0.0)
+    // literal would be pushed with the -0.0 bit pattern and never match a stored +0.0 (and
+    // vice-versa), diverging from Spark's -0.0 == 0.0 semantics. Normalize -0.0 -> +0.0 by
+    // adding 0.0 (which collapses the negative zero) so the pushed comparand carries +0.0's
+    // bits. NaN/±Infinity are still declined.
+    d.filter(v => !v.isNaN && !v.isInfinite).map(v => v + 0.0)
   }
 
   /** Coerces a Decimal filter value to a plain (non-scientific) decimal string the native

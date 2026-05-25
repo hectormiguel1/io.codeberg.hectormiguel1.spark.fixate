@@ -84,7 +84,7 @@ this from the `compression` reader option (`gzip` → true, `none` → false) an
 packet-beta
     0-3:   "field_idx (i32) — index in pruned schema"
     4-4:   "type_code (u8) — 0=String 1=Int 2=Long 5=Decimal 6=Bool 7=Double 8=Float 9=Short 10=Byte 11=Date"
-    5-5:   "op (u8) — 0=EQ 1=LT 2=LTE 3=GT 4=GTE (Bool: EQ only)"
+    5-5:   "op (u8) — 0=EQ 1=LT 2=LTE 3=GT 4=GTE 5=IsNull 6=IsNotNull 7=In 8=StartsWith (Bool: EQ only)"
     6-6:   "precision (u8) — Decimal filters only"
     7-7:   "scale (u8) — Decimal filters only"
     8-11:  "val_int (i32) — integer/Date filter value"
@@ -99,7 +99,11 @@ packet-beta
 
 The `src_offset` / `src_length` fields make each filter self-describing against the **original** schema, so a filter on a column that was pruned from the output blueprint can still locate its bytes in the raw record. The Odin side enforces the size with `#assert(size_of(FilterDefinition) == 48)`.
 
-Pushable types: `String`, `Int`, `Long`, `Short`, `Byte`, `Date`, `Float`, `Double`, `Decimal` accept all five ops; `Boolean` accepts `EQ` only. `Short` / `Byte` reuse the integer comparison path (their values fit in `i32`, carried in `val_int`). For `Date` filters, `val_int` carries the epoch-day threshold and the **`val_str` slot is overloaded to carry the column's parse `format`** (empty ⇒ integer epoch-day); `check_date_filter` parses the field with that format and compares as epoch days. For `Float` / `Double`, the **`val_long` slot carries the f64 comparand** (Float compared at f32); `check_double_filter` parses the field with the fast-float kernel. For `Decimal`, `precision`/`scale` (offsets 6/7) plus the **literal string in `val_str`** let `check_decimal_filter` parse field and literal to the same unscaled integer and compare exactly. `Timestamp` and nested-column filters are **not** pushed (they stay in Spark), so they never produce a `FilterDefinition`.
+Pushable types for comparison ops (0–4): `String`, `Int`, `Long`, `Short`, `Byte`, `Date`, `Float`, `Double`, `Decimal` accept all five comparison ops; `Boolean` accepts `EQ` only. `Short` / `Byte` reuse the integer comparison path (their values fit in `i32`, carried in `val_int`). For `Date` filters, `val_int` carries the epoch-day threshold and the **`val_str` slot is overloaded to carry the column's parse `format`** (empty ⇒ integer epoch-day); `check_date_filter` parses the field with that format and compares as epoch days. For `Float` / `Double`, the **`val_long` slot carries the f64 comparand** (Float compared at f32); `check_double_filter` parses the field with the fast-float kernel. For `Decimal`, `precision`/`scale` (offsets 6/7) plus the **literal string in `val_str`** let `check_decimal_filter` parse field and literal to the same unscaled integer and compare exactly.
+
+Additional ops (5–8): `IsNull` (5) and `IsNotNull` (6) carry no operand (`val_int/val_long/val_str_ptr` all zero) and apply to any top-level column type. `In` (7) carries the element count in `val_int` and the value-set blob in `val_str_ptr/val_str_len`: for numeric columns (Int/Long/Short/Byte) the blob is a packed array of `val_int` little-endian i64 values; for `String` columns it is a sequence of `(i32 little-endian length, bytes)` entries. `StringStartsWith` (8) carries the prefix bytes in `val_str_ptr/val_str_len` and applies to `String` columns only.
+
+`Timestamp` comparison filters (op 0–4) and nested-column filters are **not** pushed (they stay in Spark), so they never produce a `FilterDefinition`. Additional Scala-side constraints: out-of-range Int/Short/Byte literals, NaN/Infinity Float/Double literals, and filter windows exceeding `record_length` (AUDIT-D001) are also not pushed.
 
 ### 1.4 FixateAggDef (48 bytes, #packed)
 
@@ -353,7 +357,11 @@ fixate_set_aggregates(
 only needs null detection (the native CountCol path counts non-null values without parsing). `MIN` and
 `MAX` cover the numerics plus `Date` (epoch days), `Timestamp` (epoch micros), and `Boolean`
 (`false < true`). `SUM` is **numeric-only** (`Byte`/`Short`/`Int`/`Long` → `Long`, `Float`/`Double` →
-`Double`, `Decimal(p,s)` → `Decimal(min(38, p+10), s)`); Spark disallows SUM on date/timestamp/boolean.
+`Double`); Spark disallows SUM on date/timestamp/boolean. **`Decimal SUM` is intentionally declined at
+the Scala level** (`FixateAggregateCompiler.sumType` returns `None` for `DecimalType`): Spark 3.5's V2
+SUM rewrite casts the pushed partial column back to the original `Decimal(p,s)` before re-summing, so
+any partition partial exceeding precision `p` overflows to NULL. Spark computes decimal SUM itself with
+lossless widening to `Decimal(p+10,s)`; MIN/MAX/COUNT over Decimal still push normally.
 If any aggregate in the request is unsupported (distinct, GROUP BY, or an unsupported function×type
 pair), the whole aggregation is declined and Spark computes it. The whole aggregation is also declined
 under `mode=DROPMALFORMED` (the accumulator fast-path cannot drop a malformed record), so Spark does the

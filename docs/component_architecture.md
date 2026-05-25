@@ -150,9 +150,9 @@ Translates a `Aggregation` (DSv2 aggregate expression) into a `FixateAggSpec`, o
   - `COUNT(*)` references no column (always supported).
   - `COUNT(col)` (`fieldType`): **any leaf type** — `String`, the numerics, `Date`, `Timestamp`, `Boolean` — since it only needs null detection (the native CountCol path counts non-null values without parsing).
   - `MIN` / `MAX` (`isMinMaxable`): the numerics (`Byte`, `Short`, `Integer`, `Long`, `Float`, `Double`, `Decimal`) plus `Date` (compared as epoch days), `Timestamp` (compared as epoch micros), and `Boolean` (`false < true`).
-  - `SUM` (`sumType`): numeric only — `Byte`/`Short`/`Integer`/`Long`, `Float`/`Double`, and `Decimal`. Spark disallows SUM on `Date`/`Timestamp`/`Boolean`, so those return `None` and decline the whole pushdown.
+  - `SUM` (`sumType`): `Byte`/`Short`/`Integer`/`Long` (→ `Long`) and `Float`/`Double` (→ `Double`). **`Decimal SUM` is intentionally declined** (`sumType` returns `None` for `DecimalType`): Spark 3.5's V2 SUM rewrite casts the pushed partial back to the source `Decimal(p,s)` before re-summing, causing any partition partial exceeding precision `p` to overflow to NULL. Spark computes decimal SUM itself with lossless widening. Spark disallows SUM on `Date`/`Timestamp`/`Boolean`, so those return `None` and decline the whole pushdown.
 
-The partial-aggregate output schema follows Spark's own rules for intermediate types (e.g., `SUM(IntegerType)` → `LongType`; `SUM(FloatType)`/`SUM(DoubleType)` → `DoubleType`; `SUM(DecimalType(p,s))` → `DecimalType(min(38, p+10), s)`) so that Spark's final-merge step lines up correctly. `MIN`/`MAX` keep the source data type.
+The partial-aggregate output schema follows Spark's own rules for intermediate types (e.g., `SUM(IntegerType)` → `LongType`; `SUM(FloatType)`/`SUM(DoubleType)` → `DoubleType`) so that Spark's final-merge step lines up correctly. `MIN`/`MAX` keep the source data type.
 
 Each `FixateAggDef` also carries the source column's `null_value` field metadata (a per-column null sentinel) and, for `Date`/`Timestamp` columns, the `format` parse pattern. `FixatePartitionReader.setupAggregates()` serializes these into the 48-byte `FixateAggDef` array (`null_value_len` at offset 12, `null_value_ptr` at offset 16, `format_len` at offset 24, `format_ptr` at offset 32; each sentinel/format string copied to its own arena segment), so the native accumulator applies the same null definition and date/timestamp parsing as the full-parse path.
 
@@ -167,8 +167,12 @@ Translates the pushed `sources.Filter` array into `PushedFilter` case class inst
 | `LessThanOrEqual` | 2 | String, Int, Long, Short, Byte, Date, Float, Double, Decimal |
 | `GreaterThan` | 3 | String, Int, Long, Short, Byte, Date, Float, Double, Decimal |
 | `GreaterThanOrEqual` | 4 | String, Int, Long, Short, Byte, Date, Float, Double, Decimal |
+| `IsNull` | 5 | any top-level column |
+| `IsNotNull` | 6 | any top-level column |
+| `In` | 7 | Int, Long, Short, Byte (packed little-endian i64 blob), String ((i32 length, bytes) entries) |
+| `StringStartsWith` | 8 | String (prefix in `val_str`) |
 
-`Short` / `Byte` reuse the integer comparison path (their values fit in `i32`). `Date` filters carry the epoch-day threshold in `val_int` and overload the `val_str` slot to hold the column's parse `format` (empty ⇒ integer epoch-day). `Float` / `Double` carry the comparand as an f64 in the `val_long` slot (Float compared at f32). `Decimal` carries the literal in `val_str` plus the column `precision`/`scale` (offsets 6/7) and compares field vs literal as unscaled integers. `Boolean` is equality-only. `Timestamp` and nested-column filters are **not** pushed and stay in Spark.
+`Short` / `Byte` reuse the integer comparison path (their values fit in `i32`). `Date` filters carry the epoch-day threshold in `val_int` and overload the `val_str` slot to hold the column's parse `format` (empty ⇒ integer epoch-day). `Float` / `Double` carry the comparand as an f64 in the `val_long` slot (Float compared at f32). `Decimal` carries the literal in `val_str` plus the column `precision`/`scale` (offsets 6/7) and compares field vs literal as unscaled integers. `Boolean` is equality-only. `Timestamp` comparison filters and nested-column filters are **not** pushed and stay in Spark. Additional constraints: out-of-range Int/Short/Byte literals return `None` (not pushed); `-0.0` Double/Float literals are normalized to `+0.0`; NaN/Infinity literals are not pushed; filter windows where `offset + length > record_length` are not pushed (AUDIT-D001).
 
 ### 1.10 NativeLibLoader
 
@@ -372,7 +376,7 @@ Wraps zlib-ng (a high-performance fork of zlib) via Odin's `foreign import` syst
 
 The accumulator state lives inline in `EngineInstance` (`agg_defs` / `agg_states`, fixed capacity `MAX_AGGS = 64`), so it is part of the one-shot arena allocation and `fixate_set_aggregates` performs no heap allocation.
 
-`agg_emit_partial` is called exactly once at EOF. It builds a single `UnsafeRow` with the partial aggregate results: `COUNT*` and `COUNT(col)` use `row_writer_write_long` (always non-null, even for zero counts); `SUM/MIN/MAX` write **NULL** (not 0) when `state.seen == false`, i.e. over zero non-null values. The MIN/MAX writer matches the source type — `Int`/`Date` as `i32`, `Long`/`Timestamp` as `i64`, `Boolean` emitted as a boolean from the `0`/`1` accumulator. Decimal SUM output precision is `min(38, source_precision + 10)`. The completed row pointer is returned to Spark as the sole output of the partition; Spark merges partials across partitions (`supportCompletePushDown = false`).
+`agg_emit_partial` is called exactly once at EOF. It builds a single `UnsafeRow` with the partial aggregate results: `COUNT*` and `COUNT(col)` use `row_writer_write_long` (always non-null, even for zero counts); `SUM/MIN/MAX` write **NULL** (not 0) when `state.seen == false`, i.e. over zero non-null values. The MIN/MAX writer matches the source type — `Int`/`Date` as `i32`, `Long`/`Timestamp` as `i64`, `Boolean` emitted as a boolean from the `0`/`1` accumulator. Decimal MIN/MAX emit the `acc_i128` value using `row_writer_write_long` (precision ≤ 18) or `row_writer_write_decimal_large` (precision > 18). Decimal SUM is intentionally declined at the Scala level (see `FixateAggregateCompiler.sumType`), so the native Decimal SUM accumulator path is never exercised in production, but it is present with M5 overflow detection for correctness if called directly. The completed row pointer is returned to Spark as the sole output of the partition; Spark merges partials across partitions (`supportCompletePushDown = false`).
 
 ---
 
@@ -383,7 +387,7 @@ The accumulator state lives inline in `EngineInstance` (`agg_defs` / `agg_states
 | Target | Action |
 |---|---|
 | `all` | `libfixate_core.so` (host) + `fixate_generator` |
-| `libfixate_core.so` | `odin build src -build-mode:shared -o:speed -no-bounds-check -disable-assert`, link `zlib-ng/build/libz.a` and `-lpthread` |
+| `libfixate_core.so` | `odin build src -build-mode:shared -o:speed -no-bounds-check -disable-assert -microarch:x86-64-v3`, link `zlib-ng/build/libz.a` and `-lpthread`. The `-microarch:x86-64-v3` flag (Haswell 2013+ / AMD Excavator 2015+) enables BMI/BMI2/FMA in scalar code; SIMD paths are still selected at runtime by CPUID. ARM64/Windows/macOS cross targets do not inherit this flag. |
 | `libfixate_core_amd64.so` | Cross-compile for x86_64 Linux from a non-x86 host (skipped when the host is already x86_64; requires `x86_64-linux-gnu-gcc`) |
 | `libfixate_core_arm64.so` | Cross-compile for Linux ARM64 (requires `aarch64-linux-gnu-gcc`) |
 | `fixate_core.dll` | Cross-compile for Windows x64 (requires `x86_64-w64-mingw32-gcc`) |
@@ -408,4 +412,6 @@ zlib-ng is a **git submodule** (`fixate-core/zlib-ng`, pinned in `.gitmodules`; 
 | `benchmark` | Runs `PerformanceBenchmark` main class with full Panama / preview JVM flags |
 | `clean` | Clean both modules |
 
-Benchmark variables: `BENCHMARK_SIZE` (default `0.5` GB), `BENCHMARK_FILES` (default `5`), `BENCHMARK_BASELINE` (default `true`, wired to `-Dbenchmark.run.baseline` — Baseline 1, naive substring). `PerformanceBenchmark` also reads `-Dbenchmark.run.baseline2` (default `false`, Baseline 2 — optimized hand-rolled `.mapPartitions` JVM parser), `-Dbenchmark.layout` (`flat` / `nested`), and `-Dbenchmark.phases` (default `1,2,3,4,5,6,7,8,9,10`). The two baseline flags are independent.
+Benchmark variables: `BENCHMARK_SIZE` (default `0.5` GB), `BENCHMARK_FILES` (default `5`), `BENCHMARK_BASELINE` (default `true`, wired to `-Dbenchmark.run.baseline` — Baseline 1, naive substring), `BENCHMARK_BASELINE2` (default `false`, wired to `-Dbenchmark.run.baseline2` — Baseline 2, optimized hand-rolled JVM parser), `BENCHMARK_LAYOUT` (default `nested`, wired to `-Dbenchmark.layout`: `flat` or `nested`). `PerformanceBenchmark` also reads `-Dbenchmark.phases` (default `1,2,3,4,5,6,7,8,9,10`). The two baseline flags are independent.
+
+`scripts/perf_analyze.py` is a dev tool for streamlined native perf-data analysis. It processes a `perf.data` file (and optional `perf stat` output) and emits a Markdown report covering per-event self-time filtered to the native `.so`, call-graph top callers, and instruction-level annotate hotspots for selected symbols.

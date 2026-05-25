@@ -115,6 +115,9 @@ AggState :: struct {
     acc_f64:  f64,
     // True once a non-null value has been seen (governs null output for SUM/MIN/MAX).
     seen:     bool,
+    // True once an i128 SUM addition overflowed; the aggregate then emits NULL
+    // (Spark returns NULL on decimal SUM overflow rather than wrapping silently).
+    overflowed: bool,
 }
 
 // Kernel proc types. The concrete implementation (scalar or SIMD/SWAR) is resolved ONCE
@@ -169,6 +172,32 @@ EngineInstance :: struct {
     // since validate_record_bounds already guarantees len(record) == record_length.
     fixed_bounds_safe:  bool,
 
+    // Hoisted upper bound on the record length required for every scalar top-level field to
+    // fit (max over top-level non-Struct/Array instructions of src_offset+src_length). In the
+    // delimited per-record bounds check, len(record) >= max_required_len is a single-compare
+    // fast accept that proves every scalar field is in-bounds, so the full per-field validate
+    // loop runs only for short records (preserving malformed-routing semantics byte-for-byte).
+    max_required_len:   int,
+
+    // Hoisted record-level constants, computed once at init so the per-field/per-record
+    // hot loops skip work that can never fire for this schema/config:
+    //   has_null_rules:       true when a global null rule exists (blank_as_null or a
+    //                         null_guard sentinel). When false is_field_null is a no-op
+    //                         and the call is skipped entirely.
+    //   is_plain_data_stream: true when no record-type column and no header/trailer
+    //                         framing is configured, so every record is Data and
+    //                         determine_record_type need not be re-derived per record.
+    //   has_special_cols:     true when any of the corrupt/header/trailer column indices
+    //                         is configured (>= 0); lets parse_normal_fields skip three
+    //                         per-field index comparisons when none are set.
+    //   has_per_col_sentinels: true when any column carries a per-column null sentinel
+    //                         (null_value_len > 0). When false the per-field path skips the
+    //                         per-instruction sentinel flag read entirely.
+    has_null_rules:     bool,
+    is_plain_data_stream: bool,
+    has_special_cols:   bool,
+    has_per_col_sentinels: bool,
+
     max_row_size:       int,
     row_buffer:         []u8,
     batch_row_buffer:   []u8,
@@ -195,6 +224,11 @@ EngineInstance :: struct {
     eof_signaled:       bool,
     destroy_requested:  bool,
     error_flagged:      bool,
+    // E2/BUG-004: set when a delimited record exceeds the decode buffer (no delimiter
+    // found after compaction). Under DROPMALFORMED/PERMISSIVE the oversize record is
+    // accounted for once and its remaining bytes are discarded up to (and including) the
+    // next delimiter, after which normal parsing resumes. FAILFAST still errors.
+    draining_oversize:  bool,
     
     lines_parsed:       int,
     pending_count:      int,
@@ -205,6 +239,10 @@ EngineInstance :: struct {
     filters:            []bp.FilterDefinition,
     dispatch:           Dispatch,
     schedule:           bp.ParseSchedule,
+    // The record currently being parsed. Set once per record in parse_normal_fields so the
+    // hot per-field parser reads it via eng instead of receiving (and re-spilling) a 16-byte
+    // slice argument on every field call.
+    cur_record:         []u8,
 
     // Aggregate mode fields.  Populated by fixate_set_aggregates after initialize.
     agg_mode:           bool,

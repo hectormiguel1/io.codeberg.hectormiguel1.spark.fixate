@@ -160,10 +160,32 @@ object FixateAggregateCompiler {
     case _ => None
   }
 
-  /** Spark's SUM result type, used for the partial schema so the final merge matches. */
+  /**
+   * Type of the pushed-SUM partial column the scan exposes to Spark, or None to DECLINE
+   * pushing the SUM (Spark then computes it itself, correctly).
+   *
+   * This must be the type Spark's aggregate-pushdown rewrite expects as the re-applied
+   * `Sum`'s child, NOT Spark's SUM *result* type. Spark 3.5's V2 rewrite produces
+   * `Sum(addCastIfNeeded(pushedCol, sum.child.dataType))`: it ALWAYS casts the pushed partial
+   * column back to the ORIGINAL `Sum.child` type before re-summing.
+   *
+   * For a DECIMAL column this makes pushed SUM unfixable (C3): a per-partition partial total
+   * routinely exceeds the column's own precision (SUM of five `Decimal(9,0)` 999999999s =
+   * 4999999995, 10 digits). Both partial-type choices then yield NULL:
+   *   - declare partial `Decimal(p,s)`  -> the native partial value overflows precision p on read;
+   *   - declare partial `Decimal(p+10,s)` -> Spark's forced `cast(pushedCol AS Decimal(p,s))`
+   *     narrows and overflows.
+   * Since Spark always narrows to `Sum.child` (the original `Decimal(p,s)`), no partial type
+   * survives, so we DECLINE decimal SUM pushdown and let Spark sum it (with its own lossless
+   * widening to Decimal(p+10,s)). MIN/MAX/COUNT over decimals still push — their partials are
+   * actual element values that fit in `Decimal(p,s)`.
+   *
+   * Integral/float SUMs keep Spark's widened SUM result type (Long/Double): those reductions
+   * are exact in the wider type and the existing pushdown tests rely on it.
+   */
   private def sumType(dt: DataType): Option[DataType] = dt match {
     case ByteType | ShortType | IntegerType | LongType => Some(LongType)
-    case d: DecimalType => Some(DecimalType(math.min(DecimalType.MAX_PRECISION, d.precision + 10), d.scale))
+    case _: DecimalType => None // decline: Spark's narrowing partial-cast overflows (C3)
     case FloatType | DoubleType => Some(DoubleType)
     case _ => None
   }

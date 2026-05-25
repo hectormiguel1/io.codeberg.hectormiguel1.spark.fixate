@@ -254,6 +254,38 @@ test_parse_timestamp_millis :: proc(t: ^testing.T) {
     testing.expect(t, micros == 123_000, fmt.tprintf("0.123s → expected 123000, got %d", micros))
 }
 
+// L7: a fractional-seconds run of ≥10 `S` would overflow the i32 accumulator
+// before scaling. With the cap, only the first 6 digits contribute (micros) and
+// the remaining digits are consumed but ignored — no overflow, no wrap.
+@test
+test_parse_timestamp_long_fraction :: proc(t: ^testing.T) {
+    // 12 fractional digits: "123456789012". Pre-cap this overflows i32
+    // (123456789012 > 2^31). Post-cap: keep "123456" → 123456 micros.
+    micros, ok := dt.parse_timestamp(
+        transmute([]u8)string("1970-01-01 00:00:00.123456789012"),
+        transmute([]u8)string("yyyy-MM-dd HH:mm:ss.SSSSSSSSSSSS"),  // 12 S's
+    )
+    testing.expect(t, ok, "parse_timestamp 12-digit fraction should succeed")
+    testing.expect(t, micros == 123_456,
+        fmt.tprintf("12-digit fraction → expected 123456 micros (first 6 digits), got %d", micros))
+
+    // 9 fractional digits (nanos): "123456789" → 123456 micros (first 6).
+    micros, ok = dt.parse_timestamp(
+        transmute([]u8)string("1970-01-01 00:00:00.123456789"),
+        transmute([]u8)string("yyyy-MM-dd HH:mm:ss.SSSSSSSSS"),  // 9 S's
+    )
+    testing.expect(t, ok, "parse_timestamp 9-digit fraction should succeed")
+    testing.expect(t, micros == 123_456,
+        fmt.tprintf("9-digit fraction → expected 123456 micros, got %d", micros))
+
+    // The full run of digits must still be present: 12 S's but only 6 digits → fail.
+    _, ok = dt.parse_timestamp(
+        transmute([]u8)string("1970-01-01 00:00:00.123456"),
+        transmute([]u8)string("yyyy-MM-dd HH:mm:ss.SSSSSSSSSSSS"),  // 12 S's
+    )
+    testing.expect(t, !ok, "12 S's with only 6 supplied digits should fail (input not fully matched)")
+}
+
 @test
 test_parse_timestamp_iso_t :: proc(t: ^testing.T) {
     // 1970-01-01T00:00:00 → 0 micros
@@ -563,6 +595,7 @@ test_null_sentinel_per_column :: proc(t: ^testing.T) {
     engine_inst := make_test_engine(arena_buf, false)
 
     // null sentinel = "NULL"
+    engine_inst.has_per_col_sentinels = true
     null_sentinel := []u8{'N', 'U', 'L', 'L'}
 
     // Build ParseInstruction for a String field at offset 0, length 10.
@@ -573,6 +606,7 @@ test_null_sentinel_per_column :: proc(t: ^testing.T) {
         dst_field       = 0,
         null_value_ptr  = raw_data(null_sentinel),
         null_value_len  = 4,
+        flags           = {.HasNullSentinel},
     }
     insts := []bp.ParseInstruction{inst}
 
@@ -585,7 +619,8 @@ test_null_sentinel_per_column :: proc(t: ^testing.T) {
     writer_inst: wr.UnsafeRowWriter
     init_row_writer_for_test(&writer_inst, row_buf)
 
-    ok := wr.parse_field_flat(engine_inst, record, &insts[0], &writer_inst, insts)
+    engine_inst.cur_record = record
+    ok := wr.parse_field_flat(engine_inst, &insts[0], &writer_inst)
     testing.expect(t, ok, "parse_field_flat should return ok=true for null sentinel")
 
     // Bit 0 of the null bitset (at byte 0) should be set.
@@ -600,6 +635,7 @@ test_null_sentinel_non_matching :: proc(t: ^testing.T) {
     defer delete(arena_buf)
     engine_inst := make_test_engine(arena_buf, false)
 
+    engine_inst.has_per_col_sentinels = true
     null_sentinel := []u8{'N', 'U', 'L', 'L'}
 
     inst := bp.ParseInstruction{
@@ -609,6 +645,7 @@ test_null_sentinel_non_matching :: proc(t: ^testing.T) {
         dst_field       = 0,
         null_value_ptr  = raw_data(null_sentinel),
         null_value_len  = 4,
+        flags           = {.HasNullSentinel},
     }
     insts := []bp.ParseInstruction{inst}
 
@@ -621,7 +658,8 @@ test_null_sentinel_non_matching :: proc(t: ^testing.T) {
     writer_inst: wr.UnsafeRowWriter
     init_row_writer_for_test(&writer_inst, row_buf)
 
-    ok := wr.parse_field_flat(engine_inst, record, &insts[0], &writer_inst, insts)
+    engine_inst.cur_record = record
+    ok := wr.parse_field_flat(engine_inst, &insts[0], &writer_inst)
     testing.expect(t, ok, "parse_field_flat should succeed for non-null value")
 
     // Null bit should be clear.
@@ -651,6 +689,7 @@ test_parse_field_flat_date_format :: proc(t: ^testing.T) {
         dst_field   = 0,
         format_ptr  = raw_data(format_str),
         format_len  = u32(len(format_str)),
+        flags       = {.HasFormat},
     }
     insts := []bp.ParseInstruction{inst}
 
@@ -663,7 +702,8 @@ test_parse_field_flat_date_format :: proc(t: ^testing.T) {
     writer_inst: wr.UnsafeRowWriter
     init_row_writer_for_test(&writer_inst, row_buf)
 
-    ok := wr.parse_field_flat(engine_inst, record, &insts[0], &writer_inst, insts)
+    engine_inst.cur_record = record
+    ok := wr.parse_field_flat(engine_inst, &insts[0], &writer_inst)
     testing.expect(t, ok, "parse_field_flat Date should succeed")
 
     null_word := (transmute(^u64)&row_buf[0])^
@@ -688,6 +728,7 @@ test_parse_field_flat_date_format_known :: proc(t: ^testing.T) {
         dst_field   = 0,
         format_ptr  = raw_data(format_str),
         format_len  = u32(len(format_str)),
+        flags       = {.HasFormat},
     }
     insts := []bp.ParseInstruction{inst}
 
@@ -699,7 +740,8 @@ test_parse_field_flat_date_format_known :: proc(t: ^testing.T) {
     writer_inst: wr.UnsafeRowWriter
     init_row_writer_for_test(&writer_inst, row_buf)
 
-    ok := wr.parse_field_flat(engine_inst, record, &insts[0], &writer_inst, insts)
+    engine_inst.cur_record = record
+    ok := wr.parse_field_flat(engine_inst, &insts[0], &writer_inst)
     testing.expect(t, ok, "parse_field_flat Date 2026-05-23 should succeed")
 
     val := (transmute(^i64)&row_buf[8])^
@@ -725,6 +767,7 @@ test_parse_field_flat_timestamp_format :: proc(t: ^testing.T) {
         dst_field   = 0,
         format_ptr  = raw_data(format_str),
         format_len  = u32(len(format_str)),
+        flags       = {.HasFormat},
     }
     insts := []bp.ParseInstruction{inst}
 
@@ -736,7 +779,8 @@ test_parse_field_flat_timestamp_format :: proc(t: ^testing.T) {
     writer_inst: wr.UnsafeRowWriter
     init_row_writer_for_test(&writer_inst, row_buf)
 
-    ok := wr.parse_field_flat(engine_inst, record, &insts[0], &writer_inst, insts)
+    engine_inst.cur_record = record
+    ok := wr.parse_field_flat(engine_inst, &insts[0], &writer_inst)
     testing.expect(t, ok, "parse_field_flat Timestamp should succeed")
 
     null_word := (transmute(^u64)&row_buf[0])^
@@ -745,4 +789,255 @@ test_parse_field_flat_timestamp_format :: proc(t: ^testing.T) {
     val := (transmute(^i64)&row_buf[8])^
     testing.expect(t, val == 1_000_000,
         fmt.tprintf("1970-01-01 00:00:01 → expected 1000000 micros, got %d", val))
+}
+
+// ===========================================================================
+// NEW red/characterization tests for audit-identified native datetime gaps.
+// ===========================================================================
+
+// ---------------------------------------------------------------------------
+// C4 (audit-opus "C4 (MED)"; audit-opus T-H test row) — year-0 vs yyyy/uuuu
+// semantics. java.time:
+//   * `uuuu` is the proleptic ISO year and ACCEPTS year 0 (0000 == 1 BCE).
+//   * `yyyy` is the year-OF-ERA and REJECTS 0 (a positive year is required
+//     without an era token, which the engine does not support).
+// The engine treats `u` identically to `y` (see datetime.odin comment) and does
+// NO range guard on the year, so `yyyy` on input "0000" currently parses
+// successfully — diverging from Spark's DateTimeFormatter. This test asserts the
+// CORRECT behavior:
+//   * uuuu-MM-dd on 0000-01-01 -> ACCEPT (proleptic) — currently GREEN.
+//   * yyyy-MM-dd on 0000-01-01 -> REJECT — currently RED (engine accepts it).
+// (Year 1 must keep working for both, as a regression guard.)
+@test
+test_parse_date_year_zero_c4 :: proc(t: ^testing.T) {
+    // uuuu accepts proleptic year 0 — documents the correct/desired behavior.
+    _, ok_u := dt.parse_date(transmute([]u8)string("0000-01-01"), transmute([]u8)string("uuuu-MM-dd"))
+    testing.expect(t, ok_u,
+        "C4: uuuu (proleptic ISO year) on 0000-01-01 should be ACCEPTED")
+
+    // yyyy is year-of-era and must REJECT year 0 (no era token supported).
+    // RED: today's code has no year-0 guard and parses this successfully.
+    _, ok_y := dt.parse_date(transmute([]u8)string("0000-01-01"), transmute([]u8)string("yyyy-MM-dd"))
+    testing.expect(t, !ok_y,
+        "C4: yyyy (year-of-era) on 0000-01-01 must be REJECTED (year 0 has no era) — engine accepts it (no year-0 guard)")
+
+    // Regression guard: year 1 is valid for both u and y forms.
+    _, ok1u := dt.parse_date(transmute([]u8)string("0001-01-01"), transmute([]u8)string("uuuu-MM-dd"))
+    testing.expect(t, ok1u, "C4 guard: uuuu on 0001-01-01 must remain accepted")
+    _, ok1y := dt.parse_date(transmute([]u8)string("0001-01-01"), transmute([]u8)string("yyyy-MM-dd"))
+    testing.expect(t, ok1y, "C4 guard: yyyy on 0001-01-01 must remain accepted")
+}
+
+// ---------------------------------------------------------------------------
+// E4 (audit-opus "E4 (LOW)"; audit-opus T-H test row) — pathological year run
+// overflows i32. read_digits accumulates a year via `v = v*10 + digit` into an
+// i32 with NO overflow guard (the S-fraction token got an explicit overflow cap
+// in L7, but year/month/etc. did not). A format like `yyyyyyyyyy` (10 y's) reads
+// 10 digits; "9999999999" (~1e10) overflows i32 (max ~2.1e9) and wraps to a
+// garbage/negative year that days_from_civil then turns into a wild epoch day.
+//
+// CORRECT behavior: a year value that does not fit in i32 (or exceeds the 4-digit
+// year domain the engine actually supports) must be REJECTED, not silently
+// converted to garbage. RED: today's code returns ok=true with a nonsense day.
+@test
+test_parse_date_year_run_overflow_e4 :: proc(t: ^testing.T) {
+    days, ok := dt.parse_date(
+        transmute([]u8)string("9999999999-01-01"),
+        transmute([]u8)string("yyyyyyyyyy-MM-dd"),
+    )
+    // Today: ok=true, days=-380980632 (i32-overflowed year). Desired: reject.
+    testing.expect(t, !ok,
+        fmt.tprintf("E4: 10-digit year run '9999999999' overflows i32 and must be REJECTED, got ok=%v days=%d", ok, days))
+}
+
+// ---------------------------------------------------------------------------
+// Precompiled-format parity (perf change #1): compile_format + the *_program
+// parsers MUST produce bit-identical results to the byte-walking parse_date /
+// parse_timestamp across the full token set (literals, quotes, y/u year-of-era,
+// M/d/H/m/s, S keep/skip, X/XX/XXX offsets, const-TZ suffix, malformed inputs).
+// ---------------------------------------------------------------------------
+@test
+test_datetime_compiled_parity :: proc(t: ^testing.T) {
+    arena := make([]u8, 64*1024)
+    defer delete(arena)
+
+    check_ts :: proc(t: ^testing.T, arena: []u8, fmt_s, in_s: string) {
+        a: mem.Arena
+        mem.arena_init(&a, arena)
+        prog, cok := dt.compile_format(transmute([]u8)fmt_s, mem.arena_allocator(&a))
+        want, wok := dt.parse_timestamp(transmute([]u8)in_s, transmute([]u8)fmt_s)
+        if !cok {
+            // compile only fails on an unterminated quote, which parse_timestamp also rejects.
+            testing.expect(t, !wok, fmt.tprintf("compile failed but raw ok for fmt=%q in=%q", fmt_s, in_s))
+            return
+        }
+        got, gok := dt.parse_timestamp_program(transmute([]u8)in_s, &prog)
+        testing.expect(t, gok == wok && got == want,
+            fmt.tprintf("TS parity fmt=%q in=%q: compiled=(%d,%v) raw=(%d,%v)", fmt_s, in_s, got, gok, want, wok))
+    }
+    check_dt :: proc(t: ^testing.T, arena: []u8, fmt_s, in_s: string) {
+        a: mem.Arena
+        mem.arena_init(&a, arena)
+        prog, cok := dt.compile_format(transmute([]u8)fmt_s, mem.arena_allocator(&a))
+        want, wok := dt.parse_date(transmute([]u8)in_s, transmute([]u8)fmt_s)
+        if !cok {
+            testing.expect(t, !wok, fmt.tprintf("compile failed but raw ok for fmt=%q in=%q", fmt_s, in_s))
+            return
+        }
+        got, gok := dt.parse_date_program(transmute([]u8)in_s, &prog)
+        testing.expect(t, gok == wok && got == want,
+            fmt.tprintf("DATE parity fmt=%q in=%q: compiled=(%d,%v) raw=(%d,%v)", fmt_s, in_s, got, gok, want, wok))
+    }
+
+    // Dates — valid, malformed, edge year semantics.
+    check_dt(t, arena, "yyyy-MM-dd", "1970-01-01")
+    check_dt(t, arena, "yyyy-MM-dd", "2026-05-23")
+    check_dt(t, arena, "yyyyMMdd",   "20240229")
+    check_dt(t, arena, "yyyyMM",     "202405")
+    check_dt(t, arena, "uuuuMMdd",   "20260523")
+    check_dt(t, arena, "MM/dd/yyyy", "05/23/2026")
+    check_dt(t, arena, "d/M/yyyy",   "3/5/2026")
+    check_dt(t, arena, "yy-MM-dd",   "26-05-23")
+    check_dt(t, arena, "uuuu-MM-dd", "0000-01-01")  // proleptic year 0 accepted
+    check_dt(t, arena, "yyyy-MM-dd", "0000-01-01")  // year-of-era 0 rejected
+    check_dt(t, arena, "yyyy-MM-dd", "2023-02-29")  // non-leap reject
+    check_dt(t, arena, "yyyy-MM-dd", "2026/05/23")  // wrong sep reject
+    check_dt(t, arena, "yyyy-MM-dd", "2026-05-23X") // leftover reject
+    check_dt(t, arena, "yyyyyyyyyy-MM-dd", "9999999999-01-01") // year overflow reject
+    check_dt(t, arena, "yyyy-MM-dd\x00TZ-21600", "2024-01-01") // date ignores TZ suffix
+
+    // Timestamps — separators, fractions, offsets, const TZ, malformed clock.
+    check_ts(t, arena, "yyyy-MM-dd HH:mm:ss",        "1970-01-01 00:00:01")
+    check_ts(t, arena, "yyyy-MM-dd HH:mm:ss",        "2026-05-23 14:30:00")
+    check_ts(t, arena, "yyyy-MM-dd'T'HH:mm:ss",      "2026-05-23T14:30:00")
+    check_ts(t, arena, "yyyy-MM-dd'T'HH:mm:ss",      "2026-05-23X14:30:00") // wrong sep
+    check_ts(t, arena, "yyyy-MM-dd HH:mm:ss.SSS",    "1970-01-01 00:00:00.123")
+    check_ts(t, arena, "yyyy-MM-dd HH:mm:ss.SSSSSS", "1970-01-01 00:00:00.123456")
+    check_ts(t, arena, "yyyy-MM-dd HH:mm:ss.SSSSSSSSSSSS", "1970-01-01 00:00:00.123456789012")
+    check_ts(t, arena, "yyyy-MM-dd HH:mm:ss.SSSSSSSSSSSS", "1970-01-01 00:00:00.123456") // short frac reject
+    check_ts(t, arena, "yyyyMMddHHmmss",             "20260523143000")
+    check_ts(t, arena, "yyyy-MM-dd'T'HH:mm:ssX",     "2024-01-01T12:00:00+05")
+    check_ts(t, arena, "yyyy-MM-dd'T'HH:mm:ssX",     "2024-01-01T12:00:00Z")
+    check_ts(t, arena, "yyyy-MM-dd'T'HH:mm:ssXX",    "2024-01-01T12:00:00+0530")
+    check_ts(t, arena, "yyyy-MM-dd'T'HH:mm:ssXXX",   "2024-01-01T12:00:00+05:00")
+    check_ts(t, arena, "yyyy-MM-dd'T'HH:mm:ssXXX",   "2024-01-01T12:00:00-06:00")
+    check_ts(t, arena, "yyyy-MM-dd HH:mm:ss\x00TZ-21600", "2024-01-01 06:00:00")
+    check_ts(t, arena, "yyyy-MM-dd HH:mm:ss\x00TZ19800",  "2024-01-01 12:00:00")
+    check_ts(t, arena, "yyyy-MM-dd HH:mm:ss",        "1970-01-01 00:00:60") // sec 60 reject
+    check_ts(t, arena, "yyyy-MM-dd HH:mm:ss",        "1970-01-01 24:00:00") // hour 24 reject
+}
+
+// ---------------------------------------------------------------------------
+// Specialized fast-path parity (perf change #1): for the common fixed templates
+// (yyyy-MM-dd, uuuu-MM-dd, yyyyMMdd, uuuuMMddHHmmss, ...) interpret_program
+// dispatches to a dedicated inline parser (interpret_fast). It MUST produce
+// byte-identical results to the generic op-dispatch loop for EVERY input —
+// including year 0000, leap days, out-of-range month/day/hour/min/sec, wrong
+// separators, leftover bytes, and short/long inputs. This test compares the
+// fast path (prog.fast_kind set) against the generic loop (fast_kind forced to
+// .None) for each template across a stress sweep.
+// ---------------------------------------------------------------------------
+@test
+test_datetime_fast_path_parity :: proc(t: ^testing.T) {
+    arena := make([]u8, 64*1024)
+    defer delete(arena)
+
+    // is_ts selects timestamp (micros) vs date (epoch days) comparison. For each input we
+    // compare the fast path (prog.fast_kind set) against the generic op loop (a clone with
+    // fast_kind cleared) through the public *_program parsers, so both the parse and the
+    // calendar arithmetic are checked for byte-identical results.
+    sweep :: proc(t: ^testing.T, arena: []u8, fmt_s: string, inputs: []string, is_ts: bool) {
+        a: mem.Arena
+        mem.arena_init(&a, arena)
+        prog, cok := dt.compile_format(transmute([]u8)fmt_s, mem.arena_allocator(&a))
+        testing.expect(t, cok, fmt.tprintf("compile_format failed for %q", fmt_s))
+        testing.expect(t, prog.fast_kind != .None,
+            fmt.tprintf("expected fast_kind to be recognized for %q", fmt_s))
+
+        // A clone with the fast path disabled, so we exercise the generic op loop.
+        generic := prog
+        generic.fast_kind = .None
+
+        for in_s in inputs {
+            if is_ts {
+                fv, fok := dt.parse_timestamp_program(transmute([]u8)in_s, &prog)
+                gv, gok := dt.parse_timestamp_program(transmute([]u8)in_s, &generic)
+                testing.expect(t, fok == gok && (!fok || fv == gv),
+                    fmt.tprintf("fast/generic TS mismatch fmt=%q in=%q: fast=(%d,%v) gen=(%d,%v)", fmt_s, in_s, fv, fok, gv, gok))
+            } else {
+                fv, fok := dt.parse_date_program(transmute([]u8)in_s, &prog)
+                gv, gok := dt.parse_date_program(transmute([]u8)in_s, &generic)
+                testing.expect(t, fok == gok && (!fok || fv == gv),
+                    fmt.tprintf("fast/generic DATE mismatch fmt=%q in=%q: fast=(%d,%v) gen=(%d,%v)", fmt_s, in_s, fv, fok, gv, gok))
+            }
+        }
+    }
+
+    date_inputs := []string{
+        "1970-01-01", "2026-05-23", "2024-02-29", "2023-02-29", // leap valid / non-leap reject
+        "0000-01-01", "0001-01-01", "0000-12-31",               // year-0 era vs proleptic
+        "2024-00-10", "2024-13-10", "2024-01-00", "2024-01-32", // out-of-range month/day
+        "2024-04-31", "2024-02-30",                             // 30-day month / feb overflow
+        "2024/01/01", "2024-01-1", "2024-01-010", "2024-1a-01", // wrong sep / wrong len / non-digit
+        "2024-01-01X", "", "2024-01",                            // leftover / empty / short
+    }
+    sweep(t, arena, "yyyy-MM-dd", date_inputs, false)
+    sweep(t, arena, "uuuu-MM-dd", date_inputs, false)
+
+    compact_date_inputs := []string{
+        "19700101", "20240229", "20230229", "00000101", "00010101",
+        "20240010", "20241310", "20240100", "20240132", "20240431",
+        "2024010", "202401011", "2024a101", "00001231", "",
+    }
+    sweep(t, arena, "yyyyMMdd", compact_date_inputs, false)
+    sweep(t, arena, "uuuuMMdd", compact_date_inputs, false)
+
+    ts_inputs := []string{
+        "1970-01-01 00:00:01", "2026-05-23 14:30:00", "2024-02-29 23:59:59",
+        "0000-01-01 00:00:00", "0001-01-01 12:00:00",
+        "2024-01-01 24:00:00", "2024-01-01 00:60:00", "2024-01-01 00:00:60",
+        "2024-13-01 00:00:00", "2024-01-32 00:00:00",
+        "2024-01-01T00:00:00", "2024-01-01 00:00:0a", "2024-01-01 00:00:00 ",
+        "", "2024-01-01 00:00:0",
+    }
+    sweep(t, arena, "yyyy-MM-dd HH:mm:ss", ts_inputs, true)
+    sweep(t, arena, "uuuu-MM-dd HH:mm:ss", ts_inputs, true)
+
+    compact_ts_inputs := []string{
+        "19700101000001", "20240229235959", "00000101000000", "00010101120000",
+        "20240101240000", "20240101006000", "20240101000060",
+        "20241301000000", "20240132000000", "2024010100000a", "2024010100000",
+        "202401010000000", "",
+    }
+    sweep(t, arena, "yyyyMMddHHmmss", compact_ts_inputs, true)
+    sweep(t, arena, "uuuuMMddHHmmss", compact_ts_inputs, true)
+
+    // Fractional-second (.SSS) dash templates: boundary millis 000/999, leap day, year 0000,
+    // out-of-range clock, missing/short/long fraction, wrong dot separator, non-digit fraction.
+    frac_dash_inputs := []string{
+        "1970-01-01 00:00:00.000", "2026-05-23 14:30:00.999", "2024-02-29 23:59:59.123",
+        "0000-01-01 00:00:00.500", "0001-01-01 12:00:00.001",
+        "2024-01-01 24:00:00.000", "2024-01-01 00:60:00.000", "2024-01-01 00:00:60.000",
+        "2024-13-01 00:00:00.000", "2024-01-32 00:00:00.000", "2024-02-30 00:00:00.000",
+        "2024-01-01T00:00:00.000", "2024-01-01 00:00:00,000",      // wrong date sep / wrong dot
+        "2024-01-01 00:00:00.12", "2024-01-01 00:00:00.1234",      // short / long fraction
+        "2024-01-01 00:00:00.12a", "2024-01-01 00:00:00.",          // non-digit frac / empty frac
+        "2024-01-01 00:00:00", "", "2024-01-01 00:00:00.000 ",     // no frac / empty / trailing
+    }
+    sweep(t, arena, "yyyy-MM-dd HH:mm:ss.SSS", frac_dash_inputs, true)
+    sweep(t, arena, "uuuu-MM-dd HH:mm:ss.SSS", frac_dash_inputs, true)
+
+    // Fractional-second (.SSS) compact templates.
+    frac_compact_inputs := []string{
+        "19700101000000000", "20260523143000999", "20240229235959123",
+        "00000101000000500", "00010101120000001",
+        "20240101240000000", "20240101006000000", "20240101000060000",
+        "20241301000000000", "20240132000000000",
+        "2024010100000012a",                       // non-digit frac
+        "2024010100000012", "202401010000000123",  // short / long
+        "20240101000000",                           // no frac
+        "",
+    }
+    sweep(t, arena, "yyyyMMddHHmmssSSS", frac_compact_inputs, true)
+    sweep(t, arena, "uuuuMMddHHmmssSSS", frac_compact_inputs, true)
 }

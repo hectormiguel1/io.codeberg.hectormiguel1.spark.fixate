@@ -68,13 +68,17 @@ write_corrupt_row :: proc(eng: ^engine.EngineInstance, record: []u8) {
     row_buf := get_row_buffer(eng)
     writer: UnsafeRowWriter
     row_writer_init(&writer, row_buf, eng.blueprint.field_count, eng)
-    
+
+    // A malformed/short fixed-width record nulls EVERY field except the corrupt-record column.
+    // In fixed-width framing, a record that fails bounds validation can't be trusted to have
+    // reliable field boundaries (a "present" leading field may be a truncation), so we do NOT
+    // salvage leading fields (unlike Spark CSV PERMISSIVE). The raw bytes go to _corrupt_record.
     for i in 0..<eng.blueprint.field_count {
         if i32(i) != eng.config.corrupt_field_idx {
             row_writer_write_null(&writer, i)
         }
     }
-    
+
     if eng.config.corrupt_field_idx >= 0 {
         row_writer_write_string(&writer, u32(eng.config.corrupt_field_idx), record, u8(eng.config.encoding))
     }

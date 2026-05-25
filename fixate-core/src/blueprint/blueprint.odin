@@ -198,6 +198,17 @@ FilterType :: enum u8 {
     LessThanOrEqual = 2,
     GreaterThan = 3,
     GreaterThanOrEqual = 4,
+    // Gap #4 — extended pushdown ops. These reuse the existing 48-byte struct:
+    //   IsNull/IsNotNull carry no operand.
+    //   StringStartsWith carries the prefix bytes in val_str_ptr/val_str_len.
+    //   In carries a value-set blob in val_str_ptr/val_str_len with the element
+    //   count in val_int. For numeric columns (Int/Long/Short/Byte) the blob is a
+    //   packed array of val_int little-endian i64 values; for String columns it is
+    //   a sequence of (i32 little-endian length, bytes) entries.
+    IsNull = 5,
+    IsNotNull = 6,
+    In = 7,
+    StringStartsWith = 8,
 }
 
 // FilterDefinition is the 48-byte FFI struct describing one pushed-down filter
