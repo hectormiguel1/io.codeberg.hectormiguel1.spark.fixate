@@ -35,6 +35,43 @@ class FixateTelemetryLogger(
   var finalUncompressedBytes = 0L
 
   /**
+   * Reads the native engine's resolved runtime optimization capabilities (via
+   * fixate_get_capabilities) and logs them at INFO so clients can see the optimization level
+   * actually in effect for this host: CPU arch, the SIMD tier backing the delimiter scan, the
+   * build profile, the compression path, and the CPU feature bits. Best-effort and lock-free
+   * (the native struct is populated once at init and never mutated).
+   *
+   * @param capsSegment A caller-allocated segment sized to Layouts.EngineCapabilitiesLayout.
+   */
+  def logCapabilities(capsSegment: MemorySegment): Unit = {
+    if (engineHandle == null || engineHandle.address() == 0) return
+    try {
+      NativeLibLoader.fixate_get_capabilities.invoke(engineHandle, capsSegment)
+      val abi = capsSegment.get(ValueLayout.JAVA_INT, 0)
+      val compressed = capsSegment.get(ValueLayout.JAVA_BYTE, 6) != 0
+      val optimized = capsSegment.get(ValueLayout.JAVA_BYTE, 7) != 0
+      val cpuFeatures = capsSegment.get(ValueLayout.JAVA_LONG, 8)
+      val simdName = readCStr(capsSegment, 16, 16)
+      val archName = readCStr(capsSegment, 32, 16)
+      logger.info(
+        s"[Fixate] native engine ready for $filePath — arch=$archName, simd=$simdName, " +
+          s"build=${if (optimized) "optimized" else "debug"}, " +
+          s"input=${if (compressed) "compressed(zlib-ng)" else "plaintext"}, " +
+          f"cpuFeatures=0x$cpuFeatures%x (caps abi=$abi)")
+    } catch {
+      case _: Throwable =>
+    }
+  }
+
+  private def readCStr(seg: MemorySegment, offset: Long, max: Int): String = {
+    val bytes = new Array[Byte](max)
+    MemorySegment.copy(seg, ValueLayout.JAVA_BYTE, offset, bytes, 0, max)
+    val nul = bytes.indexOf(0.toByte)
+    val end = if (nul < 0) max else nul
+    new String(bytes, 0, end, java.nio.charset.StandardCharsets.UTF_8)
+  }
+
+  /**
    * Reads standard diagnostic counters from the native engine.
    *
    * @return A tuple containing RB1 full count, RB1 full time, parser input-wait (empty)

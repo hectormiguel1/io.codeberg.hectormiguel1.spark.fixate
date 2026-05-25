@@ -46,7 +46,7 @@ handle_corrupt_record_fields :: proc(
     if record_corrupt {
         if eng.config.mode == .DropMalformed do return false
         if eng.config.corrupt_field_idx >= 0 {
-            row_writer_write_string(writer, u32(eng.config.corrupt_field_idx), record, u8(eng.config.encoding))
+            row_writer_write_string(writer, u32(eng.config.corrupt_field_idx), clamp_corrupt(eng, record), u8(eng.config.encoding))
         }
     } else {
         if eng.config.corrupt_field_idx >= 0 {
@@ -80,9 +80,22 @@ write_corrupt_row :: proc(eng: ^engine.EngineInstance, record: []u8) {
     }
 
     if eng.config.corrupt_field_idx >= 0 {
-        row_writer_write_string(&writer, u32(eng.config.corrupt_field_idx), record, u8(eng.config.encoding))
+        row_writer_write_string(&writer, u32(eng.config.corrupt_field_idx), clamp_corrupt(eng, record), u8(eng.config.encoding))
     }
     commit_output_slot(eng, row_buf, &writer)
+}
+
+// clamp_corrupt bounds the raw record bytes written to the _corrupt_record column to
+// engine.max_corrupt_raw, which is sized at init from the known record length. This guarantees
+// the emitted row stays within the reserved row-buffer space (see calculate_corrupt_reserve),
+// so the writer never needs to grow — the only case this truncates is a pathological delimited
+// over-long line (no delimiter within the decode buffer), whose corrupt capture is best-effort.
+@(private="file")
+clamp_corrupt :: #force_inline proc(eng: ^engine.EngineInstance, record: []u8) -> []u8 {
+    if eng.max_corrupt_raw > 0 && len(record) > eng.max_corrupt_raw {
+        return record[:eng.max_corrupt_raw]
+    }
+    return record
 }
 
 // Writes a header record row to the output buffer.

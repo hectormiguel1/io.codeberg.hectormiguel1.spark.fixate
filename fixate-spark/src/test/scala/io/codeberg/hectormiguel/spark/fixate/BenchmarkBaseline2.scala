@@ -39,7 +39,11 @@ object BenchmarkBaseline2 {
   private final val T_DATE  = 9
   private final val T_TS    = 10
 
-  private case class FieldSpec(offset: Int, length: Int, tag: Int)
+  // hasFormat distinguishes the formatted Date/Timestamp columns (parsed from a yyyy-MM-dd[…]
+  // string) from the no-format integer-epoch fallback columns (dateint = epoch days, tsint =
+  // epoch micros), which Fixate parses via its integer-epoch path. Calling Date.valueOf /
+  // Timestamp.valueOf on an integer-epoch field throws, so the tag alone is not enough.
+  private case class FieldSpec(offset: Int, length: Int, tag: Int, hasFormat: Boolean)
 
   /** Builds the optimized-baseline DataFrame for the flat layout; delegates nested to Baseline 1. */
   def buildBaseline(spark: SparkSession, schema: StructType, typeDir: File, flat: Boolean): DataFrame = {
@@ -81,6 +85,7 @@ object BenchmarkBaseline2 {
       val len = if (md.contains("length")) md.getLong("length").toInt else 0
       val off = if (md.contains("offset")) md.getLong("offset").toInt else running
       running = off + len
+      val hasFormat = md.contains("format")
       val tag = f.dataType match {
         case StringType     => T_STR
         case IntegerType    => T_INT
@@ -95,7 +100,7 @@ object BenchmarkBaseline2 {
         case TimestampType  => T_TS
         case other          => throw new UnsupportedOperationException(s"Baseline2: unsupported type $other")
       }
-      FieldSpec(off, len, tag)
+      FieldSpec(off, len, tag, hasFormat)
     }
   }
 
@@ -121,10 +126,24 @@ object BenchmarkBaseline2 {
       case T_DBL   => java.lang.Double.valueOf(new String(buf, s, e - s))
       case T_FLT   => java.lang.Float.valueOf(new String(buf, s, e - s))
       case T_DEC   => new java.math.BigDecimal(new String(buf, s, e - s))
-      case T_DATE  => java.sql.Date.valueOf(new String(buf, s, e - s))
-      case T_TS    => java.sql.Timestamp.valueOf(new String(buf, s, e - s))
+      // Formatted Date/TS parse the string (yyyy-MM-dd / yyyy-MM-dd HH:mm:ss.SSS, both
+      // accepted by valueOf). No-format columns are integer-epoch (dateint = epoch days,
+      // tsint = epoch micros) and must be built from the integer, mirroring Fixate's fallback.
+      case T_DATE  => if (spec.hasFormat) java.sql.Date.valueOf(new String(buf, s, e - s)) else dateFromEpochDays(parseLongIdx(buf, s, e))
+      case T_TS    => if (spec.hasFormat) java.sql.Timestamp.valueOf(new String(buf, s, e - s)) else tsFromEpochMicros(parseLongIdx(buf, s, e))
       case _       => null
     }
+  }
+
+  /** epoch-day integer -> java.sql.Date (tz-independent via LocalDate), Fixate's no-format Date path. */
+  private def dateFromEpochDays(days: Long): java.sql.Date =
+    java.sql.Date.valueOf(java.time.LocalDate.ofEpochDay(days))
+
+  /** epoch-micros integer -> java.sql.Timestamp, Fixate's no-format Timestamp path. */
+  private def tsFromEpochMicros(micros: Long): java.sql.Timestamp = {
+    val secs = Math.floorDiv(micros, 1000000L)
+    val rem  = Math.floorMod(micros, 1000000L)
+    java.sql.Timestamp.from(java.time.Instant.ofEpochSecond(secs, rem * 1000L))
   }
 
   /** Defaults match Baseline 1 so the two baselines produce identical DataFrames. */

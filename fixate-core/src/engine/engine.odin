@@ -201,6 +201,13 @@ EngineInstance :: struct {
     max_row_size:       int,
     row_buffer:         []u8,
     batch_row_buffer:   []u8,
+    // Worst-case raw byte length the _corrupt_record column may store, computed once at init
+    // from the KNOWN record length (config.record_length for fixed-width, else the hoisted
+    // max field extent max_required_len, plus headroom). The corrupt-record write is capped to
+    // this so the emitted row is provably <= max_row_size, which (with calculate_max_row_size
+    // already bounding every other field) makes the row-buffer grow path unreachable and keeps
+    // the steady-state parser allocation-free. Zero when no corrupt column is configured.
+    max_corrupt_raw:    int,
     last_row_size:      i32,
     row_ready:          bool,
     pending_read_idx:   int,
@@ -209,6 +216,9 @@ EngineInstance :: struct {
     is_batching:        bool,
     batch_write_offset: int,
     
+    // Runtime optimization capabilities, populated once at init (engine_capabilities_init).
+    caps:                 EngineCapabilities,
+
     empty_stalls_count:   i64,
     empty_stalls_time_ns: i64,
     // Running total of uncompressed (decompressed, or verbatim for plaintext) bytes the
@@ -253,6 +263,28 @@ EngineInstance :: struct {
     agg_defs:           [MAX_AGGS]FixateAggDef,
     agg_states:         [MAX_AGGS]AggState,
 }
+
+// EngineCapabilities reports the runtime optimization tier the engine resolved for this host so
+// the JVM client can log the optimization level actually in effect at runtime: the SIMD level
+// backing the hot delimiter scan, the build profile, the active compression path, and the CPU
+// feature bits. Populated once at init (lives inline in EngineInstance, i.e. in the arena) and
+// surfaced via fixate_get_capabilities. Fixed layout — must match the Scala
+// EngineCapabilitiesLayout (and CAPABILITIES_ABI_VERSION).
+EngineCapabilities :: struct {
+    abi_version:     u32,    // CAPABILITIES_ABI_VERSION; bump on any layout/semantics change
+    arch:            u8,     // 0 = amd64, 1 = arm64, 2 = other
+    simd_tier:       u8,     // search.SimdTier (0 scalar, 1 simd128, 2 avx2, 3 avx512)
+    compressed:      u8,     // 1 when this engine inflates gzip/zlib input
+    optimized_build: u8,     // 1 for the optimized release build, 0 for a -debug build
+    cpu_features:    u64,    // packed CPU feature bits (see CPU_FEAT_* in main.odin)
+    simd_name:       [16]u8, // resolved SIMD kernel label (e.g. "avx512"), null-padded
+    arch_name:       [16]u8, // CPU architecture label (e.g. "amd64"), null-padded
+}
+#assert(size_of(EngineCapabilities) == 48)
+
+// CAPABILITIES_ABI_VERSION is written into EngineCapabilities.abi_version; the Scala reader
+// checks it so a struct/semantics drift surfaces as a clear mismatch rather than garbage.
+CAPABILITIES_ABI_VERSION :: 1
 
 // MetricsStruct is the FFI output struct filled by fixate_get_metrics with stall counters
 // reported back to the Scala telemetry logger: RB1 full stalls and the parser input-wait
@@ -352,7 +384,15 @@ engine_queues_init :: proc(engine: ^EngineInstance, rb1_size: int) {
 //   Allocates row_buffer and batch_row_buffer via the engine allocator.
 engine_row_buffer_init :: proc(engine: ^EngineInstance) {
     calculated := bp.calculate_max_row_size(engine.blueprint)
-    engine.max_row_size = calculated + 65536
+    // Reserve the _corrupt_record column's worst case from the KNOWN record length so every
+    // emitted row is provably <= max_row_size (calculate_max_row_size already bounds the rest).
+    // This makes the row-buffer grow path in row_writer_ensure_capacity unreachable, keeping the
+    // steady-state parser allocation-free under the panic allocator. Must match the reservation
+    // in fixate_get_required_memory_size, or fixate_initialize would over-run the caller arena.
+    corrupt_reserve, corrupt_raw := bp.calculate_corrupt_reserve(
+        engine.blueprint, int(engine.config.record_length), engine.config.corrupt_field_idx)
+    engine.max_corrupt_raw = corrupt_raw
+    engine.max_row_size = calculated + corrupt_reserve + 65536
     engine.row_buffer, _ = mem.alloc_bytes(engine.max_row_size, 8, engine.allocator)
     engine.batch_row_buffer, _ = mem.alloc_bytes(4 * 1024 * 1024, 8, engine.allocator)
 }

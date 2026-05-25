@@ -176,6 +176,36 @@ trim_space_bytes :: #force_inline proc(s: []u8) -> []u8 {
                     end -= (7 - hi_byte)
                 }
             }
+            // SWAR leading-space fast skip: the mirror of the trailing edge above. Fixed-width
+            // numeric fields are also frequently LEFT-padded with plain ASCII spaces (0x20).
+            // Drop full all-space 8-byte chunks at the low end, then a single masked-tail SWAR to
+            // jump `start` straight to the first non-space byte via one tzcnt. As with the trailing
+            // side, tab/CR/LF and mixed content are NOT consumed here — they make their byte a
+            // non-space and stop the run, then fall through to the exact scalar loop below, so the
+            // trim boundary is byte-for-byte identical to the pure-scalar version. Gated on the same
+            // >=8 precondition so the word load s[start .. start+8] is always in-bounds.
+            for end - start >= 8 {
+                w := intrinsics.unaligned_load((^u64)(&s[start]))
+                if w != ALL_SPACES do break
+                start += 8
+            }
+            if end - start >= 8 {
+                w := intrinsics.unaligned_load((^u64)(&s[start]))
+                // Standard SWAR zero-byte detection: nonsp has 0x80 set per NON-space byte.
+                sp := w ~ ALL_SPACES
+                zmask := (sp - 0x0101010101010101) & ~sp & 0x8080808080808080
+                nonsp := (~zmask) & 0x8080808080808080
+                // Count the contiguous leading (low-end) space-run. If every byte is a space,
+                // nonsp==0 and all 8 advance; otherwise the lowest set bit of nonsp marks the
+                // first non-space byte, and the bytes below it are the leading spaces. One tzcnt.
+                if nonsp == 0 {
+                    start += 8
+                } else {
+                    lo := intrinsics.count_trailing_zeros(nonsp)   // bits from LSB to first set bit
+                    lo_byte := int(lo) / 8                         // index of lowest non-space byte
+                    start += lo_byte
+                }
+            }
         }
         for end > start && (s[end - 1] == ' ' || s[end - 1] == '\t' || s[end - 1] == '\r' || s[end - 1] == '\n') {
             end -= 1

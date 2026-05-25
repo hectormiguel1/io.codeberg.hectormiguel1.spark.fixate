@@ -190,6 +190,57 @@ calculate_max_row_size :: proc(def: ^FieldDefinition) -> int {
     return 0
 }
 
+// CORRUPT_HEADROOM is the extra raw bytes (beyond the furthest declared field) reserved for
+// the _corrupt_record capture in delimited mode, where a record's true length is not fixed by
+// record_length. It bounds how much of an over-long / trailing-content line is preserved.
+CORRUPT_HEADROOM :: 65536
+
+// calculate_max_field_extent returns the largest offset+length over the top-level scalar
+// (non-Struct/Array) children of a Struct definition — i.e. the smallest record length at
+// which every top-level fixed field is in-bounds. Mirrors compute_max_required_len (which
+// reads the derived ParseSchedule) but works directly off the immutable blueprint so the
+// memory-size downcall and the engine compute the same bound. Returns 0 for non-Struct defs.
+calculate_max_field_extent :: proc(def: ^FieldDefinition) -> int {
+    if def.type_code != .Struct do return 0
+    max_len := 0
+    for i in 0..<def.field_count {
+        c := &def.nested_fields[i]
+        if c.type_code == .Struct || c.type_code == .Array do continue
+        req := int(c.offset) + int(c.length)
+        if req > max_len do max_len = req
+    }
+    return max_len
+}
+
+// calculate_corrupt_reserve returns the worst-case UTF-8 variable-section bytes to reserve in
+// the row buffer for the _corrupt_record column (which stores the raw record line), and the
+// raw-byte cap the corrupt write is clamped to so the emitted row can never exceed the
+// reserved space. _corrupt_record is exempt from length validation (FixateSchemaCompiler), so
+// calculate_max_row_size reserves nothing for it; this adds the bound explicitly from the
+// KNOWN record length. Both values are 0 when no corrupt column is configured.
+//
+// Parameters:
+//   def: The top-level data-record (Struct) blueprint.
+//   record_length: config.record_length (0 = delimited / line-framed).
+//   corrupt_field_idx: config.corrupt_field_idx (< 0 = no corrupt column).
+//
+// Returns:
+//   reserve: bytes to add to max_row_size for the corrupt column (2x for Latin-1 -> UTF-8).
+//   max_raw: the raw-byte cap applied to the corrupt-record write.
+calculate_corrupt_reserve :: proc(def: ^FieldDefinition, record_length: int, corrupt_field_idx: i32) -> (reserve: int, max_raw: int) {
+    if corrupt_field_idx < 0 do return 0, 0
+    if record_length > 0 {
+        // Fixed-width: a record is exactly record_length bytes — exact, no truncation.
+        max_raw = record_length
+    } else {
+        // Delimited: bound by the furthest field plus headroom for trailing content.
+        max_raw = calculate_max_field_extent(def) + CORRUPT_HEADROOM
+    }
+    // Latin-1 -> UTF-8 can double the byte length (FIX-004), matching the per-field reserve.
+    reserve = 2 * max_raw
+    return reserve, max_raw
+}
+
 // FilterType enumerates the comparison operators for a pushed-down filter.
 // The integer values are part of the FFI contract with the Scala filter compiler.
 FilterType :: enum u8 {

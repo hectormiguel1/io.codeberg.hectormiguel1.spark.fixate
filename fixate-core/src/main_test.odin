@@ -343,6 +343,11 @@ test_trim_space_swar_parity :: proc(t: ^testing.T) {
         transmute([]u8)string("        "),               // 8 spaces (one full SWAR chunk)
         transmute([]u8)string("                "),       // 16 spaces (two chunks)
         transmute([]u8)string("A       "),               // content + 7-space tail
+        transmute([]u8)string("       A"),               // 7-space lead + content (leading masked-tail SWAR)
+        transmute([]u8)string("        A"),              // 8-space lead chunk + content
+        transmute([]u8)string("         123"),           // 9-space lead (full chunk + masked tail)
+        transmute([]u8)string("                123.45"), // 16-space lead (two full chunks) + content
+        transmute([]u8)string("        \t  42"),          // 8-space chunk then tab then spaces + content
         transmute([]u8)string("A              X"),        // content both ends, embedded spaces
         transmute([]u8)string("123.45    "),
         transmute([]u8)string("\t\t\t\t\t\t\t\t"),         // all tabs (non-0x20 padding)
@@ -2189,4 +2194,140 @@ test_decimal_precision_exact_boundary_edge006 :: proc(t: ^testing.T) {
     pow19 := transmute([]u8)string("10000000000000000000") // 20 digits = 10^19
     _, ok4 := dec.parse_decimal_fast(pow19, 19, 0, 0)
     testing.expect(t, !ok4, "EDGE-006: p19 10^19 must be rejected")
+}
+
+// ---------------------------------------------------------------------------
+// FIX-003: the -2 stall handshake must observe EOF and report end-of-stream
+// rather than spinning on a stale eof_signaled read. eof_signaled is now written
+// with Release (fixate_signal_eof) and read with Acquire (eof_is_signaled), so a
+// stalled consumer that returns -2 must, after EOF is signaled, report 0 (EOF) on
+// the next call — never -2 again. Single-threaded guard for the visibility window
+// (the counting semaphore + guaranteed EOF post already preclude a hang).
+// ---------------------------------------------------------------------------
+@test
+test_fix003_eof_wakes_stalled_consumer :: proc(t: ^testing.T) {
+    saved_context := context
+
+    children := [2]bp.FieldDefinition {
+        { type_code = .String, offset = 0, length = 5 },
+        { type_code = .Int, offset = 5, length = 5 },
+    }
+    blueprint := bp.FieldDefinition {
+        type_code = .Struct, offset = 0, length = 10,
+        nested_fields = transmute([^]bp.FieldDefinition)&children[0], field_count = 2,
+    }
+    config := eng.EngineConfig {
+        mode = .FailFast, compressed = false, corrupt_field_idx = -1,
+        record_length = 0, header_field_idx = -1, trailer_field_idx = -1, record_type_col_idx = -1,
+    }
+
+    size := fixate_get_required_memory_size(&blueprint, nil, nil, &config, 1024, 0, 0, nil, 1024 * 1024)
+    arena_buf := make([]u8, size)
+    defer delete(arena_buf)
+    engine_ptr := fixate_initialize(&blueprint, nil, nil, &config, 1024, '\n', raw_data(arena_buf), len(arena_buf), 0, 0, nil, 1024 * 1024)
+    context = saved_context
+    testing.expect(t, engine_ptr != nil, "Expected non-nil engine handle")
+
+    ptrs:  [4]uintptr
+    sizes: [4]i32
+
+    // No data pushed and EOF not signaled: the consumer must report a stall (-2).
+    r1 := fixate_next_rows(engine_ptr, 4, raw_data(ptrs[:]), raw_data(sizes[:]))
+    context = saved_context
+    testing.expect(t, r1 == -2, fmt.tprintf("Expected -2 (stalled), got %d", r1))
+
+    // After Release-write of eof_signaled, the next call must observe it via the Acquire read
+    // and report EOF (0 rows) — never -2 again. This is the FIX-003 regression guard.
+    fixate_signal_eof(engine_ptr)
+    r2 := fixate_next_rows(engine_ptr, 4, raw_data(ptrs[:]), raw_data(sizes[:]))
+    context = saved_context
+    testing.expect(t, r2 == 0, fmt.tprintf("Expected 0 (EOF) after signal_eof, got %d", r2))
+
+    fixate_destroy(engine_ptr)
+    context = saved_context
+}
+
+// ---------------------------------------------------------------------------
+// Panic-allocator support: the _corrupt_record column's worst case is reserved in
+// the row buffer from the KNOWN record length (calculate_corrupt_reserve), so the
+// emitted row is provably <= max_row_size and the writer never grows (which would
+// allocate). Locks the reserve math and that the arena grows when a corrupt column
+// is present.
+// ---------------------------------------------------------------------------
+@test
+test_corrupt_record_reserve :: proc(t: ^testing.T) {
+    children := [2]bp.FieldDefinition {
+        { type_code = .String, offset = 0, length = 5 },
+        { type_code = .Int, offset = 5, length = 5 },
+    }
+    blueprint := bp.FieldDefinition {
+        type_code = .Struct, offset = 0, length = 10,
+        nested_fields = transmute([^]bp.FieldDefinition)&children[0], field_count = 2,
+    }
+
+    // Fixed-width: cap is exactly record_length (a valid record is never truncated); reserve 2x.
+    res_fw, raw_fw := bp.calculate_corrupt_reserve(&blueprint, 10, 0)
+    testing.expect(t, raw_fw == 10,  fmt.tprintf("fixed-width cap want 10, got %d", raw_fw))
+    testing.expect(t, res_fw == 20,  fmt.tprintf("fixed-width reserve want 20, got %d", res_fw))
+
+    // Delimited: cap = max field extent (5+5=10) + headroom; reserve 2x.
+    res_d, raw_d := bp.calculate_corrupt_reserve(&blueprint, 0, 0)
+    testing.expect(t, raw_d == 10 + bp.CORRUPT_HEADROOM, fmt.tprintf("delim cap want %d, got %d", 10 + bp.CORRUPT_HEADROOM, raw_d))
+    testing.expect(t, res_d == 2 * (10 + bp.CORRUPT_HEADROOM), fmt.tprintf("delim reserve want %d, got %d", 2 * (10 + bp.CORRUPT_HEADROOM), res_d))
+
+    // No corrupt column configured: nothing reserved.
+    res_n, raw_n := bp.calculate_corrupt_reserve(&blueprint, 10, -1)
+    testing.expect(t, res_n == 0 && raw_n == 0, "no corrupt column must reserve 0")
+
+    // The required arena size must grow when a corrupt column is configured (the reserve lands
+    // in the row buffer), so fixate_initialize can never over-run the caller arena.
+    cfg_no  := eng.EngineConfig{ corrupt_field_idx = -1, record_length = 10, header_field_idx = -1, trailer_field_idx = -1, record_type_col_idx = -1 }
+    cfg_yes := eng.EngineConfig{ corrupt_field_idx =  0, record_length = 10, header_field_idx = -1, trailer_field_idx = -1, record_type_col_idx = -1 }
+    sz_no  := fixate_get_required_memory_size(&blueprint, nil, nil, &cfg_no,  1024, 0, 0, nil, 1024 * 1024)
+    sz_yes := fixate_get_required_memory_size(&blueprint, nil, nil, &cfg_yes, 1024, 0, 0, nil, 1024 * 1024)
+    testing.expect(t, sz_yes > sz_no, fmt.tprintf("corrupt-column arena should be larger: %d vs %d", sz_yes, sz_no))
+}
+
+// ---------------------------------------------------------------------------
+// Capabilities: fixate_get_capabilities reports a populated struct (correct ABI
+// version, a resolved SIMD tier, and a non-empty arch label) so the JVM client can
+// log the runtime optimization level.
+// ---------------------------------------------------------------------------
+@test
+test_capabilities_populated :: proc(t: ^testing.T) {
+    saved_context := context
+
+    children := [2]bp.FieldDefinition {
+        { type_code = .String, offset = 0, length = 5 },
+        { type_code = .Int, offset = 5, length = 5 },
+    }
+    blueprint := bp.FieldDefinition {
+        type_code = .Struct, offset = 0, length = 10,
+        nested_fields = transmute([^]bp.FieldDefinition)&children[0], field_count = 2,
+    }
+    config := eng.EngineConfig {
+        mode = .FailFast, compressed = false, corrupt_field_idx = -1,
+        record_length = 0, header_field_idx = -1, trailer_field_idx = -1, record_type_col_idx = -1,
+    }
+
+    size := fixate_get_required_memory_size(&blueprint, nil, nil, &config, 1024, 0, 0, nil, 1024 * 1024)
+    arena_buf := make([]u8, size)
+    defer delete(arena_buf)
+    engine_ptr := fixate_initialize(&blueprint, nil, nil, &config, 1024, '\n', raw_data(arena_buf), len(arena_buf), 0, 0, nil, 1024 * 1024)
+    context = saved_context
+    testing.expect(t, engine_ptr != nil, "Expected non-nil engine handle")
+
+    caps: eng.EngineCapabilities
+    fixate_get_capabilities(engine_ptr, &caps)
+    context = saved_context
+
+    testing.expect(t, caps.abi_version == eng.CAPABILITIES_ABI_VERSION,
+        fmt.tprintf("caps abi want %d, got %d", eng.CAPABILITIES_ABI_VERSION, caps.abi_version))
+    testing.expect(t, caps.simd_tier <= u8(sh.SimdTier.Avx512),
+        fmt.tprintf("caps simd_tier out of range: %d", caps.simd_tier))
+    testing.expect(t, caps.arch_name[0] != 0, "caps arch_name must be non-empty")
+    testing.expect(t, caps.simd_name[0] != 0, "caps simd_name must be non-empty")
+
+    fixate_destroy(engine_ptr)
+    context = saved_context
 }

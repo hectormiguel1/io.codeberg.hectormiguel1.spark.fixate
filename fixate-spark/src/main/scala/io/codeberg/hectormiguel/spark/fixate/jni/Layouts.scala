@@ -135,4 +135,17 @@ object Layouts {
     ValueLayout.JAVA_INT.withName("src_length"),
     MemoryLayout.paddingLayout(4)
   )
+
+  /** EngineCapabilities struct layout matching Odin (48 bytes). Populated at engine start and
+   *  read once via fixate_get_capabilities to log the runtime optimization tier. */
+  val EngineCapabilitiesLayout: StructLayout = MemoryLayout.structLayout(
+    ValueLayout.JAVA_INT.withName("abi_version"),     // 0
+    ValueLayout.JAVA_BYTE.withName("arch"),           // 4  (0 amd64, 1 arm64, 2 other)
+    ValueLayout.JAVA_BYTE.withName("simd_tier"),      // 5  (0 scalar,1 simd128,2 avx2,3 avx512)
+    ValueLayout.JAVA_BYTE.withName("compressed"),     // 6
+    ValueLayout.JAVA_BYTE.withName("optimized_build"),// 7
+    ValueLayout.JAVA_LONG.withName("cpu_features"),   // 8
+    MemoryLayout.sequenceLayout(16, ValueLayout.JAVA_BYTE).withName("simd_name"),  // 16
+    MemoryLayout.sequenceLayout(16, ValueLayout.JAVA_BYTE).withName("arch_name")   // 32
+  )
 }
