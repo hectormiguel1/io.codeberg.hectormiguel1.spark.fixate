@@ -272,27 +272,16 @@ latin1_to_utf8_copy :: proc(dst: []u8, src: []u8) {
 //   ok: True if capacity is available or buffer was successfully resized.
 //
 // Allocator behavior:
-//   Allocates a larger byte buffer using the engine's allocator and copies contents
-//   if capacity is exceeded. The old buffer is left for its original owner to manage.
+//   Does NOT allocate. The row buffers (single-row, batch, and the _corrupt_record reserve)
+//   are sized at init so every emittable row fits — see calculate_max_row_size /
+//   calculate_corrupt_reserve and the corrupt-write clamp (clamp_corrupt). This path is
+//   therefore unreachable in normal operation; if it is ever hit, the row genuinely does not
+//   fit, which signals a sizing bug, so we flag an error rather than allocate. Keeping the hot
+//   path allocation-free is what lets the FFI boundary run under the panic allocator.
 row_writer_ensure_capacity :: proc(writer: ^UnsafeRowWriter, needed: int) -> bool {
     needed_len := writer.current_var_offset + needed
     if needed_len <= len(writer.buffer) do return true
-    
-    eng := writer.engine
-    if eng != nil && raw_data(writer.buffer) == raw_data(eng.row_buffer) {
-        current_cap := len(eng.row_buffer)
-        new_cap := max(2 * current_cap, needed_len)
-        new_buf, err := mem.alloc_bytes(new_cap, 8, eng.allocator)
-        if err != nil {
-            eng.error_flagged = true
-            return false
-        }
-        mem.copy(raw_data(new_buf), raw_data(eng.row_buffer), writer.current_var_offset)
-        eng.row_buffer = new_buf
-        writer.buffer = new_buf
-        return true
-    }
-    if eng != nil do eng.error_flagged = true
+    if writer.engine != nil do writer.engine.error_flagged = true
     return false
 }
 

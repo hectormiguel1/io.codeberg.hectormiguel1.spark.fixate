@@ -1,9 +1,11 @@
 package fixate
 
 import "base:runtime"
+import "base:intrinsics"
 import "core:mem"
 import "core:sync"
 import "core:time"
+import "core:sys/info"
 
 import bp "./blueprint"
 import rb "./ring_buffer"
@@ -45,7 +47,17 @@ fixate_get_required_memory_size :: proc "c" (
     }
     total_size += size_of(rb.RingBuffer1Header) + rb1_size + 64
 
-    max_row_size := bp.calculate_max_row_size(blueprint) + 65536
+    // Must mirror engine_row_buffer_init exactly: base row size + the _corrupt_record reserve
+    // (derived from the known record length) + 64 KiB slack. Under-counting here would let
+    // fixate_initialize over-run the caller-provided arena.
+    record_len := 0
+    corrupt_idx := i32(-1)
+    if config != nil {
+        record_len = int(config.record_length)
+        corrupt_idx = config.corrupt_field_idx
+    }
+    corrupt_reserve, _ := bp.calculate_corrupt_reserve(blueprint, record_len, corrupt_idx)
+    max_row_size := bp.calculate_max_row_size(blueprint) + corrupt_reserve + 65536
     total_size += max_row_size + 64
     
     // Add space for batch row buffer (4 MB) and parse schedule instructions
@@ -244,6 +256,66 @@ init_buffers_and_dec :: proc(engine_inst: ^eng.EngineInstance, blueprint: ^bp.Fi
     }
 }
 
+// CPU feature bit positions packed into EngineCapabilities.cpu_features on amd64. Stable across
+// versions; the Scala side decodes them for the optimization-level log line.
+CPU_FEAT_SSE2     :: u64(1) << 0
+CPU_FEAT_AVX2     :: u64(1) << 1
+CPU_FEAT_AVX512F  :: u64(1) << 2
+CPU_FEAT_AVX512BW :: u64(1) << 3
+CPU_FEAT_AVX512VL :: u64(1) << 4
+CPU_FEAT_BMI2     :: u64(1) << 5
+CPU_FEAT_FMA      :: u64(1) << 6
+CPU_FEAT_POPCNT   :: u64(1) << 7
+
+// write_fixed_str copies up to len(dst)-1 bytes of src into dst, leaving the rest zero so the
+// JVM reader can treat dst as a null-terminated label.
+write_fixed_str :: proc(dst: []u8, src: string) {
+    n := min(len(src), len(dst) - 1)
+    for i in 0..<n do dst[i] = src[i]
+}
+
+// populate_capabilities fills engine.caps once at init with the runtime optimization tier the
+// engine resolved for this host: the SIMD level backing the delimiter scan, the build profile,
+// the compression path, and the CPU feature bits. Surfaced to the JVM via fixate_get_capabilities
+// so clients can log the optimization level actually in effect.
+//
+// Allocator behavior: writes into the inline caps struct; does not allocate.
+populate_capabilities :: proc(engine_inst: ^eng.EngineInstance) {
+    caps := &engine_inst.caps
+    caps^ = {}
+    caps.abi_version = eng.CAPABILITIES_ABI_VERSION
+    caps.simd_tier = u8(sh.char_search_tier())
+    caps.compressed = engine_inst.config.compressed ? 1 : 0
+    when ODIN_DEBUG {
+        caps.optimized_build = 0
+    } else {
+        caps.optimized_build = 1
+    }
+    write_fixed_str(caps.simd_name[:], sh.char_search_tier_name())
+
+    feats: u64 = 0
+    when ODIN_ARCH == .amd64 {
+        caps.arch = 0
+        write_fixed_str(caps.arch_name[:], "amd64")
+        f := info.cpu_features()
+        if .sse2 in f     do feats |= CPU_FEAT_SSE2
+        if .avx2 in f     do feats |= CPU_FEAT_AVX2
+        if .avx512f in f  do feats |= CPU_FEAT_AVX512F
+        if .avx512bw in f do feats |= CPU_FEAT_AVX512BW
+        if .avx512vl in f do feats |= CPU_FEAT_AVX512VL
+        if .bmi2 in f     do feats |= CPU_FEAT_BMI2
+        if .fma in f      do feats |= CPU_FEAT_FMA
+        if .popcnt in f   do feats |= CPU_FEAT_POPCNT
+    } else when ODIN_ARCH == .arm64 {
+        caps.arch = 1
+        write_fixed_str(caps.arch_name[:], "arm64")
+    } else {
+        caps.arch = 2
+        write_fixed_str(caps.arch_name[:], "other")
+    }
+    caps.cpu_features = feats
+}
+
 // C-ABI boundary (@(export) proc "c"). Constructs an engine inside the caller-provided
 // arena region (arena_ptr/arena_size, sized by fixate_get_required_memory_size): it inits
 // a bump arena, allocates the EngineInstance from it, then moves the arena into the engine
@@ -283,7 +355,12 @@ fixate_initialize :: proc "c" (
     // a wild pointer.) temp_arena is not referenced after this point.
     engine_inst.arena = temp_arena
     engine_inst.allocator = mem.arena_allocator(&engine_inst.arena)
+    // Initialization allocates from the engine arena. Point temp_allocator at it too so any
+    // transient stdlib allocation during setup stays in the arena rather than the global
+    // heap-backed scratch — the steady-state FFI procs then switch both to the panic allocator
+    // so the parse path can never allocate (see fixate_next_row / fixate_next_rows).
     context.allocator = engine_inst.allocator
+    context.temp_allocator = engine_inst.allocator
 
     eng.engine_blueprint_init(engine_inst, blueprint, header_blueprint, trailer_blueprint)
     eng.engine_config_init(engine_inst, config)
@@ -302,6 +379,7 @@ fixate_initialize :: proc "c" (
     eng.engine_queues_init(engine_inst, rb1_size)
     eng.engine_row_buffer_init(engine_inst)
     init_buffers_and_dec(engine_inst, blueprint, decode_buf_size)
+    populate_capabilities(engine_inst)
 
     if engine_inst.config.pre_touch_arena {
         eng.pre_touch_arena(arena_ptr, arena_size)
@@ -338,6 +416,15 @@ fixate_get_raw_buffer_address :: proc "c" (engine_ptr: rawptr) -> uintptr {
     return 0
 }
 
+// eof_is_signaled reads engine.eof_signaled with Acquire ordering. The producer thread sets
+// the flag with Release ordering in fixate_signal_eof; the consumer reads it here on the
+// stall-decision path (fixate_next_rows / fixate_next_row_loop_step). See the FIX-003 contract
+// note on fixate_signal_eof for why this ordering matters.
+@(private)
+eof_is_signaled :: #force_inline proc "contextless" (engine_inst: ^eng.EngineInstance) -> bool {
+    return intrinsics.atomic_load_explicit(&engine_inst.eof_signaled, .Acquire)
+}
+
 // C-ABI boundary (@(export) proc "c"). Posts the RB1 data semaphore to wake a parser
 // thread that may be blocked waiting for input, after the reader has pushed bytes into RB1.
 @(export)
@@ -352,12 +439,27 @@ fixate_notify_pushed :: proc "c" (engine_ptr: rawptr) {
 // C-ABI boundary (@(export) proc "c"). Signals that the input stream has reached EOF and
 // wakes any thread waiting on RB1 data, so the engine drains remaining buffered bytes and
 // emits any deferred trailer / aggregate rows.
+//
+// FIX-003 — stall-handshake contract (audited). The consumer (fixate_next_rows) returns -2
+// when it finds RB1 empty and EOF not yet signaled; the Scala reader then blocks in
+// fixate_wait_for_data on rb1_sem and retries. Correctness rests on two guarantees:
+//   1. rb1_sem is a COUNTING semaphore (sync.Sema, futex-backed): a post that lands before a
+//      wait is not lost — it is consumed by the next wait. So a notify on the last chunk can
+//      never be "missed".
+//   2. The producer ALWAYS posts here at EOF (the reader calls fixate_signal_eof from its
+//      finally block), so there is always a terminal wake even if no data post is pending.
+// Together these make a permanent lost-wakeup hang impossible. The remaining hazard was purely
+// a memory-visibility one: eof_signaled was a plain bool, so on a weak memory model the
+// consumer's stall-decision read could observe a stale `false` and spin an extra -2/wait cycle.
+// We close that by writing the flag with Release here and reading it with Acquire
+// (eof_is_signaled); the rb1_sem post/wait already pair Release/Acquire, so the EOF state and
+// all bytes written before it are visible to the consumer once it returns from the wait.
 @(export)
 fixate_signal_eof :: proc "c" (engine_ptr: rawptr) {
     context = runtime.default_context()
     engine_inst := transmute(^eng.EngineInstance)engine_ptr
     if engine_inst != nil {
-        engine_inst.eof_signaled = true
+        intrinsics.atomic_store_explicit(&engine_inst.eof_signaled, true, .Release)
         sync.sema_post(&engine_inst.rb1_sem)
     }
 }
@@ -391,7 +493,7 @@ fixate_get_output_buffer_address :: proc "c" (engine_ptr: rawptr) -> uintptr {
 // Allocator behavior:
 //   This procedure does not allocate dynamic memory.
 handle_zero_unread :: proc(engine_inst: ^eng.EngineInstance) -> bool {
-    if engine_inst.eof_signaled {
+    if eof_is_signaled(engine_inst) {
         return handle_eof_and_skip_lines(engine_inst)
     }
     start_time := time.now()
@@ -479,7 +581,7 @@ fixate_next_row_loop_step :: proc(engine_inst: ^eng.EngineInstance) -> bool {
     if engine_inst.draining_oversize && ps.io_thread_drain_oversize(engine_inst) {
         unread := rb.rb1_unread_data(engine_inst.rb1_header)
         if unread == 0 {
-            if engine_inst.is_batching && !engine_inst.eof_signaled {
+            if engine_inst.is_batching && !eof_is_signaled(engine_inst) {
                 return false
             }
             return handle_zero_unread(engine_inst)
@@ -493,12 +595,12 @@ fixate_next_row_loop_step :: proc(engine_inst: ^eng.EngineInstance) -> bool {
 
     unread := rb.rb1_unread_data(engine_inst.rb1_header)
     if unread == 0 {
-        if engine_inst.is_batching && !engine_inst.eof_signaled {
+        if engine_inst.is_batching && !eof_is_signaled(engine_inst) {
             return false
         }
         return handle_zero_unread(engine_inst)
     }
-    
+
     if !ps.io_thread_ensure_buffer_space(engine_inst, engine_inst.local_buf[:], &engine_inst.local_read_offset, &engine_inst.local_write_offset) {
         return false
     }
@@ -533,7 +635,13 @@ fixate_next_row :: proc "c" (engine_ptr: rawptr, out_size: ^i32) -> rawptr {
         if out_size != nil do out_size^ = -1
         return nil
     }
-    context.allocator = engine_inst.allocator
+    // The steady-state parse path is allocation-free by construction (arena pre-sized in
+    // fixate_get_required_memory_size, every buffer allocated at init, the corrupt-record
+    // write clamped so the row buffer never grows). Install the panic allocator for BOTH
+    // context.allocator and context.temp_allocator so any unexpected allocation aborts loudly
+    // instead of silently using the engine arena or the global heap-backed temp scratch.
+    context.allocator = runtime.panic_allocator()
+    context.temp_allocator = runtime.panic_allocator()
     engine_inst.row_ready = false
     
     for !engine_inst.row_ready {
@@ -578,8 +686,12 @@ fixate_next_rows :: proc "c" (
     if engine_inst == nil || engine_inst.error_flagged {
         return -1
     }
-    context.allocator = engine_inst.allocator
-    
+    // See fixate_next_row: the batched parse path must not allocate. Assert via the panic
+    // allocator for both the value and temp allocators so a regression that introduces a hot-
+    // path allocation fails fast rather than silently consuming the arena / global scratch.
+    context.allocator = runtime.panic_allocator()
+    context.temp_allocator = runtime.panic_allocator()
+
     engine_inst.is_batching = true
     engine_inst.batch_write_offset = 0
     
@@ -608,8 +720,10 @@ fixate_next_rows :: proc "c" (
             rows_parsed += 1
             engine_inst.batch_write_offset += (int(row_size) + 7) & ~int(7)
         } else {
-            // EOF or stalled. If stalled and rows_parsed is 0, return -2 to wait.
-            if rows_parsed == 0 && !engine_inst.eof_signaled {
+            // EOF or stalled. If stalled and rows_parsed is 0, return -2 to wait. The Acquire
+            // read pairs with the Release in fixate_signal_eof so we never decide to wait on a
+            // stale `false` after the producer has signaled EOF (FIX-003).
+            if rows_parsed == 0 && !eof_is_signaled(engine_inst) {
                 engine_inst.is_batching = false
                 return -2
             }
@@ -633,6 +747,19 @@ fixate_get_metrics :: proc "c" (engine_ptr: rawptr, out: ^eng.MetricsStruct) {
         out.empty_stalls_count = engine_inst.empty_stalls_count
         out.empty_stalls_time_ns = engine_inst.empty_stalls_time_ns
         out.uncompressed_bytes = engine_inst.uncompressed_bytes
+    }
+}
+
+// C-ABI boundary (@(export) proc "c"). Copies the engine's resolved runtime optimization
+// capabilities (SIMD tier, build profile, compression path, CPU feature bits) into the caller's
+// EngineCapabilities struct so the JVM client can log the optimization level in effect. The
+// struct is populated once at init and never mutated afterward, so this is lock-free.
+@(export)
+fixate_get_capabilities :: proc "c" (engine_ptr: rawptr, out: ^eng.EngineCapabilities) {
+    context = runtime.default_context()
+    engine_inst := transmute(^eng.EngineInstance)engine_ptr
+    if engine_inst != nil && out != nil {
+        out^ = engine_inst.caps
     }
 }
 

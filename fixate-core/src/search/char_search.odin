@@ -182,6 +182,41 @@ char_search_select :: proc() -> CharSearchProc {
     return char_search_scalar
 }
 
+// SimdTier names the SIMD level backing the hot delimiter scan that char_search_select chose
+// for this host. Reported through EngineCapabilities so clients can see the optimization level
+// actually in effect at runtime. The integer values are part of the FFI contract.
+SimdTier :: enum u8 {
+    Scalar  = 0, // no vector path
+    Simd128 = 1, // 16-byte: SSE2 on x86, NEON on arm64
+    Avx2    = 2, // 32-byte
+    Avx512  = 3, // 64-byte (avx512f+bw+vl)
+}
+
+// char_search_tier returns the SimdTier char_search_select resolves for the host CPU, using the
+// exact same feature checks so the reported tier matches the kernel actually installed.
+char_search_tier :: proc() -> SimdTier {
+    features := info.cpu_features()
+    when ODIN_ARCH == .amd64 {
+        if .avx512f in features && .avx512bw in features && .avx512vl in features do return .Avx512
+        if .avx2 in features do return .Avx2
+        if .sse2 in features do return .Simd128
+    } else when ODIN_ARCH == .arm64 {
+        return .Simd128
+    }
+    return .Scalar
+}
+
+// char_search_tier_name returns a short human-readable label for the resolved SIMD tier.
+char_search_tier_name :: proc() -> string {
+    switch char_search_tier() {
+    case .Avx512:  return "avx512"
+    case .Avx2:    return "avx2"
+    case .Simd128: return ODIN_ARCH == .arm64 ? "neon" : "sse2"
+    case .Scalar:  return "scalar"
+    }
+    return "scalar"
+}
+
 // Convenience byte search that picks AVX2 or 128-bit SIMD per call by querying CPU features
 // inline (unlike char_search_select, which resolves the implementation once). Returns the
 // index of the first occurrence of c within the first n bytes at s, or -1.

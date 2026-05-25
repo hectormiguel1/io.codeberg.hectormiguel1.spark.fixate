@@ -45,10 +45,17 @@ object BenchmarkBaseline {
       val s9 = parseFlat(line, values, FlatSpec(4, 10, 0.toByte, s => if (s.isEmpty) 0.toByte else s.toByte), s8)
       val s10 = parseFlat(line, values, FlatSpec(10, 10, null, s => if (s.isEmpty) null else java.sql.Date.valueOf(s)), s9)
       val s11 = parseFlat(line, values, FlatSpec(23, 10, null, s => if (s.isEmpty) null else java.sql.Timestamp.valueOf(s)), s10)
+      // decbig (DecimalType(28,6), 30B), dateint (epoch-days, 8B, NO format), tsint
+      // (epoch-micros, 18B, NO format) — the last three flat groups. These were previously
+      // skipped, so the baseline parsed only 110/140 columns (and started nested parsing at
+      // the wrong offset). dateint/tsint are integer-epoch like Fixate's no-format fallback.
+      val s12 = parseFlat(line, values, FlatSpec(30, 10, null, s => if (s.isEmpty) null else BigDecimal(s)), s11)
+      val s13 = parseFlat(line, values, FlatSpec(8, 10, null, s => if (s.isEmpty) null else dateFromEpochDays(s.toLong)), s12)
+      val s14 = parseFlat(line, values, FlatSpec(18, 10, null, s => if (s.isEmpty) null else tsFromEpochMicros(s.toLong)), s13)
       if (!flat) {
-        val s12 = parseStructs(line, values, s11)
-        val s13 = parseArrays(line, values, s12)
-        val _ = parseArrayStructs(line, values, s13)
+        val s15 = parseStructs(line, values, s14)
+        val s16 = parseArrays(line, values, s15)
+        val _ = parseArrayStructs(line, values, s16)
       }
 
       new GenericRowWithSchema(values, schema).asInstanceOf[Row]
@@ -75,6 +82,17 @@ object BenchmarkBaseline {
       col += 1
     }
     ParseState(off, col)
+  }
+
+  /** epoch-day integer -> java.sql.Date (tz-independent via LocalDate); the no-format Date path. */
+  private def dateFromEpochDays(days: Long): java.sql.Date =
+    java.sql.Date.valueOf(java.time.LocalDate.ofEpochDay(days))
+
+  /** epoch-micros integer -> java.sql.Timestamp; the no-format Timestamp path. */
+  private def tsFromEpochMicros(micros: Long): java.sql.Timestamp = {
+    val secs = Math.floorDiv(micros, 1000000L)
+    val rem  = Math.floorMod(micros, 1000000L)
+    java.sql.Timestamp.from(java.time.Instant.ofEpochSecond(secs, rem * 1000L))
   }
 
   private def parseStructs(

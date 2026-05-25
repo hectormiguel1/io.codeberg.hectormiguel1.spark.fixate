@@ -5,10 +5,13 @@ import java.lang.foreign._
 import java.lang.invoke.MethodHandle
 import java.nio.file.{Files, StandardCopyOption}
 
+import org.slf4j.LoggerFactory
+
 /**
  * Handles off-heap FFI downcalls using the Panama API to interface with the native Odin engine library.
  */
 object NativeLibLoader {
+  private val logger = LoggerFactory.getLogger(getClass)
   private val linker = Linker.nativeLinker()
 
   private val (osName, osArch) = {
@@ -40,11 +43,31 @@ object NativeLibLoader {
     } else {
       try {
         val tempFile = Files.createTempFile("libfixate_core-", s"-$libName")
-        tempFile.toFile.deleteOnExit()
         Files.copy(stream, tempFile, StandardCopyOption.REPLACE_EXISTING)
-        println(s"=== NATIVE LIB LOADED FROM TEMP FILE: ${tempFile.toAbsolutePath} ===")
         System.load(tempFile.toAbsolutePath.toString)
-        SymbolLookup.libraryLookup(tempFile, Arena.global())
+        val lookup = SymbolLookup.libraryLookup(tempFile, Arena.global())
+
+        // FIX-012: don't leak the extracted .so. deleteOnExit() never fires on long-lived
+        // Spark executors (the JVM doesn't exit between tasks), so each restart accumulated a
+        // stale temp library. On POSIX, unlink the file now: System.load has already mapped it
+        // and the kernel keeps the mapping valid until the process exits, so the on-disk entry
+        // is no longer needed. On Windows the loaded DLL stays locked on disk, so fall back to
+        // deleteOnExit there.
+        val isWindows = osName.contains("windows")
+        if (isWindows) {
+          tempFile.toFile.deleteOnExit()
+        } else {
+          try Files.deleteIfExists(tempFile)
+          catch {
+            case e: Exception =>
+              // Mapping is live regardless; worst case is a single leftover temp file.
+              tempFile.toFile.deleteOnExit()
+              logger.warn(s"Could not unlink temp native library ${tempFile.toAbsolutePath}; " +
+                s"falling back to deleteOnExit", e)
+          }
+        }
+        logger.info(s"Loaded native library $resourcePath from ${tempFile.toAbsolutePath}")
+        lookup
       } finally {
         stream.close()
       }
@@ -156,6 +179,15 @@ object NativeLibLoader {
   /** MethodHandle for native `fixate_get_column_cycles`. */
   val fixate_get_column_cycles: MethodHandle = linker.downcallHandle(
     findAddress("fixate_get_column_cycles"),
+    FunctionDescriptor.ofVoid(
+      ValueLayout.ADDRESS,
+      ValueLayout.ADDRESS
+    )
+  )
+
+  /** MethodHandle for native `fixate_get_capabilities` (engine, out: EngineCapabilities*). */
+  val fixate_get_capabilities: MethodHandle = linker.downcallHandle(
+    findAddress("fixate_get_capabilities"),
     FunctionDescriptor.ofVoid(
       ValueLayout.ADDRESS,
       ValueLayout.ADDRESS

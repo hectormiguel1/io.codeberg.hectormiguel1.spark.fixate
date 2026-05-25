@@ -10,6 +10,19 @@
 
 Fixate is an Apache Spark **DataSource V2** connector that reads fixed-width (and newline-delimited) files at near-bare-metal throughput. All decompression and record parsing runs inside a native **Odin** shared library. Parsed rows are serialized directly into Spark's binary **UnsafeRow** format in off-heap memory and handed back via Java **Project Panama** with zero copy.
 
+### ⚡ Benchmark headline
+
+*12 × 512 MiB gzip · 140-column flat layout · 6 GB compressed on disk · Spark 3.5 · 24-core / AVX-512 · 3 runs/phase*
+
+| Query | vs naive JVM parser | vs optimized JVM parser |
+|---|---:|---:|
+| **Full 140-column scan** | **2.1× faster** | **1.5× faster** |
+| Column pruning (11 cols) | 20.0× | 14.7× |
+| `COUNT(*)` | 48.3× | 33.7× |
+| Filter + `SUM` (pushed down) | 55.8× | 42.4× |
+
+Full-work scans run **~1.5–2.2×** faster than even a hand-tuned `mapPartitions` JVM parser; once a query pushes down column pruning, predicates, or aggregates, Fixate skips work a row-producing parser cannot — **17–56× faster vs naive, 13–43× vs optimized JVM**. [Full per-phase table ↓](#performance-benchmark)
+
 ---
 
 ## Table of Contents
@@ -710,28 +723,26 @@ make benchmark BENCHMARK_SIZE=0.5 BENCHMARK_FILES=5 BENCHMARK_BASELINE=true
 
 `make benchmark` wires `BENCHMARK_BASELINE` to `-Dbenchmark.run.baseline`. To enable Baseline 2 (or other system properties), pass them via `MAVEN_OPTS` / the `exec:java` invocation directly.
 
-### Latest measured results (Fixate native, flat layout)
+### Latest measured results — Fixate vs both JVM baselines (flat layout)
 
-24 files × 0.1 GB compressed (**2.40 GB on disk**, **81.17 GiB uncompressed**), flat layout — now **140 columns** that exercise *every* flat parse path (var-len String, all inline numerics, small-decimal i64 **and** large-decimal i128/BigInteger, format-driven and integer-epoch Date/Timestamp). 3 runs each, 24-core box:
+**12 files × 512 MiB gzip (6.00 GB compressed on disk) · 140-column flat layout · 3 runs/phase · 24-core box · AVX-512 native build · Spark 3.5.0.** The flat layout exercises *every* flat parse path (var-len String, all inline numerics, small-decimal i64 **and** large-decimal i128/BigInteger, format-driven **and** integer-epoch Date/Timestamp). Baseline 1 = naive substring `.map`; Baseline 2 = optimized hand-rolled `.mapPartitions` JVM parser. **Both baselines parse all 140 columns** (the fair comparison).
 
-| Phase | Query | Fixate (s) |
-|---|---|---:|
-| 1 | Full schema scan — all 140 columns | **24.82** |
-| 2 | Column pruning — 11 columns | 2.06 |
-| 3 | `LIMIT 100000` | 1.21 |
-| 4 | Predicate pushdown — `str_1 = 'strval_3'` (~10% selective) | 3.84 |
-| 5 | `COUNT(*)` | 0.85 |
-| 6 | `SUM` over 7 numeric columns | 1.10 |
-| 7 | Projection + predicate — 4 cols, `int_1 < 500000` | 1.01 |
-| 8 | Filter + `SUM(int_2)` where `int_1 < 500000` | 0.87 |
-| 9 | Selective predicate — `int_1 < 500000` | 7.35 |
-| 10 | Filter on a pruned column | 1.00 |
+| Phase | Query | Naive (s) | Opt. JVM (s) | Fixate (s) | vs Naive | vs Opt. JVM |
+|---|---|---:|---:|---:|---:|---:|
+| 1 | Full schema scan — all 140 columns | 122.44 | 86.27 | **59.00** | 2.08× | 1.46× |
+| 2 | Column pruning — 11 columns | 124.33 | 91.45 | **6.22** | 20.0× | 14.7× |
+| 3 | `LIMIT 100000` | 1.89 | 1.59 | **0.85** | 2.22× | 1.87× |
+| 4 | Predicate pushdown — `str_1 = 'strval_3'` (~10% selective) | 149.89 | 115.05 | **8.68** | 17.3× | 13.3× |
+| 5 | `COUNT(*)` | 122.95 | 85.75 | **2.54** | 48.3× | 33.7× |
+| 6 | `SUM` over 7 numeric columns | 122.95 | 88.56 | **4.15** | 29.7× | 21.4× |
+| 7 | Projection + predicate — 4 cols, `int_1 < 500000` | 147.57 | 116.26 | **2.72** | 54.2× | 42.7× |
+| 8 | Filter + `SUM(int_2)` where `int_1 < 500000` | 147.24 | 111.79 | **2.64** | 55.8× | 42.4× |
+| 9 | Selective predicate — `int_1 < 500000` | 148.27 | 115.74 | **5.64** | 26.3× | 20.5× |
+| 10 | Filter on a pruned column | 147.81 | 112.59 | **2.77** | 53.4× | 40.7× |
 
-Phase 1 parses the full 140-column record at **~3.3 GiB/s uncompressed** per the single-pass parse. The pushdown phases (2, 3, 5–8, 10) finish in ~1–2 s because the native engine skips the work a row-producing parser cannot avoid.
+**Reading the table.** The JVM-side optimizations are real — Baseline 2 is ~1.4× faster than the naive substring baseline. Yet on the full-work scan (Phase 1) Fixate is still **2.08× faster than naive and 1.46× faster than the hand-tuned JVM parser** on raw parse alone. The dramatic phases (2, 4–10) are where a query pushes **column pruning, predicates, or aggregates** into the native engine: a row-producing JVM parser must materialize every column of every row regardless, while Fixate skips that work entirely — **17–56× vs naive, 13–43× vs the optimized JVM**.
 
-### Honest finding (vs JVM baselines)
-
-From a prior baseline run: Baseline 2 is roughly **1.5× faster than the naive substring baseline** — the JVM-side parser optimizations are real. Against Baseline 2, Fixate still runs about **1.7–2.5× faster on full-work phases** (full scan, projection, filter that produces rows) and **far higher on the pushdown phases** (column pruning, `COUNT(*)`, selective predicates, aggregates), where a row-producing JVM parser cannot avoid materializing work that Fixate skips in the native engine.
+> These are **flat-layout** numbers (the scalar-parse story across all 14 type groups). The nested struct/array layout was not part of this measurement run.
 
 ### Decompression copy-amplification fix
 

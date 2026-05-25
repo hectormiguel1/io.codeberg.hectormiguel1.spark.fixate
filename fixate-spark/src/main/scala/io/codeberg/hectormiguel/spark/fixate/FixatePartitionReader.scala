@@ -307,6 +307,11 @@ class FixatePartitionReader(
     telemetryLogger = new FixateTelemetryLogger(
       filePath, engineHandle, metricsSegment, colCyclesSegment, dataSchema, cycleColCount, rb1Addr
     )
+
+    // Log the optimization tier the native engine resolved for this host (SIMD level, build
+    // profile, compression path, CPU features) so clients can see what's actually in effect.
+    val capsSegment = arena.allocate(Layouts.EngineCapabilitiesLayout)
+    telemetryLogger.logCapabilities(capsSegment)
   }
 
   /**
