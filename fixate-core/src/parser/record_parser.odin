@@ -215,6 +215,26 @@ check_string_filter :: proc(trimmed: []u8, filter: ^bp.FilterDefinition) -> bool
 //
 // Allocator behavior:
 //   This procedure does not allocate dynamic memory.
+// sample_hash is splitmix64 — a fast, well-distributed integer finalizer. Mixing
+// (seed + per-row ordinal) gives a deterministic, seed-respecting pseudo-random value per row
+// for the Bernoulli TABLESAMPLE decision (kept when the value < sample_threshold). No allocation.
+sample_hash :: proc(x: u64) -> u64 {
+    z := x + 0x9E3779B97F4A7C15
+    z = (z ~ (z >> 30)) * 0xBF58476D1CE4E5B9
+    z = (z ~ (z >> 27)) * 0x94D049BB133111EB
+    return z ~ (z >> 31)
+}
+
+// sample_skip returns true when the current data row should be DROPPED by the pushed Bernoulli
+// TABLESAMPLE (so the caller skips it before any field parse / aggregate fold). No-op when
+// sampling is inactive. Applied uniformly on the row path and the aggregate path so that, e.g.,
+// df.sample(f).count() counts only the sampled rows.
+sample_skip :: #force_inline proc(engine: ^engine.EngineInstance) -> bool {
+    if !engine.sample_active do return false
+    engine.sample_ordinal += 1
+    return sample_hash(engine.sample_seed + engine.sample_ordinal) >= engine.sample_threshold
+}
+
 check_starts_with_filter :: proc(trimmed: []u8, filter: ^bp.FilterDefinition) -> bool {
     prefix_len := int(filter.val_str_len)
     if prefix_len <= 0 do return true
@@ -692,6 +712,9 @@ parse_normal_record :: proc(engine: ^engine.EngineInstance, record: []u8) {
     // then the surviving record is folded into the aggregates.
     if engine.agg_mode {
         if engine.filter_count > 0 && !evaluate_early_filters(engine, record) do return
+        // Sample BEFORE folding so a pushed sample composes with a pushed aggregate
+        // (e.g. df.sample(f).count() aggregates only the sampled rows).
+        if sample_skip(engine) do return
         ag.agg_update_record(engine, record)
         return
     }
@@ -705,6 +728,11 @@ parse_normal_record :: proc(engine: ^engine.EngineInstance, record: []u8) {
         return
     }
     if !evaluate_early_filters(engine, record) do return
+
+    // Pushed TABLESAMPLE: a non-selected surviving row is dropped BEFORE the field parse, so the
+    // ~(1-fraction) of rows we discard never pay the parse cost (the whole point — parse is ~44%
+    // of the work, decompression ~0.6%, so this captures nearly all of df.sample()'s win).
+    if sample_skip(engine) do return
 
     row_buf := writer.get_row_buffer(engine)
     wr: writer.UnsafeRowWriter

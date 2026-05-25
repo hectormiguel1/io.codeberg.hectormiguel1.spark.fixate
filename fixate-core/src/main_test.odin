@@ -6,6 +6,7 @@ import "core:mem"
 import "core:time"
 import "core:sys/info"
 import "core:strconv"
+import "core:strings"
 
 import bp "./blueprint"
 import rb "./ring_buffer"
@@ -2473,4 +2474,66 @@ test_filter_function_call_leaves :: proc(t: ^testing.T) {
     f_mo := bp.FilterDefinition{ op = .SubstringEq, val_int = 4, val_str_ptr = raw_data(mo), val_str_len = 2 }
     testing.expect(t,  ps.check_substring_eq_filter(transmute([]u8)string("20250115"), &f_mo))
     testing.expect(t, !ps.check_substring_eq_filter(transmute([]u8)string("20250215"), &f_mo))
+}
+
+// ---------------------------------------------------------------------------
+// Pushed TABLESAMPLE (Proposal 01): an approximate, deterministic, seed-respecting
+// Bernoulli sampler. ~rate of rows survive; the same seed gives the same set; a
+// rate >= 1 disables sampling (keep all).
+// ---------------------------------------------------------------------------
+@test
+test_table_sample :: proc(t: ^testing.T) {
+    saved_context := context
+
+    child := bp.FieldDefinition{ type_code = .Int, offset = 0, length = 5 }
+    blueprint := bp.FieldDefinition {
+        type_code = .Struct, offset = 0, length = 5,
+        nested_fields = transmute([^]bp.FieldDefinition)&child, field_count = 1,
+    }
+    config := eng.EngineConfig {
+        mode = .FailFast, compressed = false, corrupt_field_idx = -1,
+        record_length = 5, header_field_idx = -1, trailer_field_idx = -1, record_type_col_idx = -1,
+    }
+
+    N :: 400
+    sb := strings.builder_make(); defer strings.builder_destroy(&sb)
+    for i in 0..<N do fmt.sbprintf(&sb, "%05d", i) // fixed-width 5-byte records, no delimiter
+    data := transmute([]u8)strings.to_string(sb)
+
+    run_count :: proc(blueprint: ^bp.FieldDefinition, config: ^eng.EngineConfig, data: []u8, rate: f64, seed: i64) -> int {
+        sc := context
+        size := fixate_get_required_memory_size(blueprint, nil, nil, config, 1024, 0, 0, nil, 1024 * 1024)
+        arena_buf := make([]u8, size); defer delete(arena_buf)
+        eng_ptr := fixate_initialize(blueprint, nil, nil, config, 1024, '\n', raw_data(arena_buf), len(arena_buf), 0, 0, nil, 1024 * 1024)
+        context = sc
+        fixate_set_sample(eng_ptr, rate, seed)
+        context = sc
+        hdr := transmute(^rb.RingBuffer1Header)fixate_get_raw_buffer_address(eng_ptr)
+        dptr := rawptr(uintptr(fixate_get_raw_buffer_address(eng_ptr)) + uintptr(size_of(rb.RingBuffer1Header)))
+        mem.copy(dptr, raw_data(data), len(data))
+        hdr.write_ptr = i64(len(data))
+        fixate_notify_pushed(eng_ptr)
+        fixate_signal_eof(eng_ptr)
+        ptrs: [512]uintptr; sizes: [512]i32
+        total := 0
+        for {
+            r := fixate_next_rows(eng_ptr, 512, raw_data(ptrs[:]), raw_data(sizes[:]))
+            if r > 0 { total += int(r); continue }
+            break
+        }
+        fixate_destroy(eng_ptr)
+        context = sc
+        return total
+    }
+
+    // rate = 0.5: ~200 of 400 rows; tolerate statistical spread.
+    c1 := run_count(&blueprint, &config, data, 0.5, 42)
+    testing.expect(t, c1 >= 140 && c1 <= 260, fmt.tprintf("sample(0.5) kept %d/400, want ~200", c1))
+    // Determinism: identical seed -> identical count.
+    c2 := run_count(&blueprint, &config, data, 0.5, 42)
+    testing.expect(t, c1 == c2, fmt.tprintf("same seed must be deterministic: %d vs %d", c1, c2))
+    // Disabled (rate >= 1): keep all.
+    cAll := run_count(&blueprint, &config, data, 1.0, 42)
+    testing.expect(t, cAll == N, fmt.tprintf("rate>=1 keeps all, got %d", cAll))
+    context = saved_context
 }

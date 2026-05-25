@@ -258,6 +258,14 @@ EngineInstance :: struct {
     // by fixate_set_predicate_nodes (copied into the arena, no hot-path allocation).
     node_count:         i32,
     nodes:              []bp.FilterNode,
+    // Pushed TABLESAMPLE (Proposal 01). Approximate, deterministic, seed-respecting Bernoulli:
+    // a non-selected data row SKIPS the field parse (the expensive part) entirely. sample_active
+    // is set only for a fraction in (0,1); a row is kept when splitmix64(seed+ordinal) <
+    // sample_threshold. Set post-init via fixate_set_sample.
+    sample_active:      bool,
+    sample_seed:        u64,
+    sample_threshold:   u64,
+    sample_ordinal:     u64,
     dispatch:           Dispatch,
     schedule:           bp.ParseSchedule,
     // The record currently being parsed. Set once per record in parse_normal_fields so the

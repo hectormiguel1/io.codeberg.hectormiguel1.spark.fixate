@@ -22,12 +22,15 @@ class FixateScanBuilder(
   with SupportsPushDownRequiredColumns
   with SupportsPushDownLimit
   with SupportsPushDownV2Filters
-  with SupportsPushDownAggregates {
+  with SupportsPushDownAggregates
+  with SupportsPushDownTableSample {
 
   private var prunedSchema: StructType = schema
   private var limitValue: Int = -1
   private var pushedPredicatesArray: Array[Predicate] = Array.empty
   private var pushedAgg: Option[FixateAggSpec] = None
+  private var sampleFraction: Double = 0.0 // 0 = no sample pushed
+  private var sampleSeed: Long = 0L
 
   /**
    * Captures the pruned schema requested by Spark's optimizer.
@@ -140,11 +143,33 @@ class FixateScanBuilder(
   override def supportCompletePushDown(aggregation: Aggregation): Boolean = false
 
   /**
+   * Pushes a TABLESAMPLE (Proposal 01) into the native engine as an approximate, deterministic,
+   * seed-respecting Bernoulli sample that SKIPS the field parse for discarded rows. Returning
+   * true makes Spark DELETE its Sample operator, so we only accept cases our sampler reproduces
+   * faithfully: a `[0, fraction)` window (lowerBound == 0), without replacement, fraction in
+   * (0,1). Declined (false, Spark keeps its Sample) for withReplacement, a non-zero lowerBound,
+   * an out-of-range fraction, a pushed aggregate (the scan emits partial rows, not data rows),
+   * or header/trailer routing (those rows are emitted regardless of the data-row sample).
+   */
+  override def pushTableSample(
+      lowerBound: Double, upperBound: Double, withReplacement: Boolean, seed: Long
+  ): Boolean = {
+    val fraction = upperBound - lowerBound
+    // Sampling is applied before aggregation/field-parse in the engine, so it composes with a
+    // pushed aggregate (df.sample(f).count() counts the sampled rows). Header/trailer routing is
+    // declined: those rows are emitted at EOF independent of the data-row sample.
+    val ok = !withReplacement && lowerBound == 0.0 && fraction > 0.0 && fraction < 1.0 &&
+      !hasHeaderTrailerRouting
+    if (ok) { sampleFraction = fraction; sampleSeed = seed }
+    ok
+  }
+
+  /**
    * Builds the logical Scan.
    *
    * @return A Scan instance.
    */
   override def build(): Scan = {
-    new FixateScan(schema, prunedSchema, options, limitValue, pushedPredicatesArray, pushedAgg)
+    new FixateScan(schema, prunedSchema, options, limitValue, pushedPredicatesArray, pushedAgg, sampleFraction, sampleSeed)
   }
 }

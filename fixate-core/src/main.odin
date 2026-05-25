@@ -862,3 +862,23 @@ fixate_set_predicate_nodes :: proc "c" (engine_ptr: rawptr, node_count: i32, nod
     mem.copy(raw_data(engine_inst.nodes), nodes, n * size_of(bp.FilterNode))
     engine_inst.node_count = i32(n)
 }
+
+// C-ABI boundary (@(export) proc "c"). Configures pushed-down TABLESAMPLE (Proposal 01) on an
+// already-initialized engine: an approximate, deterministic, seed-respecting Bernoulli sample
+// where a non-selected data row skips the field parse. rate is the keep fraction; values <= 0 or
+// >= 1 disable sampling (no-op / keep-all). Must be called before the first fixate_next_rows.
+@(export)
+fixate_set_sample :: proc "c" (engine_ptr: rawptr, rate: f64, seed: i64) {
+    context = runtime.default_context()
+    engine_inst := transmute(^eng.EngineInstance)engine_ptr
+    if engine_inst == nil do return
+    if rate <= 0.0 || rate >= 1.0 {
+        engine_inst.sample_active = false
+        return
+    }
+    engine_inst.sample_active = true
+    engine_inst.sample_seed = u64(seed)
+    // Keep a row when splitmix64(seed+ordinal) < threshold; threshold = rate * 2^64.
+    engine_inst.sample_threshold = u64(rate * 18446744073709551616.0)
+    engine_inst.sample_ordinal = 0
+}

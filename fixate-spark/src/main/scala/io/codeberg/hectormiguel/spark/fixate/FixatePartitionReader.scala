@@ -34,7 +34,9 @@ case class FixateReaderContext(
     limit: Int,
     program: FixatePredicateCompiler.PredicateProgram,
     aggSpec: Option[io.codeberg.hectormiguel.spark.fixate.compiler.FixateAggSpec] = None,
-    uncompressedAcc: org.apache.spark.util.LongAccumulator = null
+    uncompressedAcc: org.apache.spark.util.LongAccumulator = null,
+    sampleFraction: Double = 0.0,
+    sampleSeed: Long = 0L
 )
 
 /**
@@ -319,6 +321,13 @@ class FixatePartitionReader(
       val nodesSegment = allocateNodesSegment(program.nodes, arena)
       NativeLibLoader.fixate_set_predicate_nodes.invoke(
         engineHandle, JInteger.valueOf(program.nodes.length), nodesSegment)
+    }
+
+    // Install pushed TABLESAMPLE (Proposal 01): the engine skips the field parse for the
+    // ~(1-fraction) of rows it discards. 0 / out-of-range ⇒ no sampling.
+    if (sampleFraction > 0.0 && sampleFraction < 1.0) {
+      NativeLibLoader.fixate_set_sample.invoke(
+        engineHandle, java.lang.Double.valueOf(sampleFraction), JLong.valueOf(sampleSeed))
     }
 
     setupRingBuffer1(NativeLibLoader.fixate_get_raw_buffer_address.invoke(engineHandle).asInstanceOf[MemorySegment])

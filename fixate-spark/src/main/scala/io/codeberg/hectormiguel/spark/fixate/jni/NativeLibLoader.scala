@@ -243,4 +243,15 @@ object NativeLibLoader {
       ValueLayout.ADDRESS
     )
   )
+
+  /** MethodHandle for native `fixate_set_sample` (engine, rate:double, seed:long).
+   *  Configures pushed TABLESAMPLE (approximate deterministic Bernoulli). */
+  val fixate_set_sample: MethodHandle = linker.downcallHandle(
+    findAddress("fixate_set_sample"),
+    FunctionDescriptor.ofVoid(
+      ValueLayout.ADDRESS,
+      ValueLayout.JAVA_DOUBLE,
+      ValueLayout.JAVA_LONG
+    )
+  )
 }

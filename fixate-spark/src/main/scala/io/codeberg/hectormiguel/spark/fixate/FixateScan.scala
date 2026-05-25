@@ -27,7 +27,9 @@ class FixateScan(
     val options: CaseInsensitiveStringMap,
     val limitValue: Int,
     val pushedPredicates: Array[Predicate],
-    val aggSpec: Option[FixateAggSpec] = None
+    val aggSpec: Option[FixateAggSpec] = None,
+    val sampleFraction: Double = 0.0,
+    val sampleSeed: Long = 0L
 ) extends Scan with SupportsReportStatistics with SupportsRuntimeV2Filtering {
 
   // Runtime (dynamic) predicates supplied by Spark at execution time — e.g. the matching join
@@ -79,7 +81,7 @@ class FixateScan(
    * Creates the batch representation.
    */
   override def toBatch(): Batch = {
-    new FixateBatch(originalSchema, prunedSchema, options, limitValue, compiledProgram(), aggSpec, uncompressedAcc)
+    new FixateBatch(originalSchema, prunedSchema, options, limitValue, compiledProgram(), aggSpec, uncompressedAcc, sampleFraction, sampleSeed)
   }
 
   /**
@@ -125,6 +127,9 @@ class FixateScan(
     }
     if (limitValue > 0) {
       parts += s"PushedLimit: $limitValue"
+    }
+    if (sampleFraction > 0.0) {
+      parts += f"PushedSample: $sampleFraction%.4f"
     }
     parts += s"ReadSchema: ${readSchema().catalogString}"
     parts.mkString(", ")

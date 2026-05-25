@@ -26,7 +26,9 @@ class FixatePartitionReaderFactory(
     val limitValue: Int,
     val program: FixatePredicateCompiler.PredicateProgram,
     val aggSpec: Option[FixateAggSpec] = None,
-    val uncompressedAcc: LongAccumulator = null
+    val uncompressedAcc: LongAccumulator = null,
+    val sampleFraction: Double = 0.0,
+    val sampleSeed: Long = 0L
 ) extends PartitionReaderFactory {
 
   /**
@@ -38,7 +40,7 @@ class FixatePartitionReaderFactory(
   override def createReader(partition: InputPartition): PartitionReader[InternalRow] = {
     val p = partition.asInstanceOf[FixateInputPartition]
     val ctx = FixateReaderContext(
-      p.path, p.fileIndex, p.fileSize, originalSchema, prunedSchema, options, serializableConf, limitValue, program, aggSpec, uncompressedAcc
+      p.path, p.fileIndex, p.fileSize, originalSchema, prunedSchema, options, serializableConf, limitValue, program, aggSpec, uncompressedAcc, sampleFraction, sampleSeed
     )
     new FixatePartitionReader(ctx)
   }
