@@ -2441,3 +2441,36 @@ test_predicate_tree_or :: proc(t: ^testing.T) {
     fixate_destroy(engine_ptr)
     context = saved_context
 }
+
+// ---------------------------------------------------------------------------
+// V2 function-call leaves (Proposal 00 Phase 2): CharLength / StringEndsWith /
+// SubstringEq are pure byte ops on the trimmed field — no String materialization.
+// ---------------------------------------------------------------------------
+@test
+test_filter_function_call_leaves :: proc(t: ^testing.T) {
+    // length(col) == 3
+    f_eq := bp.FilterDefinition{ op = .CharLength, precision = 0, val_int = 3 }
+    testing.expect(t,  ps.check_char_length_filter(transmute([]u8)string("abc"),  &f_eq))
+    testing.expect(t, !ps.check_char_length_filter(transmute([]u8)string("abcd"), &f_eq))
+    // length(col) >= 3 (precision 4 = GreaterThanOrEqual)
+    f_ge := bp.FilterDefinition{ op = .CharLength, precision = 4, val_int = 3 }
+    testing.expect(t,  ps.check_char_length_filter(transmute([]u8)string("abcd"), &f_ge))
+    testing.expect(t, !ps.check_char_length_filter(transmute([]u8)string("ab"),   &f_ge))
+
+    // endswith(col, "ng")
+    suf := transmute([]u8)string("ng")
+    f_ends := bp.FilterDefinition{ op = .StringEndsWith, val_str_ptr = raw_data(suf), val_str_len = 2 }
+    testing.expect(t,  ps.check_ends_with_filter(transmute([]u8)string("parsing"), &f_ends))
+    testing.expect(t, !ps.check_ends_with_filter(transmute([]u8)string("parser"),  &f_ends))
+
+    // year(date)=2025 on a yyyyMMdd field => substring[0:4] == "2025"
+    yr := transmute([]u8)string("2025")
+    f_yr := bp.FilterDefinition{ op = .SubstringEq, val_int = 0, val_str_ptr = raw_data(yr), val_str_len = 4 }
+    testing.expect(t,  ps.check_substring_eq_filter(transmute([]u8)string("20250115"), &f_yr))
+    testing.expect(t, !ps.check_substring_eq_filter(transmute([]u8)string("20240115"), &f_yr))
+    // month(date)=01 => substring[4:6] == "01"
+    mo := transmute([]u8)string("01")
+    f_mo := bp.FilterDefinition{ op = .SubstringEq, val_int = 4, val_str_ptr = raw_data(mo), val_str_len = 2 }
+    testing.expect(t,  ps.check_substring_eq_filter(transmute([]u8)string("20250115"), &f_mo))
+    testing.expect(t, !ps.check_substring_eq_filter(transmute([]u8)string("20250215"), &f_mo))
+}

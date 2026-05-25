@@ -3,12 +3,14 @@ package io.codeberg.hectormiguel.spark.fixate
 import java.util
 
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.connector.expressions.{Expressions, Expression}
+import org.apache.spark.sql.connector.expressions.{Expression, Expressions, Extract, GeneralScalarExpression}
 import org.apache.spark.sql.connector.expressions.filter.Predicate
 import org.apache.spark.sql.connector.read.PartitionReader
 import org.apache.spark.sql.functions.col
+import org.apache.spark.sql.{functions => F}
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
+import io.codeberg.hectormiguel.spark.fixate.compiler.FixateFilterCompiler
 
 /**
  * Proposal 00 — SupportsPushDownV2Filters (V2 Predicate API) and Proposal 02 —
@@ -93,5 +95,82 @@ class PredicatePushdownSpec extends FixateTestBase {
     val m = new util.HashMap[String, String]()
     m.put("path", path); m.put("record_length", RECLEN.toString); m.put("compression", "none")
     new CaseInsensitiveStringMap(m)
+  }
+
+  // ---- V2 function-call leaves: CHAR_LENGTH, ENDS_WITH, year/month/day (Extract) ----
+
+  // name(5) + d(8, yyyyMMdd) = 13-byte record.
+  private def fnSchema: StructType = new StructType()
+    .add("name", StringType, nullable = false,
+      new MetadataBuilder().putLong("offset", 0).putLong("length", 5).build())
+    .add("d", DateType, nullable = false,
+      new MetadataBuilder().putLong("offset", 5).putLong("length", 8).putString("format", "yyyyMMdd").build())
+
+  private def fnPositions = FixateFilterCompiler.fieldPositions(fnSchema, {
+    val m = new util.HashMap[String, String](); m.put("record_length", "13"); m
+  })
+
+  test("CHAR_LENGTH leaf compiles to op 9 (byte length, no String)") {
+    val p = new Predicate("=", Array[Expression](
+      new GeneralScalarExpression("CHAR_LENGTH", Array[Expression](Expressions.column("name"))),
+      Expressions.literal(Integer.valueOf(2))))
+    val pf = FixateFilterCompiler.compilePredicateLeaf(p, fnSchema, fnPositions)
+    pf.isDefined shouldBe true
+    pf.get.op shouldBe 9.toByte
+    pf.get.valInt shouldBe 2
+    pf.get.precision shouldBe 0.toByte // EqualTo sub-op
+  }
+
+  test("ENDS_WITH leaf compiles to op 10 (suffix memcmp)") {
+    val p = new Predicate("ENDS_WITH", Array[Expression](Expressions.column("name"), Expressions.literal("DE")))
+    val pf = FixateFilterCompiler.compilePredicateLeaf(p, fnSchema, fnPositions)
+    pf.isDefined shouldBe true
+    pf.get.op shouldBe 10.toByte
+    pf.get.valStr shouldBe "DE"
+  }
+
+  test("year(date)=2025 compiles to SubstringEq (op 11) on a compact yyyyMMdd format") {
+    val p = new Predicate("=", Array[Expression](
+      new Extract("YEAR", Expressions.column("d")), Expressions.literal(Integer.valueOf(2025))))
+    val pf = FixateFilterCompiler.compilePredicateLeaf(p, fnSchema, fnPositions)
+    pf.isDefined shouldBe true
+    pf.get.op shouldBe 11.toByte
+    pf.get.valInt shouldBe 0      // year byte offset
+    pf.get.valStr shouldBe "2025"
+  }
+
+  test("month(date)=1 compiles to a [4,2] byte window on yyyyMMdd") {
+    val p = new Predicate("=", Array[Expression](
+      new Extract("MONTH", Expressions.column("d")), Expressions.literal(Integer.valueOf(1))))
+    val pf = FixateFilterCompiler.compilePredicateLeaf(p, fnSchema, fnPositions)
+    pf.isDefined shouldBe true
+    pf.get.op shouldBe 11.toByte
+    pf.get.valInt shouldBe 4       // month byte offset in yyyyMMdd
+    pf.get.valStr shouldBe "01"    // zero-padded to width 2
+  }
+
+  test("month(date) on a non-compact yyyy-MM-dd format declines (Spark handles it)") {
+    val dashSchema = new StructType()
+      .add("d", DateType, nullable = false,
+        new MetadataBuilder().putLong("offset", 0).putLong("length", 10).putString("format", "yyyy-MM-dd").build())
+    val pos = FixateFilterCompiler.fieldPositions(dashSchema, {
+      val m = new util.HashMap[String, String](); m.put("record_length", "10"); m
+    })
+    val p = new Predicate("=", Array[Expression](
+      new Extract("MONTH", Expressions.column("d")), Expressions.literal(Integer.valueOf(1))))
+    FixateFilterCompiler.compilePredicateLeaf(p, dashSchema, pos) shouldBe None
+  }
+
+  test("length(col) end-to-end filters correctly through the native engine") {
+    // 3 records of 10 bytes (name[5] + id[5]); trailing-space trim makes the trimmed name
+    // length vary: "AB   "→2, "ABCDE"→5, "A    "→1.
+    val path = writeTextFile("fn_len.dat", "AB   00000ABCDE00001A    00002")
+    val schema = new StructType()
+      .add("name", StringType, nullable = false, new MetadataBuilder().putLong("offset", 0).putLong("length", 5).build())
+      .add("id", StringType, nullable = false, new MetadataBuilder().putLong("offset", 5).putLong("length", 5).build())
+    val df = spark.read.format(FORMAT).option("compression", "none").option("record_length", "10")
+      .schema(schema).load(path)
+    df.filter(F.length(col("name")).equalTo(2)).count() shouldBe 1L // "AB"
+    df.filter(F.length(col("name")).geq(4)).count() shouldBe 1L      // "ABCDE"
   }
 }

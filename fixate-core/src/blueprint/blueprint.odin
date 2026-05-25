@@ -260,6 +260,17 @@ FilterType :: enum u8 {
     IsNotNull = 6,
     In = 7,
     StringStartsWith = 8,
+    // V2 function-call leaves (Proposal 00). Pure byte ops on the raw fixed-width field — no
+    // String materialization:
+    //   CharLength:    length(col) <cmp> N. The trimmed field length is compared to val_int
+    //                  using the comparison sub-op carried in `precision` (0=Eq..4=Ge).
+    //   StringEndsWith: endswith(col, suffix). memcmp of the trailing bytes against val_str.
+    //   SubstringEq:   substring(col, off, len) == literal (also year/month/day on a compact
+    //                  fixed-width date, mapped Scala-side to a byte window). val_int = start
+    //                  offset within the trimmed field; val_str = expected bytes.
+    CharLength = 9,
+    StringEndsWith = 10,
+    SubstringEq = 11,
 }
 
 // FilterDefinition is the 48-byte FFI struct describing one pushed-down filter

@@ -2,7 +2,7 @@ package io.codeberg.hectormiguel.spark.fixate.compiler
 
 import org.apache.spark.sql.sources
 import org.apache.spark.sql.types._
-import org.apache.spark.sql.connector.expressions.{Expression, Literal, NamedReference}
+import org.apache.spark.sql.connector.expressions.{Expression, Extract, GeneralScalarExpression, Literal, NamedReference}
 import org.apache.spark.sql.connector.expressions.filter.Predicate
 import org.apache.spark.unsafe.types.UTF8String
 import io.codeberg.hectormiguel.spark.fixate.jni.FixateFieldType
@@ -109,10 +109,7 @@ object FixateFilterCompiler {
     val ch = p.children()
     p.name() match {
       case op @ ("=" | "<" | "<=" | ">" | ">=") if ch.length == 2 =>
-        for {
-          attr <- refName(ch(0)); v <- litValue(ch(1))
-          pf <- buildPushedFilter(attr, cmpOpCode(op), v, schema, positions)
-        } yield pf
+        compileComparison(op, ch(0), ch(1), schema, positions)
       case "IS_NULL" if ch.length == 1 =>
         refName(ch(0)).flatMap(a => buildOperandlessFilter(a, 5.toByte, schema, positions))
       case "IS_NOT_NULL" if ch.length == 1 =>
@@ -121,6 +118,11 @@ object FixateFilterCompiler {
         for {
           attr <- refName(ch(0)); v <- litValue(ch(1)) if v != null
           pf <- buildStartsWithFilter(attr, v.toString, schema, positions)
+        } yield pf
+      case "ENDS_WITH" if ch.length == 2 =>
+        for {
+          attr <- refName(ch(0)); v <- litValue(ch(1)) if v != null
+          pf <- buildEndsWithFilter(attr, v.toString, schema, positions)
         } yield pf
       case "IN" if ch.length >= 2 =>
         refName(ch(0)).flatMap { attr =>
@@ -132,8 +134,39 @@ object FixateFilterCompiler {
     }
   }
 
+  /**
+   * Compiles a comparison whose left side may be a plain column OR a pushable scalar function:
+   *   - CHAR_LENGTH(col) <cmp> N  → byte-length comparison (memrchr, no String).
+   *   - SUBSTRING(col, pos, len) = literal  (equality only) → byte-window memcmp.
+   *   - year/month/day(col) = N  (Extract, equality only) → byte-window memcmp on a COMPACT
+   *     fixed-width date format (yyyyMMdd…); non-constant-width formats decline (fall back).
+   */
+  private def compileComparison(
+      op: String, lhs: Expression, rhs: Expression, schema: StructType, positions: Map[String, (Int, Int)]
+  ): Option[PushedFilter] = {
+    refName(lhs) match {
+      case Some(attr) => // plain column comparison (existing path)
+        litValue(rhs).flatMap(v => buildPushedFilter(attr, cmpOpCode(op), v, schema, positions))
+      case None => lhs match {
+        case g: GeneralScalarExpression if g.name() == "CHAR_LENGTH" && g.children().length == 1 =>
+          for {
+            attr <- refName(g.children()(0)); n <- litValue(rhs).flatMap(asInt)
+            pf <- buildCharLengthFilter(attr, cmpOpCode(op), n, schema, positions)
+          } yield pf
+        case ex: Extract if op == "=" =>
+          buildDatePartEq(ex, rhs, schema, positions)
+        case _ => None
+      }
+    }
+  }
+
   private def cmpOpCode(name: String): Byte = name match {
     case "="  => 0; case "<"  => 1; case "<=" => 2; case ">"  => 3; case ">=" => 4
+  }
+
+  private def asInt(v: Any): Option[Int] = v match {
+    case n: Number => Some(n.intValue())
+    case _         => None
   }
 
   /** Extracts a single-part (top-level) column name from a V2 NamedReference; None for a nested
@@ -268,6 +301,59 @@ object FixateFilterCompiler {
       if (field.dataType != StringType || prefix == null) None
       else Some(PushedFilter(idx, FixateFieldType.String, 8.toByte, 0, 0L, prefix, off, len))
     }
+
+  /** V2 function call: endswith(col, suffix) — memcmp of the field's trailing bytes (op 10). */
+  private def buildEndsWithFilter(
+      attr: String, suffix: String, schema: StructType, positions: Map[String, (Int, Int)]
+  ): Option[PushedFilter] =
+    resolveColumn(attr, schema, positions).flatMap { case (idx, off, len, field) =>
+      if (field.dataType != StringType || suffix == null) None
+      else Some(PushedFilter(idx, FixateFieldType.String, 10.toByte, 0, 0L, suffix, off, len))
+    }
+
+  /** V2 function call: length(col) <cmp> N — trimmed byte-length comparison (op 9). The
+   *  comparison sub-op (0=Eq..4=Ge) rides in the `precision` slot (unused for String). */
+  private def buildCharLengthFilter(
+      attr: String, cmpOp: Byte, n: Int, schema: StructType, positions: Map[String, (Int, Int)]
+  ): Option[PushedFilter] =
+    resolveColumn(attr, schema, positions).flatMap { case (idx, off, len, field) =>
+      if (field.dataType != StringType || n < 0) None
+      else Some(PushedFilter(idx, FixateFieldType.String, 9.toByte, n, 0L, null, off, len, precision = cmpOp))
+    }
+
+  /** V2 function call: year/month/day(dateCol) = N — a byte-window equality (op 11, SubstringEq)
+   *  on a COMPACT fixed-width date format (e.g. yyyyMMdd), turning a full date parse into a small
+   *  memcmp. Declines for non-constant-width formats (e.g. yyyy-MM-dd month/day) — Spark handles
+   *  those. val_int = byte offset of the component within the field; val_str = the zero-padded
+   *  expected digits. */
+  private def buildDatePartEq(
+      ex: Extract, rhs: Expression, schema: StructType, positions: Map[String, (Int, Int)]
+  ): Option[PushedFilter] = {
+    val attrOpt = refName(ex.source())
+    if (attrOpt.isEmpty) return None
+    resolveColumn(attrOpt.get, schema, positions).flatMap { case (idx, off, len, field) =>
+      if (field.dataType != DateType || !field.metadata.contains("format")) None
+      else datePartWindow(field.metadata.getString("format"), ex.field()).flatMap { case (subOff, width) =>
+        litValue(rhs).flatMap(asInt).filter(_ >= 0).flatMap { n =>
+          val expected = "%0" + width + "d" format n
+          // Decline if the literal needs more digits than the component width (can never match
+          // exactly via a fixed-width memcmp).
+          if (expected.length != width) None
+          else Some(PushedFilter(idx, FixateFieldType.Date, 11.toByte, subOff, 0L, expected, off, len))
+        }
+      }
+    }
+  }
+
+  /** Maps a date component to its (byteOffset, width) within a COMPACT date format. YEAR works for
+   *  any format whose first token is the 4-digit year (incl. yyyy-MM-dd); MONTH/DAY only for the
+   *  separator-free compact forms where their byte position is constant. None ⇒ decline. */
+  private def datePartWindow(format: String, part: String): Option[(Int, Int)] = part match {
+    case "YEAR"  if format.startsWith("yyyy") || format.startsWith("uuuu") => Some((0, 4))
+    case "MONTH" if format.startsWith("yyyyMM") || format.startsWith("uuuuMM") => Some((4, 2))
+    case "DAY"   if format.startsWith("yyyyMMdd") || format.startsWith("uuuuMMdd") => Some((6, 2))
+    case _ => None
+  }
 
   /** Gap #4: builds an In (membership) pushed filter. The value set is serialized to a raw
    * binary blob in valBytes (numeric columns: packed little-endian i64; String columns:

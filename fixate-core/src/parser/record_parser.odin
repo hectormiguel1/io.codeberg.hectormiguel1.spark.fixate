@@ -223,6 +223,44 @@ check_starts_with_filter :: proc(trimmed: []u8, filter: ^bp.FilterDefinition) ->
     return mem.compare(trimmed[:prefix_len], prefix) == 0
 }
 
+// check_ends_with_filter: endswith(col, suffix) — memcmp the trailing bytes of the trimmed
+// field against the suffix in val_str. No String allocation.
+check_ends_with_filter :: proc(trimmed: []u8, filter: ^bp.FilterDefinition) -> bool {
+    suffix_len := int(filter.val_str_len)
+    if suffix_len <= 0 do return true
+    if len(trimmed) < suffix_len do return false
+    suffix := filter.val_str_ptr[:suffix_len]
+    return mem.compare(trimmed[len(trimmed) - suffix_len:], suffix) == 0
+}
+
+// check_char_length_filter: length(col) <cmp> N. The trimmed field length (a memrchr for the
+// pad byte, already done by trim_space_bytes — no String, no codepoint count) is compared to
+// val_int using the comparison sub-op stored in `precision` (0=Eq,1=Lt,2=Le,3=Gt,4=Ge).
+check_char_length_filter :: proc(trimmed: []u8, filter: ^bp.FilterDefinition) -> bool {
+    n := i32(len(trimmed))
+    target := filter.val_int
+    switch filter.precision {
+    case 0: return n == target
+    case 1: return n <  target
+    case 2: return n <= target
+    case 3: return n >  target
+    case 4: return n >= target
+    }
+    return false
+}
+
+// check_substring_eq_filter: substring(col, off, len) == literal (and year/month/day on a
+// compact fixed-width date, which the Scala compiler lowers to a byte window). Compares the
+// trimmed field's [val_int : val_int+val_str_len] window to val_str via memcmp. No allocation.
+check_substring_eq_filter :: proc(trimmed: []u8, filter: ^bp.FilterDefinition) -> bool {
+    sub_off := int(filter.val_int)
+    sub_len := int(filter.val_str_len)
+    if sub_off < 0 || sub_len <= 0 do return false
+    if sub_off + sub_len > len(trimmed) do return false
+    expected := filter.val_str_ptr[:sub_len]
+    return mem.compare(trimmed[sub_off : sub_off + sub_len], expected) == 0
+}
+
 // check_in_filter evaluates an In (membership) pushed-down filter. The value-set blob is
 // carried in val_str_ptr/val_str_len with the element count in val_int. For numeric columns
 // (Int/Long/Short/Byte) the blob is a packed array of val_int little-endian i64 values and
@@ -382,6 +420,12 @@ check_single_filter :: proc(engine: ^engine.EngineInstance, record: []u8, filter
     #partial switch filter.op {
     case .StringStartsWith:
         return check_starts_with_filter(trimmed, filter)
+    case .StringEndsWith:
+        return check_ends_with_filter(trimmed, filter)
+    case .CharLength:
+        return check_char_length_filter(trimmed, filter)
+    case .SubstringEq:
+        return check_substring_eq_filter(trimmed, filter)
     case .In:
         return check_in_filter(engine, trimmed, filter)
     }
