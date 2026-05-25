@@ -36,7 +36,8 @@ case class FixateReaderContext(
     aggSpec: Option[io.codeberg.hectormiguel.spark.fixate.compiler.FixateAggSpec] = None,
     uncompressedAcc: org.apache.spark.util.LongAccumulator = null,
     sampleFraction: Double = 0.0,
-    sampleSeed: Long = 0L
+    sampleSeed: Long = 0L,
+    partitionShortCircuit: Boolean = false
 )
 
 /**
@@ -328,6 +329,13 @@ class FixatePartitionReader(
     if (sampleFraction > 0.0 && sampleFraction < 1.0) {
       NativeLibLoader.fixate_set_sample.invoke(
         engineHandle, java.lang.Double.valueOf(sampleFraction), JLong.valueOf(sampleSeed))
+    }
+
+    // Partition short-circuit (Proposal 04): every pushed predicate is on a constant-per-file
+    // column, so the engine can abort a non-matching file after its first record.
+    if (partitionShortCircuit) {
+      NativeLibLoader.fixate_set_partition_short_circuit.invoke(
+        engineHandle, java.lang.Boolean.valueOf(true))
     }
 
     setupRingBuffer1(NativeLibLoader.fixate_get_raw_buffer_address.invoke(engineHandle).asInstanceOf[MemorySegment])

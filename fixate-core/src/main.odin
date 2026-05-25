@@ -882,3 +882,16 @@ fixate_set_sample :: proc "c" (engine_ptr: rawptr, rate: f64, seed: i64) {
     engine_inst.sample_threshold = u64(rate * 18446744073709551616.0)
     engine_inst.sample_ordinal = 0
 }
+
+// C-ABI boundary (@(export) proc "c"). Enables partition short-circuit (Proposal 04): the caller
+// asserts every pushed filter is on columns constant per file, so the engine decides the whole
+// file from its first data record (aborting non-matching files without parsing them). Opt-in;
+// the Scala side enables it only when all pushed predicates reference the declared partition set.
+@(export)
+fixate_set_partition_short_circuit :: proc "c" (engine_ptr: rawptr, enabled: bool) {
+    context = runtime.default_context()
+    engine_inst := transmute(^eng.EngineInstance)engine_ptr
+    if engine_inst != nil {
+        engine_inst.partition_short_circuit = enabled
+    }
+}

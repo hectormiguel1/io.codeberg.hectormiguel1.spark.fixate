@@ -2537,3 +2537,63 @@ test_table_sample :: proc(t: ^testing.T) {
     testing.expect(t, cAll == N, fmt.tprintf("rate>=1 keeps all, got %d", cAll))
     context = saved_context
 }
+
+// ---------------------------------------------------------------------------
+// Partition short-circuit (Proposal 04): with a pushed filter on a column that is
+// constant per file, the engine decides the whole file from its first record. A
+// matching file emits all rows; a non-matching file emits none (aborted early).
+// ---------------------------------------------------------------------------
+@test
+test_partition_short_circuit :: proc(t: ^testing.T) {
+    saved_context := context
+
+    run :: proc(id_const: string, want: int) -> int {
+        sc := context
+        children := [2]bp.FieldDefinition {
+            { type_code = .String, offset = 0, length = 5 },
+            { type_code = .String, offset = 5, length = 5 },
+        }
+        blueprint := bp.FieldDefinition {
+            type_code = .Struct, offset = 0, length = 10,
+            nested_fields = transmute([^]bp.FieldDefinition)&children[0], field_count = 2,
+        }
+        config := eng.EngineConfig {
+            mode = .FailFast, compressed = false, corrupt_field_idx = -1,
+            record_length = 0, header_field_idx = -1, trailer_field_idx = -1, record_type_col_idx = -1,
+        }
+        target := transmute([]u8)string("00002")
+        filt := bp.FilterDefinition {
+            field_idx = 0, type_code = .String, op = .EqualTo,
+            val_str_ptr = raw_data(target), val_str_len = 5, src_offset = 0, src_length = 5,
+        }
+        // 3 records, all with the same (constant-per-file) id.
+        data := transmute([]u8)fmt.tprintf("%sAAAAA\n%sBBBBB\n%sCCCCC\n", id_const, id_const, id_const)
+
+        size := fixate_get_required_memory_size(&blueprint, nil, nil, &config, 1024, 0, 1, &filt, 1024 * 1024)
+        arena_buf := make([]u8, size); defer delete(arena_buf)
+        e := fixate_initialize(&blueprint, nil, nil, &config, 1024, '\n', raw_data(arena_buf), len(arena_buf), 0, 1, &filt, 1024 * 1024)
+        context = sc
+        fixate_set_partition_short_circuit(e, true)
+        context = sc
+        hdr := transmute(^rb.RingBuffer1Header)fixate_get_raw_buffer_address(e)
+        dptr := rawptr(uintptr(fixate_get_raw_buffer_address(e)) + uintptr(size_of(rb.RingBuffer1Header)))
+        mem.copy(dptr, raw_data(data), len(data))
+        hdr.write_ptr = i64(len(data))
+        fixate_notify_pushed(e); fixate_signal_eof(e)
+        ptrs: [16]uintptr; sizes: [16]i32
+        total := 0
+        for {
+            r := fixate_next_rows(e, 16, raw_data(ptrs[:]), raw_data(sizes[:]))
+            if r > 0 { total += int(r); continue }
+            break
+        }
+        fixate_destroy(e); context = sc
+        return total
+    }
+
+    // File whose constant id == "00002" matches the filter -> all 3 rows.
+    testing.expect(t, run("00002", 3) == 3, "matching partition file should emit all rows")
+    // File whose constant id == "00001" fails -> aborted after the first record -> 0 rows.
+    testing.expect(t, run("00001", 0) == 0, "non-matching partition file should emit no rows")
+    context = saved_context
+}

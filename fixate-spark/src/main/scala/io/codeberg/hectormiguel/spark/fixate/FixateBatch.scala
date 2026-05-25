@@ -27,7 +27,8 @@ class FixateBatch(
     val aggSpec: Option[FixateAggSpec] = None,
     val uncompressedAcc: LongAccumulator = null,
     val sampleFraction: Double = 0.0,
-    val sampleSeed: Long = 0L
+    val sampleSeed: Long = 0L,
+    val partitionShortCircuit: Boolean = false
 ) extends Batch {
   
   /**
@@ -53,6 +54,6 @@ class FixateBatch(
     val optionsMap = new util.HashMap[String, String](options)
     val hadoopConf = SparkSession.active.sparkContext.hadoopConfiguration
     val serializableConf = new SerializableConfiguration(hadoopConf)
-    new FixatePartitionReaderFactory(originalSchema, prunedSchema, optionsMap, serializableConf, limitValue, program, aggSpec, uncompressedAcc, sampleFraction, sampleSeed)
+    new FixatePartitionReaderFactory(originalSchema, prunedSchema, optionsMap, serializableConf, limitValue, program, aggSpec, uncompressedAcc, sampleFraction, sampleSeed, partitionShortCircuit)
   }
 }

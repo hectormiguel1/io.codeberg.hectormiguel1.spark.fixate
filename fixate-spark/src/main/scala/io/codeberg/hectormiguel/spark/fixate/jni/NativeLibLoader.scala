@@ -254,4 +254,14 @@ object NativeLibLoader {
       ValueLayout.JAVA_LONG
     )
   )
+
+  /** MethodHandle for native `fixate_set_partition_short_circuit` (engine, enabled:bool).
+   *  Enables first-record file pruning for a declared constant-per-file partition set. */
+  val fixate_set_partition_short_circuit: MethodHandle = linker.downcallHandle(
+    findAddress("fixate_set_partition_short_circuit"),
+    FunctionDescriptor.ofVoid(
+      ValueLayout.ADDRESS,
+      ValueLayout.JAVA_BOOLEAN
+    )
+  )
 }

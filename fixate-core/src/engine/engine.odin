@@ -266,6 +266,12 @@ EngineInstance :: struct {
     sample_seed:        u64,
     sample_threshold:   u64,
     sample_ordinal:     u64,
+    // Partition short-circuit (Proposal 04): the user declared a column constant per file, and
+    // every pushed predicate is on that column. The first data record's partition value decides
+    // the whole file — if it fails the pushed filters, the engine aborts the file (skips parsing
+    // the rest) instead of evaluating every row. partition_checked guards the once-per-file probe.
+    partition_short_circuit: bool,
+    partition_checked:       bool,
     dispatch:           Dispatch,
     schedule:           bp.ParseSchedule,
     // The record currently being parsed. Set once per record in parse_normal_fields so the

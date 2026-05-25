@@ -706,6 +706,19 @@ parse_normal_fields :: proc(engine: ^engine.EngineInstance, record: []u8, wr: ^w
 // Allocator behavior:
 //   This procedure does not itself allocate; variable-width writes may grow the row buffer.
 parse_normal_record :: proc(engine: ^engine.EngineInstance, record: []u8) {
+    // Partition short-circuit (Proposal 04): the pushed predicates are all on columns the user
+    // declared constant per file, so the FIRST data record's partition value decides the whole
+    // file. If it fails the filters, abort the file (skip parsing every remaining record) rather
+    // than evaluating each row. Per-row filtering below remains the correctness backstop for a
+    // file that passes. Bounds must be valid to read the partition columns.
+    if engine.partition_short_circuit && !engine.partition_checked {
+        engine.partition_checked = true
+        if validate_record_bounds(engine, record) && !evaluate_early_filters(engine, record) {
+            engine.destroy_requested = true
+            return
+        }
+    }
+
     // In aggregate mode, accumulate into the agg accumulators instead of building an
     // output row. Pushed filters are applied first (filters are self-describing via
     // src_offset/len, so they work without the column being in the output blueprint),

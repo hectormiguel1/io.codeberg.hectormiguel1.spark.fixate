@@ -31,6 +31,15 @@ class FixateScanBuilder(
   private var pushedAgg: Option[FixateAggSpec] = None
   private var sampleFraction: Double = 0.0 // 0 = no sample pushed
   private var sampleSeed: Long = 0L
+  private var partitionShortCircuit: Boolean = false
+
+  // Opt-in (Proposal 04): columns the user declares CONSTANT per file (e.g. a date the files are
+  // partitioned by). When every pushed predicate references only these columns, the engine can
+  // decide a whole file from its first record. Empty ⇒ feature off.
+  private val partitionColumns: Set[String] =
+    Option(options.get("partition_columns")).orElse(Option(options.get("partitioncolumns")))
+      .map(_.split(",").iterator.map(_.trim).filter(_.nonEmpty).toSet)
+      .getOrElse(Set.empty)
 
   /**
    * Captures the pruned schema requested by Spark's optimizer.
@@ -104,6 +113,13 @@ class FixateScanBuilder(
     val positions = FixateFilterCompiler.fieldPositions(schema, options)
     val result = FixatePredicateCompiler.compile(predicates, schema, positions)
     this.pushedPredicatesArray = result.pushed
+    // Partition short-circuit (Proposal 04) is safe only when EVERY pushed predicate references
+    // columns exclusively within the declared (constant-per-file) partition set — then the first
+    // record's value decides the whole file. A non-partition predicate could fail row 1 yet pass
+    // a later row, so it must not trigger an early abort.
+    this.partitionShortCircuit = partitionColumns.nonEmpty && result.pushed.nonEmpty &&
+      result.pushed.forall(p => p.references().forall(r =>
+        r.fieldNames().length == 1 && partitionColumns.contains(r.fieldNames()(0))))
     result.residual
   }
 
@@ -170,6 +186,6 @@ class FixateScanBuilder(
    * @return A Scan instance.
    */
   override def build(): Scan = {
-    new FixateScan(schema, prunedSchema, options, limitValue, pushedPredicatesArray, pushedAgg, sampleFraction, sampleSeed)
+    new FixateScan(schema, prunedSchema, options, limitValue, pushedPredicatesArray, pushedAgg, sampleFraction, sampleSeed, partitionShortCircuit)
   }
 }
