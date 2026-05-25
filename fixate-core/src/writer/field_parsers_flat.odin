@@ -6,6 +6,30 @@ import "../engine"
 import dt "../datetime"
 import "../decimal"
 
+// Shared child-parse loop for the nested writers. Both write_nested_struct_flat and
+// write_array_struct_element_flat ran a byte-identical loop here, and because both writers were
+// fully inlined into their callers the ~5.8KB scalar parse_field_flat switch was duplicated 3+
+// times — a direct frontend-stall / I-cache driver. Out-of-lining the shared loop ONCE shrinks
+// total .text (the opposite of cold-arm outlining, which moved HOT code out and regressed): the
+// single remaining parse_field_flat inline now lives in exactly one place. Marked
+// #force_no_inline so LLVM keeps it a real call rather than re-duplicating it back into both
+// callers. Reads instructions via eng (no slice respill), matching the writers it replaced.
+@(private)
+parse_nested_fields_flat :: #force_no_inline proc(
+    eng: ^engine.EngineInstance,
+    inst: ^bp.ParseInstruction,
+    nested_writer: ^UnsafeRowWriter,
+) -> bool {
+    instructions := eng.schedule.instructions
+    for i in 0..<inst.nested_count {
+        child_inst := &instructions[inst.nested_start + i]
+        if !parse_field_flat(eng, child_inst, nested_writer) {
+            return false
+        }
+    }
+    return true
+}
+
 // Helper to write all nested fields within a structure using flat schedule.
 write_nested_struct_flat :: proc(
     eng: ^engine.EngineInstance,
@@ -16,17 +40,13 @@ write_nested_struct_flat :: proc(
     // parse_normal_fields, and eng.schedule.instructions) instead of being passed by value,
     // mirroring the scalar parse_field_flat path. This removes the per-call 16-byte slice
     // spill the nested profile charged ~75% of parse_normal_record's self-time to.
-    instructions := eng.schedule.instructions
     offset := parent_writer.current_var_offset
     nested_buf := parent_writer.buffer[offset:]
     nested_writer: UnsafeRowWriter
     row_writer_init_precomputed(&nested_writer, nested_buf, inst.nested_count, int(inst.nested_null_bitset), int(inst.nested_var_offset), eng)
 
-    for i in 0..<inst.nested_count {
-        child_inst := &instructions[inst.nested_start + i]
-        if !parse_field_flat(eng, child_inst, &nested_writer) {
-            return false
-        }
+    if !parse_nested_fields_flat(eng, inst, &nested_writer) {
+        return false
     }
 
     nested_size := row_writer_get_size(&nested_writer)
@@ -212,17 +232,13 @@ write_array_struct_element_flat :: proc(
 ) -> bool {
     // instructions read via eng (eng.schedule.instructions) instead of by value, matching the
     // other nested writers; eng.cur_record is the record the child parsers read.
-    instructions := eng.schedule.instructions
     offset := array_writer.current_var_offset
     nested_buf := array_writer.buffer[offset:]
     nested_writer: UnsafeRowWriter
     row_writer_init_precomputed(&nested_writer, nested_buf, inst.nested_count, int(inst.nested_null_bitset), int(inst.nested_var_offset), eng)
 
-    for i in 0..<inst.nested_count {
-        child_inst := &instructions[inst.nested_start + i]
-        if !parse_field_flat(eng, child_inst, &nested_writer) {
-            return false
-        }
+    if !parse_nested_fields_flat(eng, inst, &nested_writer) {
+        return false
     }
 
     nested_size := row_writer_get_size(&nested_writer)

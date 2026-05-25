@@ -343,6 +343,11 @@ test_trim_space_swar_parity :: proc(t: ^testing.T) {
         transmute([]u8)string("        "),               // 8 spaces (one full SWAR chunk)
         transmute([]u8)string("                "),       // 16 spaces (two chunks)
         transmute([]u8)string("A       "),               // content + 7-space tail
+        transmute([]u8)string("       A"),               // 7-space lead + content (leading masked-tail SWAR)
+        transmute([]u8)string("        A"),              // 8-space lead chunk + content
+        transmute([]u8)string("         123"),           // 9-space lead (full chunk + masked tail)
+        transmute([]u8)string("                123.45"), // 16-space lead (two full chunks) + content
+        transmute([]u8)string("        \t  42"),          // 8-space chunk then tab then spaces + content
         transmute([]u8)string("A              X"),        // content both ends, embedded spaces
         transmute([]u8)string("123.45    "),
         transmute([]u8)string("\t\t\t\t\t\t\t\t"),         // all tabs (non-0x20 padding)
