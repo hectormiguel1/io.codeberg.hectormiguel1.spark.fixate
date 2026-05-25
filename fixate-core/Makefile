@@ -4,8 +4,9 @@ ZLIB_STATIC=$(ZLIB_DIR)/build/libz.a
 DEBUG ?= 0
 ifeq ($(DEBUG), 1)
   ODIN_FLAGS=-o:none -debug
-  # NATIVE_MICROARCH stays empty in debug builds.
+  # NATIVE_MICROARCH / NATIVE_LTO stay empty in debug builds.
   NATIVE_MICROARCH=
+  NATIVE_LTO=
 else
   # -no-bounds-check / -disable-assert: the engine guards every record/field access
   # with explicit length checks (validate_record_bounds, start+length > len(record)),
@@ -16,6 +17,12 @@ else
   # libfixate_core.so / fixate_generator builds, NOT to the arm64/windows/darwin cross
   # targets (those set their own -target and must not inherit an x86 -microarch).
   NATIVE_MICROARCH=-microarch:x86-64-v3
+  # ThinLTO via lld (lld's built-in LTO needs no gold plugin; -linker:lld also enables
+  # -use-separate-modules so ThinLTO has real cross-module work). NATIVE-ONLY: the .so only,
+  # not the build-tool generator or the arm64/win/darwin cross targets. Pairs with zlib-ng IPO
+  # below. Note: measured ~neutral/slightly-negative on a Zen4 dev box; kept as default per
+  # project decision (correct, EMR-portable, may differ on Intel's smaller uop cache).
+  NATIVE_LTO=-lto:thin -linker:lld
 endif
 
 .PHONY: all clean test zlib-ng
@@ -31,11 +38,11 @@ $(ZLIB_STATIC):
 		git clone --depth 1 https://github.com/zlib-ng/zlib-ng.git $(ZLIB_DIR); \
 	fi
 	mkdir -p $(ZLIB_DIR)/build
-	cd $(ZLIB_DIR)/build && cmake -DZLIB_COMPAT=ON -DBUILD_TESTING=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_BUILD_TYPE=Release ..
+	cd $(ZLIB_DIR)/build && cmake -DZLIB_COMPAT=ON -DBUILD_TESTING=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON -DCMAKE_BUILD_TYPE=Release ..
 	cd $(ZLIB_DIR)/build && cmake --build . --config Release
 
 libfixate_core.so: $(ZLIB_STATIC) src/*.odin src/*/*.odin
-	odin build src -build-mode:shared -out:libfixate_core.so $(ODIN_FLAGS) $(NATIVE_MICROARCH) -extra-linker-flags:"$(ZLIB_STATIC) -lpthread"
+	odin build src -build-mode:shared -out:libfixate_core.so $(ODIN_FLAGS) $(NATIVE_MICROARCH) $(NATIVE_LTO) -extra-linker-flags:"$(ZLIB_STATIC) -lpthread"
 
 fixate_generator: $(ZLIB_STATIC) src/generator/*.odin src/zlib/*.odin
 	odin build src/generator -out:fixate_generator $(ODIN_FLAGS) $(NATIVE_MICROARCH) -extra-linker-flags:"$(ZLIB_STATIC) -lpthread"
