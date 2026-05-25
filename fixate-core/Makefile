@@ -19,9 +19,10 @@ else
   NATIVE_MICROARCH=-microarch:x86-64-v3
   # ThinLTO via lld (lld's built-in LTO needs no gold plugin; -linker:lld also enables
   # -use-separate-modules so ThinLTO has real cross-module work). NATIVE-ONLY: the .so only,
-  # not the build-tool generator or the arm64/win/darwin cross targets. Pairs with zlib-ng IPO
-  # below. Note: measured ~neutral/slightly-negative on a Zen4 dev box; kept as default per
-  # project decision (correct, EMR-portable, may differ on Intel's smaller uop cache).
+  # not the build-tool generator or the arm64/win/darwin cross targets. This LTOs only OUR
+  # Odin code — zlib-ng stays plain objects (it disables LTO itself; see cmake note below).
+  # Note: measured ~neutral/slightly-negative on a Zen4 dev box; kept as default per project
+  # decision (correct, EMR-portable, may differ on Intel's smaller uop cache).
   NATIVE_LTO=-lto:thin -linker:lld
 endif
 
@@ -38,7 +39,10 @@ $(ZLIB_STATIC):
 		git clone --depth 1 https://github.com/zlib-ng/zlib-ng.git $(ZLIB_DIR); \
 	fi
 	mkdir -p $(ZLIB_DIR)/build
-	cd $(ZLIB_DIR)/build && cmake -DZLIB_COMPAT=ON -DBUILD_TESTING=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON -DCMAKE_BUILD_TYPE=Release ..
+	# NOTE: zlib-ng manages its own LTO and disables it for the per-file SIMD/arch units
+	# (it probes -fno-lto), so CMAKE_INTERPROCEDURAL_OPTIMIZATION is a no-op here and would
+	# only risk clobbering inflate_fast_avx512's target attributes — intentionally NOT set.
+	cd $(ZLIB_DIR)/build && cmake -DZLIB_COMPAT=ON -DBUILD_TESTING=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_BUILD_TYPE=Release ..
 	cd $(ZLIB_DIR)/build && cmake --build . --config Release
 
 libfixate_core.so: $(ZLIB_STATIC) src/*.odin src/*/*.odin
