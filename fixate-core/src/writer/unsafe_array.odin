@@ -45,7 +45,7 @@ array_writer_write_null :: proc(writer: ^UnsafeArrayWriter, idx: u32) {
 //
 // Allocator behavior:
 //   This procedure does not allocate dynamic memory.
-array_writer_write_boolean :: proc(writer: ^UnsafeArrayWriter, idx: u32, value: bool) {
+array_writer_write_boolean :: #force_inline proc(writer: ^UnsafeArrayWriter, idx: u32, value: bool) {
     slot_offset := writer.fixed_section_offset + int(idx) * 1
     slot_ptr := transmute(^bool)&writer.buffer[slot_offset]
     slot_ptr^ = value
@@ -60,7 +60,7 @@ array_writer_write_boolean :: proc(writer: ^UnsafeArrayWriter, idx: u32, value: 
 //
 // Allocator behavior:
 //   This procedure does not allocate dynamic memory.
-array_writer_write_int :: proc(writer: ^UnsafeArrayWriter, idx: u32, value: i32) {
+array_writer_write_int :: #force_inline proc(writer: ^UnsafeArrayWriter, idx: u32, value: i32) {
     slot_offset := writer.fixed_section_offset + int(idx) * 4
     slot_ptr := transmute(^i32)&writer.buffer[slot_offset]
     slot_ptr^ = value
@@ -75,7 +75,7 @@ array_writer_write_int :: proc(writer: ^UnsafeArrayWriter, idx: u32, value: i32)
 //
 // Allocator behavior:
 //   This procedure does not allocate dynamic memory.
-array_writer_write_long :: proc(writer: ^UnsafeArrayWriter, idx: u32, value: i64) {
+array_writer_write_long :: #force_inline proc(writer: ^UnsafeArrayWriter, idx: u32, value: i64) {
     slot_offset := writer.fixed_section_offset + int(idx) * 8
     slot_ptr := transmute(^i64)&writer.buffer[slot_offset]
     slot_ptr^ = value
@@ -90,7 +90,7 @@ array_writer_write_long :: proc(writer: ^UnsafeArrayWriter, idx: u32, value: i64
 //
 // Allocator behavior:
 //   This procedure does not allocate dynamic memory.
-array_writer_write_short :: proc(writer: ^UnsafeArrayWriter, idx: u32, value: i16) {
+array_writer_write_short :: #force_inline proc(writer: ^UnsafeArrayWriter, idx: u32, value: i16) {
     slot_offset := writer.fixed_section_offset + int(idx) * 2
     slot_ptr := transmute(^i16)&writer.buffer[slot_offset]
     slot_ptr^ = value
@@ -105,7 +105,7 @@ array_writer_write_short :: proc(writer: ^UnsafeArrayWriter, idx: u32, value: i1
 //
 // Allocator behavior:
 //   This procedure does not allocate dynamic memory.
-array_writer_write_byte :: proc(writer: ^UnsafeArrayWriter, idx: u32, value: u8) {
+array_writer_write_byte :: #force_inline proc(writer: ^UnsafeArrayWriter, idx: u32, value: u8) {
     slot_offset := writer.fixed_section_offset + int(idx) * 1
     slot_ptr := transmute(^u8)&writer.buffer[slot_offset]
     slot_ptr^ = value
@@ -120,7 +120,7 @@ array_writer_write_byte :: proc(writer: ^UnsafeArrayWriter, idx: u32, value: u8)
 //
 // Allocator behavior:
 //   This procedure does not allocate dynamic memory.
-array_writer_write_float :: proc(writer: ^UnsafeArrayWriter, idx: u32, value: f32) {
+array_writer_write_float :: #force_inline proc(writer: ^UnsafeArrayWriter, idx: u32, value: f32) {
     slot_offset := writer.fixed_section_offset + int(idx) * 4
     slot_ptr := transmute(^f32)&writer.buffer[slot_offset]
     slot_ptr^ = value
@@ -135,7 +135,7 @@ array_writer_write_float :: proc(writer: ^UnsafeArrayWriter, idx: u32, value: f3
 //
 // Allocator behavior:
 //   This procedure does not allocate dynamic memory.
-array_writer_write_double :: proc(writer: ^UnsafeArrayWriter, idx: u32, value: f64) {
+array_writer_write_double :: #force_inline proc(writer: ^UnsafeArrayWriter, idx: u32, value: f64) {
     slot_offset := writer.fixed_section_offset + int(idx) * 8
     slot_ptr := transmute(^f64)&writer.buffer[slot_offset]
     slot_ptr^ = value
@@ -151,22 +151,42 @@ array_writer_write_double :: proc(writer: ^UnsafeArrayWriter, idx: u32, value: f
 //
 // Allocator behavior:
 //   This procedure does not allocate dynamic memory.
-array_writer_write_string :: proc(writer: ^UnsafeArrayWriter, idx: u32, value: []u8, encoding: u8) {
+// #force_inline over the common encoding != 2 (no Latin1 expansion) path so the slot-write +
+// mem.copy fold into the inlined array element loop (struct{String}/array_struct{String}
+// element writes) and the per-call frame + vzeroupper disappear. The array writer never grows
+// (parent presizes the buffer); the Latin1 transcode is out-of-line in the slow tail.
+array_writer_write_string :: #force_inline proc(writer: ^UnsafeArrayWriter, idx: u32, value: []u8, encoding: u8) {
+    if encoding == 2 {
+        array_writer_write_string_slow(writer, idx, value)
+        return
+    }
     length := len(value)
-    if encoding == 2 do length = latin1_to_utf8_size(value)
     offset := writer.current_var_offset
-    
+
     offset_and_len := (u64(offset) << 32) | u64(u32(length))
     slot_offset := writer.fixed_section_offset + int(idx) * 8
     slot_ptr := transmute(^u64)&writer.buffer[slot_offset]
     slot_ptr^ = offset_and_len
-    
+
     if length > 0 && offset + length <= len(writer.buffer) {
-        if encoding == 2 {
-            latin1_to_utf8_copy(writer.buffer[offset : offset + length], value)
-        } else {
-            mem.copy(&writer.buffer[offset], raw_data(value), length)
-        }
+        mem.copy(&writer.buffer[offset], raw_data(value), length)
+    }
+    writer.current_var_offset += (length + 7) & ~int(7)
+}
+
+// Out-of-line Latin1 (encoding==2) array string write. Identical semantics to the original.
+@(private="file")
+array_writer_write_string_slow :: #force_no_inline proc(writer: ^UnsafeArrayWriter, idx: u32, value: []u8) {
+    length := latin1_to_utf8_size(value)
+    offset := writer.current_var_offset
+
+    offset_and_len := (u64(offset) << 32) | u64(u32(length))
+    slot_offset := writer.fixed_section_offset + int(idx) * 8
+    slot_ptr := transmute(^u64)&writer.buffer[slot_offset]
+    slot_ptr^ = offset_and_len
+
+    if length > 0 && offset + length <= len(writer.buffer) {
+        latin1_to_utf8_copy(writer.buffer[offset : offset + length], value)
     }
     writer.current_var_offset += (length + 7) & ~int(7)
 }

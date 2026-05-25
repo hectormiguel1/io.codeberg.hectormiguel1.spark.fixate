@@ -65,10 +65,24 @@ ParseInstruction :: struct {
     true_value_len:    u32,
     null_value_len:    u32,
     format_len:        u32,
+    // --- precomputed-at-schedule-build constants (cold tail) ---
+    // For Array instructions: the per-element fixed-slot size (Int/Float/Date=4, Short=2,
+    // Byte/Boolean=1, everything else 8) and the array's null-bitset size in bytes
+    // (((array_count+63)/64)*8). Both are schema-invariant, so write_nested_array_flat reads
+    // them directly instead of re-deriving the elem_size switch and the bitset divide per call.
+    // For Struct instructions: the nested row's null_bitset_size and initial_var_offset
+    // (the same values row_writer_init would derive from nested_count), so write_nested_struct_flat
+    // can seed its writer without the per-call divide/multiply. Zero for scalar instructions.
+    elem_size:            u32,
+    nested_null_bitset:   u32,
+    nested_var_offset:    u32,
 }
 
 // Pin the hot/cold layout so an accidental field reorder/add is caught at compile time.
-#assert(size_of(ParseInstruction) == 80)
+// The 76-byte head+cold body had 4 bytes of tail padding; the three precomputed-constant
+// u32s (elem_size, nested_null_bitset, nested_var_offset) take that slot and grow the
+// struct to a still-8-aligned 88 bytes.
+#assert(size_of(ParseInstruction) == 88)
 
 // Represents the compiled flat parse schedule.
 ParseSchedule :: struct {
@@ -173,10 +187,16 @@ populate_field_instructions :: proc(
     case .Struct:
         inst.nested_start = u32(next_free_idx^)
         inst.nested_count = def.field_count
-        
+        // Precompute the nested row's null-bitset size and initial var offset (identical to
+        // what row_writer_init derives from field_count) so write_nested_struct_flat avoids the
+        // per-call divide/multiply for nested structs (which miss row_writer_init's fast path).
+        nbs := u32((def.field_count + 63) / 64) * 8
+        inst.nested_null_bitset = nbs
+        inst.nested_var_offset = nbs + def.field_count * 8
+
         child_start_idx := next_free_idx^
         next_free_idx^ += int(def.field_count)
-        
+
         for i in 0..<def.field_count {
             child := &def.nested_fields[i]
             populate_field_instructions(
@@ -192,14 +212,25 @@ populate_field_instructions :: proc(
 
     case .Array:
         inst.array_count = def.array_count
+        // Precompute the array's null-bitset size (schema-invariant) so write_nested_array_flat
+        // reads it instead of recomputing ((array_count+63)/64)*8 per call.
+        inst.nested_null_bitset = u32((def.array_count + 63) / 64) * 8
         if def.array_element != nil {
             inst.array_element_len = def.array_element.length
             inst.nested_start = u32(next_free_idx^)
             inst.nested_count = def.array_count
-            
+            // Precompute the per-element fixed-slot size from the element type (mirrors the
+            // switch formerly run per call in write_nested_array_flat). Default 8.
+            #partial switch def.array_element.type_code {
+            case .Int, .Float, .Date: inst.elem_size = 4
+            case .Short:              inst.elem_size = 2
+            case .Byte, .Boolean:     inst.elem_size = 1
+            case:                     inst.elem_size = 8
+            }
+
             elem_start_idx := next_free_idx^
             next_free_idx^ += int(def.array_count)
-            
+
             for i in 0..<def.array_count {
                 elem_offset := inst.src_offset + u32(i) * def.array_element.length
                 populate_field_instructions(

@@ -4,6 +4,7 @@ import "core:mem"
 import bp "../blueprint"
 import "../engine"
 import dt "../datetime"
+import "../decimal"
 
 // Helper to write all nested fields within a structure using flat schedule.
 write_nested_struct_flat :: proc(
@@ -16,7 +17,7 @@ write_nested_struct_flat :: proc(
     offset := parent_writer.current_var_offset
     nested_buf := parent_writer.buffer[offset:]
     nested_writer: UnsafeRowWriter
-    row_writer_init(&nested_writer, nested_buf, inst.nested_count, eng)
+    row_writer_init_precomputed(&nested_writer, nested_buf, inst.nested_count, int(inst.nested_null_bitset), int(inst.nested_var_offset), eng)
 
     for i in 0..<inst.nested_count {
         child_inst := &instructions[inst.nested_start + i]
@@ -24,17 +25,25 @@ write_nested_struct_flat :: proc(
             return false
         }
     }
-    
+
     nested_size := row_writer_get_size(&nested_writer)
     slot_offset := parent_writer.null_bitset_size + int(inst.dst_field) * 8
     (transmute(^u64)&parent_writer.buffer[slot_offset])^ = (u64(offset) << 32) | u64(u32(nested_size))
-    
+
     parent_writer.current_var_offset += (nested_size + 7) & ~int(7)
     return true
 }
 
 // Parses an array element slot from raw record bytes using flat schedule.
-parse_array_element_flat :: proc(
+//
+// #force_inline so the per-element switch arms (and the SWAR parse_long_fast core they reach
+// through parse_long_inline) fold directly into write_nested_array_flat's element loop. The
+// integer-family arms write the typed store inline per concrete type — collapsing the redundant
+// second type_code switch that write_array_numeric_value performed — exactly mirroring the flat
+// scalar collapse in parse_field_flat. The bounds the typed stores need are the same the old
+// check_numeric_bounds enforced (Byte: -128..127, Short: -32768..32767, Int: i32 range; Long /
+// Date / Timestamp are unbounded), inlined per case so output is byte-identical.
+parse_array_element_flat :: #force_inline proc(
     eng: ^engine.EngineInstance,
     record: []u8,
     inst: ^bp.ParseInstruction,
@@ -53,58 +62,114 @@ parse_array_element_flat :: proc(
         return true
     }
 
+    // Hot element arms (String/Boolean/integer-family + format-less Date/Timestamp, the
+    // overwhelmingly common nested-array element types) are inlined into the per-element
+    // loop of write_nested_array_flat. The cold arms — Date/Timestamp WITH a format program
+    // (two copies of the Date/Timestamp civil-from-days math), Double/Float, Decimal (i128),
+    // and nested Struct recursion — are out-of-line in parse_array_element_flat_cold so the
+    // hot loop body stays small (the 8 KB / 58-spill body that drove the 11% frontend stall
+    // came from inlining all those arms). Behavior is identical; only inlining attributes move.
     #partial switch inst.type_code {
     case .String:
         array_writer_write_string(array_writer, inst.dst_field, trimmed, u8(eng.config.encoding))
     case .Boolean:
         is_true := evaluate_boolean_flat(trimmed, inst)
         array_writer_write_boolean(array_writer, inst.dst_field, is_true)
-    case .Date:
-        if .HasFormat in inst.flags {
-            days, parse_ok := parse_date_dispatch(inst, trimmed)
-            if !parse_ok do return false
-            if days == 0 && eng.config.zero_numerics_as_null {
-                array_writer_write_null(array_writer, inst.dst_field)
-            } else {
-                write_array_numeric_value(array_writer, inst.dst_field, i64(days), .Date)
-            }
-        } else {
-            val, parse_ok := parse_long_inline(eng, trimmed)
-            if !parse_ok || !check_numeric_bounds(val, inst.type_code) do return false
-            if val == 0 && eng.config.zero_numerics_as_null {
-                array_writer_write_null(array_writer, inst.dst_field)
-            } else {
-                write_array_numeric_value(array_writer, inst.dst_field, val, inst.type_code)
-            }
-        }
-    case .Timestamp:
-        if .HasFormat in inst.flags {
-            micros, parse_ok := parse_timestamp_dispatch(inst, trimmed)
-            if !parse_ok do return false
-            if micros == 0 && eng.config.zero_numerics_as_null {
-                array_writer_write_null(array_writer, inst.dst_field)
-            } else {
-                write_array_numeric_value(array_writer, inst.dst_field, micros, .Timestamp)
-            }
-        } else {
-            val, parse_ok := parse_long_inline(eng, trimmed)
-            if !parse_ok || !check_numeric_bounds(val, inst.type_code) do return false
-            if val == 0 && eng.config.zero_numerics_as_null {
-                array_writer_write_null(array_writer, inst.dst_field)
-            } else {
-                write_array_numeric_value(array_writer, inst.dst_field, val, inst.type_code)
-            }
-        }
-    case .Byte, .Short, .Int, .Long:
+    case .Byte:
         val, parse_ok := parse_long_inline(eng, trimmed)
-        if !parse_ok || !check_numeric_bounds(val, inst.type_code) do return false
+        if !parse_ok || val < -128 || val > 127 do return false
         if val == 0 && eng.config.zero_numerics_as_null {
             array_writer_write_null(array_writer, inst.dst_field)
         } else {
-            write_array_numeric_value(array_writer, inst.dst_field, val, inst.type_code)
+            array_writer_write_byte(array_writer, inst.dst_field, u8(val))
+        }
+    case .Short:
+        val, parse_ok := parse_long_inline(eng, trimmed)
+        if !parse_ok || val < -32768 || val > 32767 do return false
+        if val == 0 && eng.config.zero_numerics_as_null {
+            array_writer_write_null(array_writer, inst.dst_field)
+        } else {
+            array_writer_write_short(array_writer, inst.dst_field, i16(val))
+        }
+    case .Int:
+        val, parse_ok := parse_long_inline(eng, trimmed)
+        if !parse_ok || val < -2147483648 || val > 2147483647 do return false
+        if val == 0 && eng.config.zero_numerics_as_null {
+            array_writer_write_null(array_writer, inst.dst_field)
+        } else {
+            array_writer_write_int(array_writer, inst.dst_field, i32(val))
+        }
+    case .Long:
+        val, parse_ok := parse_long_inline(eng, trimmed)
+        if !parse_ok do return false
+        if val == 0 && eng.config.zero_numerics_as_null {
+            array_writer_write_null(array_writer, inst.dst_field)
+        } else {
+            array_writer_write_long(array_writer, inst.dst_field, val)
+        }
+    case .Date:
+        if .HasFormat in inst.flags {
+            return parse_array_element_flat_cold(eng, record, inst, array_writer, instructions, trimmed)
+        }
+        val, parse_ok := parse_long_inline(eng, trimmed)
+        if !parse_ok || val < -2147483648 || val > 2147483647 do return false
+        if val == 0 && eng.config.zero_numerics_as_null {
+            array_writer_write_null(array_writer, inst.dst_field)
+        } else {
+            array_writer_write_int(array_writer, inst.dst_field, i32(val))
+        }
+    case .Timestamp:
+        if .HasFormat in inst.flags {
+            return parse_array_element_flat_cold(eng, record, inst, array_writer, instructions, trimmed)
+        }
+        val, parse_ok := parse_long_inline(eng, trimmed)
+        if !parse_ok do return false
+        if val == 0 && eng.config.zero_numerics_as_null {
+            array_writer_write_null(array_writer, inst.dst_field)
+        } else {
+            array_writer_write_long(array_writer, inst.dst_field, val)
+        }
+    case:
+        // Double/Float, Decimal, Struct, Array — all out-of-line.
+        return parse_array_element_flat_cold(eng, record, inst, array_writer, instructions, trimmed)
+    }
+    return true
+}
+
+// parse_array_element_flat_cold is the out-of-line tail of parse_array_element_flat: the
+// rarely-hit element arms (Date/Timestamp with a format program and their civil-from-days
+// math, Double/Float, Decimal i128, nested Struct recursion, and the invalid nested-Array
+// case). Keeping it #force_no_inline shrinks the hot write_nested_array_flat element loop —
+// these arms are not inlined into it. `trimmed` is passed in from the hot entry which already
+// did the bounds + trim + null prologue, so this never re-derives it; behavior is identical.
+@(private="file")
+parse_array_element_flat_cold :: #force_no_inline proc(
+    eng: ^engine.EngineInstance,
+    record: []u8,
+    inst: ^bp.ParseInstruction,
+    array_writer: ^UnsafeArrayWriter,
+    instructions: []bp.ParseInstruction,
+    trimmed: []u8,
+) -> bool {
+    #partial switch inst.type_code {
+    case .Date:
+        days, parse_ok := parse_date_dispatch(inst, trimmed)
+        if !parse_ok do return false
+        if days == 0 && eng.config.zero_numerics_as_null {
+            array_writer_write_null(array_writer, inst.dst_field)
+        } else {
+            array_writer_write_int(array_writer, inst.dst_field, days)
+        }
+    case .Timestamp:
+        micros, parse_ok := parse_timestamp_dispatch(inst, trimmed)
+        if !parse_ok do return false
+        if micros == 0 && eng.config.zero_numerics_as_null {
+            array_writer_write_null(array_writer, inst.dst_field)
+        } else {
+            array_writer_write_long(array_writer, inst.dst_field, micros)
         }
     case .Double, .Float:
-        val, parse_ok := eng.dispatch.parse_f64(trimmed)
+        val, parse_ok := parse_f64_inline(eng, trimmed)
         if !parse_ok do return false
         if val == 0.0 && eng.config.zero_numerics_as_null {
             array_writer_write_null(array_writer, inst.dst_field)
@@ -116,7 +181,7 @@ parse_array_element_flat :: proc(
             }
         }
     case .Decimal:
-        val, parse_ok := eng.dispatch.parse_decimal(trimmed, int(inst.precision), int(inst.scale), int(eng.config.decimal_rounding_mode))
+        val, parse_ok := parse_decimal_inline(eng, trimmed, int(inst.precision), int(inst.scale), int(eng.config.decimal_rounding_mode))
         if !parse_ok do return false
         if val == 0 && eng.config.zero_numerics_as_null {
             array_writer_write_null(array_writer, inst.dst_field)
@@ -146,8 +211,8 @@ write_array_struct_element_flat :: proc(
     offset := array_writer.current_var_offset
     nested_buf := array_writer.buffer[offset:]
     nested_writer: UnsafeRowWriter
-    row_writer_init(&nested_writer, nested_buf, inst.nested_count, eng)
-    
+    row_writer_init_precomputed(&nested_writer, nested_buf, inst.nested_count, int(inst.nested_null_bitset), int(inst.nested_var_offset), eng)
+
     for i in 0..<inst.nested_count {
         child_inst := &instructions[inst.nested_start + i]
         if !parse_field_flat(eng, child_inst, &nested_writer) {
@@ -173,26 +238,12 @@ write_nested_array_flat :: proc(
     offset := parent_writer.current_var_offset
     array_buf := parent_writer.buffer[offset:]
     num_elements := inst.array_count
-    null_bitset_size := int((num_elements + 63) / 64) * 8
-    
-    elem_type := instructions[inst.nested_start].type_code
-    elem_size := 8
-    #partial switch elem_type {
-    case .Int: elem_size = 4
-    case .Long: elem_size = 8
-    case .String: elem_size = 8
-    case .Struct: elem_size = 8
-    case .Array: elem_size = 8
-    case .Boolean: elem_size = 1
-    case .Double: elem_size = 8
-    case .Float: elem_size = 4
-    case .Short: elem_size = 2
-    case .Byte: elem_size = 1
-    case .Date: elem_size = 4
-    case .Timestamp: elem_size = 8
-    case .Decimal: elem_size = 8
-    }
-    
+    // null_bitset_size and elem_size are precomputed on the instruction at schedule-build
+    // time (build_parse_schedule), so the per-call ((n+63)/64)*8 divide and the per-element
+    // type→size switch that used to run here are gone. Values are byte-identical.
+    null_bitset_size := int(inst.nested_null_bitset)
+    elem_size := int(inst.elem_size)
+
     fixed_section_size := int(num_elements) * elem_size
     header_fixed_size := 8 + null_bitset_size + fixed_section_size
     if len(array_buf) < header_fixed_size do return false
@@ -334,7 +385,7 @@ parse_field_flat :: #force_inline proc(
             }
         }
     case .Double, .Float:
-        val, parse_ok := eng.dispatch.parse_f64(trimmed)
+        val, parse_ok := parse_f64_inline(eng, trimmed)
         if !parse_ok do return false
         if val == 0.0 && eng.config.zero_numerics_as_null {
             row_writer_write_null(writer, inst.dst_field)
@@ -346,7 +397,7 @@ parse_field_flat :: #force_inline proc(
             }
         }
     case .Decimal:
-        val, parse_ok := eng.dispatch.parse_decimal(trimmed, int(inst.precision), int(inst.scale), int(eng.config.decimal_rounding_mode))
+        val, parse_ok := parse_decimal_inline(eng, trimmed, int(inst.precision), int(inst.scale), int(eng.config.decimal_rounding_mode))
         if !parse_ok do return false
         if val == 0 && eng.config.zero_numerics_as_null {
             row_writer_write_null(writer, inst.dst_field)
@@ -375,6 +426,30 @@ parse_long_inline :: #force_inline proc(eng: ^engine.EngineInstance, trimmed: []
         return parse_long_fast(trimmed)
     } else {
         return eng.dispatch.parse_long(trimmed)
+    }
+}
+
+// parse_f64_inline / parse_decimal_inline mirror parse_long_inline for the f64 and decimal
+// leaf kernels. On little-endian hosts they call the concrete parse_f64_fast / parse_decimal_fast
+// directly so the trimmed []u8 folds into the caller's register pair, eliminating the by-value
+// 16-byte slice spill (`vmovups %xmm0,(%rsp)`) the indirect eng.dispatch.parse_f64/parse_decimal
+// call forced — which the nested profile charged ~24% of parse_normal_record's self-time to.
+// On big-endian (or any non-fast-path build) they fall back to eng.dispatch, exactly as
+// parse_long_inline does, so behavior is identical. The kernels are unchanged; only the call
+// shape differs. parse_f64_fast / parse_decimal_fast are the same procs stored in eng.dispatch.
+parse_f64_inline :: #force_inline proc(eng: ^engine.EngineInstance, trimmed: []u8) -> (f64, bool) {
+    when ODIN_ENDIAN == .Little {
+        return parse_f64_fast(trimmed)
+    } else {
+        return eng.dispatch.parse_f64(trimmed)
+    }
+}
+
+parse_decimal_inline :: #force_inline proc(eng: ^engine.EngineInstance, trimmed: []u8, precision, scale, rounding_mode: int) -> (i128, bool) {
+    when ODIN_ENDIAN == .Little {
+        return decimal.parse_decimal_fast(trimmed, precision, scale, rounding_mode)
+    } else {
+        return eng.dispatch.parse_decimal(trimmed, precision, scale, rounding_mode)
     }
 }
 

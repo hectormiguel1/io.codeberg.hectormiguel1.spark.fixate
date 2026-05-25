@@ -271,6 +271,14 @@ test_parse_long_fast_swar :: proc(t: ^testing.T) {
         {"12a4", 0, false},                                   // non-digit in fold lane 2 (also above)
         {"123a", 0, false},                                   // non-digit in fold lane 3 (also above)
         {"1234a", 0, false},                                  // non-digit just after a clean fold
+        // 19+-digit overflow tail (parse_long_overflow, the #force_no_inline split path):
+        // exact i64 limits, just-over-limit, far-over, and a non-digit inside the slow loop.
+        {"9223372036854775806", 9223372036854775806, true},   // i64 max - 1 (19 digits, slow path)
+        {"-9223372036854775807", -9223372036854775807, true}, // i64 min + 1
+        {"9223372036854775809", 0, false},                    // i64 max + 2 -> overflow
+        {"99999999999999999999", 0, false},                   // 20 digits -> overflow
+        {"123456789012345678901234567890", 0, false},         // 30 digits -> overflow
+        {"123456789012345678a", 0, false},                    // non-digit in the slow guard loop
     }
     for c in cases {
         got, ok := wr.parse_long_fast(transmute([]u8)c.in_)

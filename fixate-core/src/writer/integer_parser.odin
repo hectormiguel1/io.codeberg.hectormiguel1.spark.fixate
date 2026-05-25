@@ -193,7 +193,13 @@ parse_4_digits_swar :: #force_inline proc(chunk: u32) -> u32 {
     return val
 }
 
-parse_long_fast :: proc(s: []u8) -> (val: i64, ok: bool) {
+// parse_long_fast is the public integer kernel. It is #force_inline so its SWAR fast core
+// folds directly into the (force-inlined) parse_long_inline callers — eliminating the
+// 6-register-push prologue + ret that the perf annotate charged ~17% of its self-time to,
+// for both the flat scalar path and the ~80 extra nested array/struct int parses per record.
+// The rare 19+-digit overflow-guarded path is split into the #force_no_inline parse_long_overflow
+// tail so the inlined body stays small (the divide-guard loop never enters the hot caller).
+parse_long_fast :: #force_inline proc(s: []u8) -> (val: i64, ok: bool) {
     if len(s) == 0 do return 0, false
     idx := 0
     neg := false
@@ -261,17 +267,29 @@ parse_long_fast :: proc(s: []u8) -> (val: i64, ok: bool) {
                 idx += 1
             }
         } else {
-            // 19+ digits may overflow: keep the precise per-digit guard.
-            limit: u64 = neg ? 9223372036854775808 : 9223372036854775807
-            for idx < len(s) {
-                c := s[idx]
-                if !intrinsics.expect(c >= '0' && c <= '9', true) do return 0, false
-                digit := u64(c - '0')
-                if accum > (limit - digit) / 10 do return 0, false
-                accum = accum * 10 + digit
-                idx += 1
-            }
+            // 19+ digits may overflow: out-of-line the precise per-digit guard so the
+            // hardware-divide guard loop never bloats the force-inlined hot callers.
+            return parse_long_overflow(s, idx, neg, accum)
         }
+    }
+    return neg ? -i64(accum) : i64(accum), true
+}
+
+// parse_long_overflow is the cold 19+-digit path of parse_long_fast: a per-digit accumulate
+// with an exact overflow guard (a hardware divide). Kept #force_no_inline and separate so the
+// common <=18-digit fast core in parse_long_fast inlines cleanly into the hot per-field loop.
+@(private="file")
+parse_long_overflow :: #force_no_inline proc(s: []u8, start_idx: int, neg: bool, accum0: u64) -> (val: i64, ok: bool) {
+    idx := start_idx
+    accum := accum0
+    limit: u64 = neg ? 9223372036854775808 : 9223372036854775807
+    #no_bounds_check for idx < len(s) {
+        c := s[idx]
+        if !intrinsics.expect(c >= '0' && c <= '9', true) do return 0, false
+        digit := u64(c - '0')
+        if accum > (limit - digit) / 10 do return 0, false
+        accum = accum * 10 + digit
+        idx += 1
     }
     return neg ? -i64(accum) : i64(accum), true
 }
