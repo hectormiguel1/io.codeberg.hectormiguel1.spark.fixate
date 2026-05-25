@@ -449,13 +449,23 @@ decimal_accumulate_digits :: proc(s: []u8, idx: ^int, scale: int, state: ^Decima
 // Allocator behavior:
 //   This procedure does not allocate dynamic memory.
 decimal_apply_padding :: proc(state: ^DecimalParseState($T), scale: int, max_val: T) -> bool {
-    for state.decimals_count < scale {
-        if state.accum > max_val / 10 do return false
-        state.accum *= 10
-        state.decimals_count += 1
+    pad := scale - state.decimals_count
+    if pad > 0 {
+        // Single table-lookup multiply + one overflow pre-check, replacing the per-step
+        // `accum > max_val/10` guard (a 128-bit divide on the i128 path) that ran `pad` times.
+        // The scalar loop fails iff some intermediate accum*10^k exceeds max_val/10; because the
+        // accumulator grows monotonically, the binding step is the last one, so the loop's
+        // failure condition is exactly accum*10^pad > max_val. Equivalently accum > max_val/p10
+        // (integer division: accum > floor(max_val/p10) <=> accum*p10 > max_val), so this single
+        // check is byte-identical to the loop. pad is bounded by scale (<= precision <= 38), so
+        // POWERS_OF_10[pad] is always in range and 10^pad fits in i128.
+        p10 := T(POWERS_OF_10[pad])
+        if state.accum > max_val / p10 do return false
+        state.accum *= p10
         if state.has_nonzero_seen {
-            state.significant_digits += 1
+            state.significant_digits += pad
         }
+        state.decimals_count = scale
     }
     if !state.has_nonzero_seen {
         state.significant_digits = 1

@@ -379,6 +379,19 @@ test_parse_f64_fast :: proc(t: ^testing.T) {
         "-0", "-0.0", "-0.00", "+0", "-0.000000",
         // Fast-path envelope edges + fallback cases (>15 digits, exponent, huge scale):
         "1.5e3", "1E10", "1000000000000000.5", "1234567890123456789", "0.00000000000000000001",
+        // Multi-digit mantissa SWAR fold coverage (4..18 digits, integer + fractional, signed,
+        // leading zeros, signed-zero). These exercise the 8-wide pre-dot and post-dot folds plus
+        // the scalar tail; every case must stay bit-identical to strconv (Clinger envelope or the
+        // >15-digit / out-of-envelope fallback).
+        "1234", "12345", "123456", "1234567", "12345678", "123456789", "1234567890",
+        "12345678901", "123456789012", "1234567890123", "12345678901234", "123456789012345",
+        "1234567890123456", "12345678901234567", "123456789012345678",                 // 4..18 integer digits
+        "-1234", "-12345678", "-123456789012345", "-123456789012345678",               // negative
+        "0.1234", "0.12345678", "0.123456789012345", "12345.678", "12345678.9012345",  // fractional folds
+        "1234.56789012", "12345678.90123456", "1234567.8", "-1234.56789012",            // mixed int.frac
+        "00001234", "0000.0001", "00012345678.000123", "00000000000000000001",         // leading zeros
+        "-0.00000000", "0.00000000", "-00000.0000", "+12345678.9012345",                // signed/zero runs
+        "12345678.000000000", "100000000.00000001", "999999999999999.0",                // boundary widths
     }
     for s in fixed do check(t, s)
 
@@ -693,6 +706,72 @@ test_decimal_swar_parity :: proc(t: ^testing.T) {
         p1, okp1 := dec.parse_decimal_fast(transmute([]u8)string("0.0001"), 20, 4, 0)
         testing.expect(t, okp1 && p1 == 1,
             fmt.tprintf(`"0.0001" Decimal(20,4): expected unscaled 1, got %d (ok=%v)`, p1, okp1))
+    }
+
+    // ---- decimal_apply_padding parity --------------------------------------------------
+    // Values whose source has FEWER fractional digits than the target scale must be
+    // zero-padded by decimal_apply_padding (now a single 10^pad multiply + one overflow
+    // pre-check). Sweep inputs needing 1..N pad steps across the i64 path (precision<=18) and
+    // the i128 path (precision>18), positive and negative, AND values at/near the unscaled
+    // overflow boundary where padding must REJECT (ref and got must agree on ok and value).
+    Pad :: struct { s: string, prec: int, scale: int }
+    pad_cases := []Pad{
+        // i64 path: integer-only and short-fraction inputs padded up to the target scale.
+        {"5", 18, 6}, {"-5", 18, 6}, {"123", 18, 4}, {"-123", 18, 4},
+        {"0", 18, 6}, {"-0", 18, 6}, {"1.2", 18, 8}, {"-1.2", 18, 8},
+        {"12.34", 18, 6}, {"-12.34", 18, 6}, {"0.5", 18, 6}, {"100", 18, 2},
+        {"123456789012", 18, 6}, {"-123456789012", 18, 6},   // pad pushes toward i64 width
+        // i64 padding overflow boundary: 10^12 unscaled, padded by 6 -> 10^18 which is < MAX_I64
+        // but >= 10^precision(18) so the limit check rejects; padded by 7 would overflow.
+        {"1000000000000", 18, 6}, {"999999999999", 18, 6},
+        {"1", 18, 18}, {"9", 18, 18},                         // max pad on the i64 path
+        // i128 path: integer-only and short-fraction inputs padded up to large scales.
+        {"5", 28, 6}, {"-5", 28, 6}, {"123456789012345", 28, 6}, {"-123456789012345", 28, 6},
+        {"1.2", 28, 8}, {"-1.2", 28, 8}, {"12345678901234567890", 28, 4},
+        {"-12345678901234567890", 28, 4}, {"0", 28, 6}, {"-0", 28, 6},
+        {"1", 38, 38}, {"-1", 38, 38},                        // max pad on the i128 path
+        // i128 padding near the unscaled overflow boundary (10^38 < MAX_I128): a value that
+        // pads to exactly the precision limit vs one that overflows the precision/limit check.
+        {"99999999999999999999999999999999", 38, 5},
+        {"-99999999999999999999999999999999", 38, 5},
+        {"100000000000000000000000000000000", 38, 6},        // pads past 10^38 region -> reject
+    }
+    for pc in pad_cases {
+        for rmode in rmodes {
+            // The reference parser models digit/dot/round but NOT the precision-limit / overflow
+            // reject, so compare values only when BOTH succeed (as the integer sweep does); the
+            // dedicated reject assertions below cover the padding-overflow boundary explicitly.
+            ref, ref_ok := decimal_reference_unscaled(pc.s, pc.scale, rmode)
+            got, got_ok := dec.parse_decimal_fast(transmute([]u8)string(pc.s), pc.prec, pc.scale, rmode)
+            if !ref_ok || !got_ok do continue
+            testing.expect(t, i128(got) == ref,
+                fmt.tprintf("pad parity mismatch for %q prec=%d scale=%d rmode=%d: got %d, ref %d",
+                    pc.s, pc.prec, pc.scale, rmode, got, ref))
+        }
+    }
+
+    // Explicit padding outcomes at/near the boundary (the single-multiply pre-check must
+    // accept what the per-step loop accepted and reject what it rejected, byte-identically).
+    {
+        // i64 path: "5" at Decimal(18,6) pads to unscaled 5_000_000 (well within 10^18).
+        v, ok := dec.parse_decimal_fast(transmute([]u8)string("5"), 18, 6, 0)
+        testing.expect(t, ok && v == 5_000_000,
+            fmt.tprintf(`"5" Decimal(18,6): expected 5000000, got %d (ok=%v)`, v, ok))
+        // i64 path: "-1.2" at Decimal(18,8) -> -120000000.
+        v2, ok2 := dec.parse_decimal_fast(transmute([]u8)string("-1.2"), 18, 8, 0)
+        testing.expect(t, ok2 && v2 == -120_000_000,
+            fmt.tprintf(`"-1.2" Decimal(18,8): expected -120000000, got %d (ok=%v)`, v2, ok2))
+        // i64 padding overflow: "1000000000000" (10^12) padded by 6 -> 10^18, which is < MAX_I64
+        // but >= 10^18 (the precision-18 limit) so the parse is rejected — same as the loop.
+        _, ok3 := dec.parse_decimal_fast(transmute([]u8)string("1000000000000"), 18, 6, 0)
+        testing.expect(t, !ok3, `"1000000000000" Decimal(18,6): expected reject (pads to >=10^18)`)
+        // i128 path: "123456789012345" at Decimal(28,6) -> *10^6, large but in-range.
+        v4, ok4 := dec.parse_decimal_fast(transmute([]u8)string("123456789012345"), 28, 6, 0)
+        testing.expect(t, ok4 && v4 == 123456789012345_000000,
+            fmt.tprintf(`"123456789012345" Decimal(28,6): expected 123456789012345000000, got %d (ok=%v)`, v4, ok4))
+        // i128 padding overflow: a 33-digit integer padded by 6 exceeds 10^38 and is rejected.
+        _, ok5 := dec.parse_decimal_fast(transmute([]u8)string("100000000000000000000000000000000"), 38, 6, 0)
+        testing.expect(t, !ok5, `33-digit value Decimal(38,6): expected reject (pads past 10^38)`)
     }
 }
 

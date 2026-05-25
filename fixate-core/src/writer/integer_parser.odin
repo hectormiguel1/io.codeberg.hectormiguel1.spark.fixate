@@ -43,6 +43,33 @@ parse_f64_fast :: proc(s: []u8) -> (val: f64, ok: bool) {
     seen_dot := false
 
     #no_bounds_check {
+        // SWAR mantissa fold: consume 8 digits per step into the u64 mantissa, exactly as
+        // parse_long_fast folds its integer accumulator. mantissa*10^8 + parse_8(chunk) is
+        // bit-identical to eight chained `mantissa*10 + d` steps (a plain integer identity),
+        // and digits/scale are advanced by the chunk width so the post-loop Clinger envelope
+        // check (digits<=15 && scale<=22) sees the exact same counts as the scalar loop.
+        // A chunk containing '.' or any non-digit (including an exponent byte) breaks out to
+        // the scalar loop, which re-scans it and handles the dot/scale boundary or the strconv
+        // fallback. Little-endian only (the fold constants assume that byte order). The fold
+        // continues across the dot: once seen_dot is set, every folded digit increments scale
+        // too, matching the scalar `if seen_dot do scale += 1`.
+        when ODIN_ENDIAN == .Little {
+            for i + 8 <= n {
+                chunk := intrinsics.unaligned_load((^u64)(&s[i]))
+                // swar_all_digits accepts 0x30..0x39 but NOT '.' alone — '.' (0x2E) passes its
+                // nibble test, so independently reject any chunk containing '.' via a zero-byte
+                // detect on chunk XOR 0x2E.. (same guard the decimal SWAR fold uses). This stops
+                // a chunk straddling the dot from being folded as an integer run.
+                dot_x := chunk ~ 0x2E2E2E2E2E2E2E2E
+                has_dot := ((dot_x - 0x0101010101010101) & ~dot_x & 0x8080808080808080) != 0
+                if has_dot do break
+                if !swar_all_digits(chunk) do break   // rejects exponent/junk bytes
+                mantissa = mantissa * 100_000_000 + u64(parse_8_digits_swar(chunk))
+                digits += 8
+                if seen_dot do scale += 8
+                i += 8
+            }
+        }
         for i < n {
             c := s[i]
             // Hot path: plain decimal digits dominate fixed-width numeric columns.
@@ -54,6 +81,23 @@ parse_f64_fast :: proc(s: []u8) -> (val: f64, ok: bool) {
             } else if c == '.' && !seen_dot {
                 seen_dot = true
                 i += 1
+                // Resume the 8-wide SWAR fold on the fractional run now that the dot is
+                // consumed; folded fractional digits advance both digits and scale. The
+                // fractional run has no further dot, but a second '.' (malformed) must still
+                // break out to the scalar loop's fallback, so keep the same dot guard.
+                when ODIN_ENDIAN == .Little {
+                    for i + 8 <= n {
+                        chunk := intrinsics.unaligned_load((^u64)(&s[i]))
+                        dot_x := chunk ~ 0x2E2E2E2E2E2E2E2E
+                        has_dot := ((dot_x - 0x0101010101010101) & ~dot_x & 0x8080808080808080) != 0
+                        if has_dot do break
+                        if !swar_all_digits(chunk) do break
+                        mantissa = mantissa * 100_000_000 + u64(parse_8_digits_swar(chunk))
+                        digits += 8
+                        scale += 8
+                        i += 8
+                    }
+                }
             } else {
                 // Exponent form or unexpected byte: defer to the correct scalar parser.
                 return strconv.parse_f64(string(s))
