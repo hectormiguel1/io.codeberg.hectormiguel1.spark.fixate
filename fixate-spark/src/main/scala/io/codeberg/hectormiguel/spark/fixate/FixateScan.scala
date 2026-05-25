@@ -27,7 +27,7 @@ class FixateScan(
     val limitValue: Int,
     val pushedFilters: Array[sources.Filter],
     val aggSpec: Option[FixateAggSpec] = None
-) extends Scan {
+) extends Scan with SupportsReportStatistics {
 
   // Driver-side accumulator summing each task's uncompressed (decompressed) bytes, read from
   // the native engine at task end. Unlike the DSv2 custom metric (which Spark does not surface
@@ -41,6 +41,18 @@ class FixateScan(
    * was pushed, otherwise the pruned column schema.
    */
   override def readSchema(): StructType = aggSpec.map(_.partialSchema).getOrElse(prunedSchema)
+
+  /**
+   * Reports driver-side statistics (size + row count) so Catalyst can make broadcast-vs-sort-merge
+   * and cost decisions. Without this, Spark assumes `defaultSizeInBytes` (Long.MaxValue) and never
+   * broadcasts a Fixate side. For fixed-width files the row count is computed from `record_length`
+   * and the uncompressed size (file size for plaintext, gzip ISIZE trailer for gzip) — no scan.
+   * See Proposal 03 (Tier A). Statistics affect planning only, never row output.
+   */
+  override def estimateStatistics(): Statistics = {
+    val conf = SparkSession.active.sparkContext.hadoopConfiguration
+    FixateStatistics.estimate(readSchema(), originalSchema, options, aggSpec.isDefined, conf)
+  }
 
   /**
    * Creates the batch representation.
