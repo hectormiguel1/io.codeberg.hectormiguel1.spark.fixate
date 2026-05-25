@@ -1,11 +1,13 @@
 package io.codeberg.hectormiguel.spark.fixate
 
-import java.util.OptionalLong
+import java.util.{Optional, OptionalLong}
 
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FSDataInputStream, FileStatus}
+import org.apache.spark.sql.connector.expressions.{Expressions, NamedReference}
 import org.apache.spark.sql.connector.read.Statistics
-import org.apache.spark.sql.types.StructType
+import org.apache.spark.sql.connector.read.colstats.ColumnStatistics
+import org.apache.spark.sql.types._
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.slf4j.LoggerFactory
 
@@ -38,9 +40,19 @@ object FixateStatistics {
   /** Minimum bytes for a gzip member (10-byte header + 8-byte trailer). */
   private val MinGzipSize = 18L
 
-  private final case class Stats(size: OptionalLong, rows: OptionalLong) extends Statistics {
+  private final case class Stats(
+      size: OptionalLong, rows: OptionalLong,
+      cols: java.util.Map[NamedReference, ColumnStatistics] = java.util.Collections.emptyMap()
+  ) extends Statistics {
     override def sizeInBytes(): OptionalLong = size
     override def numRows(): OptionalLong = rows
+    override def columnStats(): java.util.Map[NamedReference, ColumnStatistics] = cols
+  }
+
+  private final case class ColStats(nc: OptionalLong, mn: Optional[Object], mx: Optional[Object]) extends ColumnStatistics {
+    override def nullCount(): OptionalLong = nc
+    override def min(): Optional[Object] = mn
+    override def max(): Optional[Object] = mx
   }
 
   /**
@@ -100,7 +112,85 @@ object FixateStatistics {
     // (plaintext exact, or a trustworthy gzip ISIZE). For delimited input, or when any file fell
     // back to the ratio guess, omit numRows rather than publish a fabricated count.
     val rowsOpt = if (allRowsKnown) OptionalLong.of(totalRows) else OptionalLong.empty()
-    Stats(OptionalLong.of(sizeBytes), rowsOpt)
+
+    // Tier B (opt-in): merge per-file sidecar column stats into ColumnStatistics. Off / any
+    // missing-or-stale sidecar ⇒ no column stats (Tier A size+rows still stand).
+    val colStats =
+      if (options.getOrDefault("statistics_sidecar", "false").trim.toBoolean)
+        buildColumnStats(readSchema, originalSchema, statuses, conf)
+      else java.util.Collections.emptyMap[NamedReference, ColumnStatistics]()
+    Stats(OptionalLong.of(sizeBytes), rowsOpt, colStats)
+  }
+
+  /**
+   * Loads every file's sidecar, validates it, and merges per-column stats (counts summed, global
+   * min/max by the column's ordering) into a NamedReference→ColumnStatistics map for the columns
+   * in `readSchema`. Returns empty if the option is off or ANY file lacks a valid sidecar (partial
+   * coverage would mislead the optimizer).
+   */
+  private def buildColumnStats(
+      readSchema: StructType, originalSchema: StructType, statuses: Array[FileStatus], conf: Configuration
+  ): java.util.Map[NamedReference, ColumnStatistics] = {
+    val loaded = statuses.map(st => FixateStatsSidecar.load(conf, st, originalSchema))
+    if (loaded.isEmpty || loaded.exists(_.isEmpty)) return java.util.Collections.emptyMap()
+
+    // Accumulate per column name across files.
+    val acc = scala.collection.mutable.LinkedHashMap[String, (Long, Long, Option[String], Option[String])]()
+    for (fs <- loaded.flatten; c <- fs.cols) {
+      val (cnt, nc, mn, mx) = acc.getOrElse(c.name, (0L, 0L, None, None))
+      val typ = readSchema.fields.find(_.name == c.name).map(_.dataType).getOrElse(StringType)
+      acc.put(c.name, (cnt + c.count, nc + c.nullCount, mergeMin(typ, mn, c.min), mergeMax(typ, mx, c.max)))
+    }
+
+    val out = new java.util.HashMap[NamedReference, ColumnStatistics]()
+    for (f <- readSchema.fields; (cnt, nc, mn, mx) <- acc.get(f.name)) {
+      val _ = cnt
+      out.put(Expressions.column(f.name),
+        ColStats(OptionalLong.of(nc), boxValue(f.dataType, mn), boxValue(f.dataType, mx)))
+    }
+    out
+  }
+
+  private def mergeMin(dt: DataType, a: Option[String], b: Option[String]): Option[String] = (a, b) match {
+    case (None, x) => x
+    case (x, None) => x
+    case (Some(x), Some(y)) => if (lessThan(dt, y, x)) Some(y) else Some(x)
+  }
+
+  private def mergeMax(dt: DataType, a: Option[String], b: Option[String]): Option[String] = (a, b) match {
+    case (None, x) => x
+    case (x, None) => x
+    case (Some(x), Some(y)) => if (lessThan(dt, x, y)) Some(y) else Some(x)
+  }
+
+  /** Orders two textual values by the column type: numerically for numeric types, lexicographically
+   *  otherwise (correct for fixed-width strings and ISO yyyy-MM-dd dates). */
+  private def lessThan(dt: DataType, a: String, b: String): Boolean = dt match {
+    case IntegerType | LongType | ShortType | ByteType | DoubleType | FloatType | _: DecimalType =>
+      try new java.math.BigDecimal(a.trim).compareTo(new java.math.BigDecimal(b.trim)) < 0
+      catch { case _: Exception => a < b }
+    case _ => a < b
+  }
+
+  /** Boxes a textual min/max into the column type's value for ColumnStatistics (omitted on any
+   *  parse failure or unsupported type). Note: Spark only consumes column min/max under CBO. */
+  private def boxValue(dt: DataType, s: Option[String]): Optional[Object] = s match {
+    case None => Optional.empty()
+    case Some(v) =>
+      try {
+        val boxed: Object = dt match {
+          case IntegerType    => Integer.valueOf(v.trim.toInt)
+          case LongType       => java.lang.Long.valueOf(v.trim.toLong)
+          case ShortType      => java.lang.Short.valueOf(v.trim.toShort)
+          case ByteType       => java.lang.Byte.valueOf(v.trim.toByte)
+          case DoubleType     => java.lang.Double.valueOf(v.trim.toDouble)
+          case FloatType      => java.lang.Float.valueOf(v.trim.toFloat)
+          case _: DecimalType => new java.math.BigDecimal(v.trim)
+          case StringType     => v
+          case _              => return Optional.empty()
+        }
+        Optional.of(boxed)
+      } catch { case _: Exception => Optional.empty() }
   }
 
   /**
