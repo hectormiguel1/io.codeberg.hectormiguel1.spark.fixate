@@ -622,6 +622,78 @@ test_decimal_swar_parity :: proc(t: ^testing.T) {
             }
         }
     }
+
+    // i128 fractional-fold parity, targeting the new i128 within-scale 4-wide fractional fold
+    // and the divide-free scalar tail (the Decimal(28,6) / Decimal(20,4) path). These are the
+    // cases the prior sweep did NOT cover: SMALL decimals (so the fold only touches fractional
+    // digits), POSITIVE and NEGATIVE, with within-scale fractional runs of length 1..8, values
+    // unscaled ±1, leading zeros, and values crossing the scale boundary (rounding/discard).
+    // Each (string, precision, scale) triple is parsed via the i128 path (precision >= 19) and
+    // compared against the pure per-digit scalar reference. The negative cases prove no sign is
+    // lost on the fast path (e.g. "-0.0001" at scale 4 must round-trip to unscaled -1, NOT 0).
+    Frac128 :: struct { s: string, prec: int, scale: int }
+    frac128_cases := []Frac128{
+        // Decimal(20,4): small negatives, within-scale runs 1..4, unscaled +-1, leading zeros.
+        {"0.0001", 20, 4}, {"-0.0001", 20, 4},          // unscaled +-1 (the disputed round-trip)
+        {"0.0010", 20, 4}, {"-0.0010", 20, 4},
+        {"0.1234", 20, 4}, {"-0.1234", 20, 4},
+        {"1.2345", 20, 4}, {"-1.2345", 20, 4},          // crosses scale boundary (discard digit)
+        {"0.5000", 20, 4}, {"-0.5000", 20, 4},
+        {"00.0001", 20, 4}, {"-00.0001", 20, 4},        // leading zeros in integer part
+        {"123.4567", 20, 4}, {"-123.4567", 20, 4},
+        {"9999.9999", 20, 4}, {"-9999.9999", 20, 4},
+        // Decimal(28,6): small negatives, within-scale runs 1..8, unscaled +-1, leading zeros.
+        {"0.000001", 28, 6}, {"-0.000001", 28, 6},      // unscaled +-1 at scale 6
+        {"0.000010", 28, 6}, {"-0.000010", 28, 6},
+        {"0.123456", 28, 6}, {"-0.123456", 28, 6},      // full 6-digit fractional run (4-fold + tail)
+        {"0.100000", 28, 6}, {"-0.100000", 28, 6},
+        {"0.0001", 28, 6}, {"-0.0001", 28, 6},          // run shorter than scale (padding)
+        {"1.5", 28, 6}, {"-1.5", 28, 6},
+        {"12.345678", 28, 6}, {"-12.345678", 28, 6},    // crosses scale boundary (discard + round)
+        {"000.000001", 28, 6}, {"-000.000001", 28, 6},  // leading zeros
+        {"123456.789012", 28, 6}, {"-123456.789012", 28, 6},
+        // Longer fractional runs (5..8 digits) crossing the scale boundary, both signs.
+        {"0.12345", 28, 6}, {"-0.12345", 28, 6},
+        {"0.1234567", 28, 6}, {"-0.1234567", 28, 6},
+        {"0.12345678", 28, 6}, {"-0.12345678", 28, 6},
+        {"7.0000005", 28, 6}, {"-7.0000005", 28, 6},    // round-half boundary at the discard
+        // Near the i128 overflow cap: large integer part + fractional run (38 sig digits).
+        {"1234567890123456789012345678901.234567", 38, 6},
+        {"-1234567890123456789012345678901.234567", 38, 6},
+        {"99999999999999999999999999999999.99999", 38, 5},
+        {"-99999999999999999999999999999999.99999", 38, 5},
+    }
+    for fc in frac128_cases {
+        for rmode in rmodes {
+            ref, ref_ok := decimal_reference_unscaled(fc.s, fc.scale, rmode)
+            got, got_ok := dec.parse_decimal_fast(transmute([]u8)string(fc.s), fc.prec, fc.scale, rmode)
+            // Both must agree on success/failure AND on value. If the fast path ever diverged
+            // (e.g. dropped the sign), this catches it; the fast path must fall back to scalar,
+            // never produce a wrong value.
+            testing.expect(t, ref_ok == got_ok,
+                fmt.tprintf("i128 frac parity ok-mismatch for %q prec=%d scale=%d rmode=%d: got_ok %v, ref_ok %v",
+                    fc.s, fc.prec, fc.scale, rmode, got_ok, ref_ok))
+            if ref_ok && got_ok {
+                testing.expect(t, i128(got) == ref,
+                    fmt.tprintf("i128 frac parity mismatch for %q prec=%d scale=%d rmode=%d: got %d, ref %d",
+                        fc.s, fc.prec, fc.scale, rmode, got, ref))
+            }
+        }
+    }
+
+    // Explicit assertion of the disputed claim: "-0.0001" at Decimal(20,4) is unscaled -1,
+    // and "-0.000001" at Decimal(28,6) is unscaled -1 — NOT 0 (no sign loss on the fast path).
+    {
+        v1, ok1 := dec.parse_decimal_fast(transmute([]u8)string("-0.0001"), 20, 4, 0)
+        testing.expect(t, ok1 && v1 == -1,
+            fmt.tprintf(`"-0.0001" Decimal(20,4): expected unscaled -1, got %d (ok=%v)`, v1, ok1))
+        v2, ok2 := dec.parse_decimal_fast(transmute([]u8)string("-0.000001"), 28, 6, 0)
+        testing.expect(t, ok2 && v2 == -1,
+            fmt.tprintf(`"-0.000001" Decimal(28,6): expected unscaled -1, got %d (ok=%v)`, v2, ok2))
+        p1, okp1 := dec.parse_decimal_fast(transmute([]u8)string("0.0001"), 20, 4, 0)
+        testing.expect(t, okp1 && p1 == 1,
+            fmt.tprintf(`"0.0001" Decimal(20,4): expected unscaled 1, got %d (ok=%v)`, p1, okp1))
+    }
 }
 
 // ---------------------------------------------------------------------------

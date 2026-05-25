@@ -125,8 +125,9 @@ def parse_stat(statfile):
 
 
 def annotate(data, sym, top):
-    out = run(["perf", "annotate", "-i", data, "--stdio", "--percent-type", "global",
-               "--no-source", sym])
+    # NOTE: avoid `--percent-type global` — rejected by some perf builds. Default
+    # per-symbol percentages are fine for ranking the hot instructions.
+    out = run(["perf", "annotate", "-i", data, "--stdio", "--no-source", sym])
     rows = []
     for ln in out.splitlines():
         # annotate sample lines: "   12.34 :   401abc:   mov ..."
