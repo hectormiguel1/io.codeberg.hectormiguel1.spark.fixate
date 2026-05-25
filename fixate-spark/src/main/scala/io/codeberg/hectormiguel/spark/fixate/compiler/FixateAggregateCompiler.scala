@@ -2,8 +2,11 @@ package io.codeberg.hectormiguel.spark.fixate.compiler
 
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.connector.expressions.NamedReference
+import org.apache.spark.sql.connector.expressions.Expression
 import org.apache.spark.sql.connector.expressions.aggregate._
 import io.codeberg.hectormiguel.spark.fixate.jni.FixateFieldType
+import java.util.{Map => JMap}
+import scala.collection.mutable.{ArrayBuffer, LinkedHashMap}
 
 /** Native aggregate operation codes (must match the Odin engine's FixateAggDef.op). */
 object FixateAggOp {
@@ -53,15 +56,15 @@ object FixateAggregateCompiler {
   def compile(
       aggregation: Aggregation,
       schema: StructType,
-      options: java.util.Map[String, String]
+      options: JMap[String, String]
   ): Option[FixateAggSpec] = {
     if (aggregation.groupByExpressions().nonEmpty) return None
     val aggs = aggregation.aggregateExpressions()
     if (aggs.isEmpty) return None
 
     val positions = buildFieldPositions(schema, options)
-    val defs = new scala.collection.mutable.ArrayBuffer[FixateAggDef](aggs.length)
-    val fields = new scala.collection.mutable.ArrayBuffer[StructField](aggs.length)
+    val defs = new ArrayBuffer[FixateAggDef](aggs.length)
+    val fields = new ArrayBuffer[StructField](aggs.length)
 
     var i = 0
     while (i < aggs.length) {
@@ -119,7 +122,7 @@ object FixateAggregateCompiler {
       nullValue: Option[String], format: Option[String])
 
   private def colInfo(
-      expr: org.apache.spark.sql.connector.expressions.Expression,
+      expr: Expression,
       schema: StructType,
       positions: Map[String, (Int, Int)]
   ): Option[ColInfo] = expr match {
@@ -225,9 +228,9 @@ object FixateAggregateCompiler {
    * running offset. */
   private def buildFieldPositions(
       schema: StructType,
-      options: java.util.Map[String, String]
+      options: JMap[String, String]
   ): Map[String, (Int, Int)] = {
-    val out = scala.collection.mutable.LinkedHashMap[String, (Int, Int)]()
+    val out = LinkedHashMap[String, (Int, Int)]()
     var running = 0
     for (field <- schema.fields) {
       val md = field.metadata

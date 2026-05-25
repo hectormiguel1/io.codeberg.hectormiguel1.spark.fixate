@@ -5,6 +5,12 @@ import org.apache.spark.sql.types._
 import org.apache.spark.sql.connector.expressions.{Expression, Extract, GeneralScalarExpression, Literal, NamedReference}
 import org.apache.spark.sql.connector.expressions.filter.Predicate
 import org.apache.spark.unsafe.types.UTF8String
+import java.lang.{Boolean => JBoolean}
+import java.math.{BigDecimal => JBigDecimal}
+import java.nio.{ByteBuffer, ByteOrder}
+import java.time.LocalDate
+import java.util.{Map => JMap}
+import scala.collection.mutable.LinkedHashMap
 import io.codeberg.hectormiguel.spark.fixate.jni.FixateFieldType
 
 /**
@@ -52,7 +58,7 @@ object FixateFilterCompiler {
   def compileFilters(
       pushedFilters: Array[sources.Filter],
       schema: StructType,
-      options: java.util.Map[String, String]
+      options: JMap[String, String]
   ): Array[PushedFilter] = {
     if (pushedFilters == null) return Array.empty
     // Resolve each column's byte position from the ORIGINAL schema so a filter on a
@@ -194,7 +200,7 @@ object FixateFilterCompiler {
    */
   def fieldPositions(
       schema: StructType,
-      options: java.util.Map[String, String]
+      options: JMap[String, String]
   ): Map[String, (Int, Int)] = buildFieldPositions(schema, options)
 
   /**
@@ -251,7 +257,7 @@ object FixateFilterCompiler {
             precision = dt.precision.toByte, scale = dt.scale.toByte))
       case BooleanType if op == 0 => // only EqualTo is pushed for booleans
         val b = value match {
-          case bv: java.lang.Boolean => bv.booleanValue()
+          case bv: JBoolean => bv.booleanValue()
           case s: String             => s.equalsIgnoreCase("true")
           case _                     => false
         }
@@ -375,7 +381,7 @@ object FixateFilterCompiler {
           val longs = values.map(v => buildLongVal(v).filter(x => x >= min && x <= max))
           if (longs.exists(_.isEmpty)) None
           else {
-            val bb = java.nio.ByteBuffer.allocate(longs.length * 8).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            val bb = ByteBuffer.allocate(longs.length * 8).order(ByteOrder.LITTLE_ENDIAN)
             longs.foreach(o => bb.putLong(o.get))
             Some(PushedFilter(idx, nativeTypeCodeOf(field), 7.toByte, longs.length, 0L, null, off, len, valBytes = bb.array()))
           }
@@ -385,7 +391,7 @@ object FixateFilterCompiler {
           else {
             val encoded = strs.map(_.get.getBytes("UTF-8"))
             val total = encoded.map(_.length + 4).sum
-            val bb = java.nio.ByteBuffer.allocate(total).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            val bb = ByteBuffer.allocate(total).order(ByteOrder.LITTLE_ENDIAN)
             encoded.foreach { b => bb.putInt(b.length); bb.put(b) }
             Some(PushedFilter(idx, FixateFieldType.String, 7.toByte, encoded.length, 0L, null, off, len, valBytes = bb.array()))
           }
@@ -410,10 +416,10 @@ object FixateFilterCompiler {
   }
 
   /** Converts a Spark DateType filter value to epoch days, accepting the external
-   * java.sql.Date / java.time.LocalDate forms (and a numeric epoch-day fallback). */
+   * java.sql.Date / LocalDate forms (and a numeric epoch-day fallback). */
   private def epochDaysOf(value: Any): Option[Int] = value match {
     case d: java.sql.Date        => Some(d.toLocalDate.toEpochDay.toInt)
-    case ld: java.time.LocalDate => Some(ld.toEpochDay.toInt)
+    case ld: LocalDate => Some(ld.toEpochDay.toInt)
     case n: Number               => Some(n.intValue())
     case _                       => None
   }
@@ -422,9 +428,9 @@ object FixateFilterCompiler {
    * compiler does: metadata "offset"/"length", else col.<name>.length and a running offset. */
   private def buildFieldPositions(
       schema: StructType,
-      options: java.util.Map[String, String]
+      options: JMap[String, String]
   ): Map[String, (Int, Int)] = {
-    val out = scala.collection.mutable.LinkedHashMap[String, (Int, Int)]()
+    val out = LinkedHashMap[String, (Int, Int)]()
     var running = 0
     for (field <- schema.fields) {
       val md = field.metadata
@@ -488,8 +494,8 @@ object FixateFilterCompiler {
   /** Coerces a Decimal filter value to a plain (non-scientific) decimal string the native
    * decimal parser accepts; None (not pushed) on null/unsupported forms. */
   private def buildDecimalStr(value: Any): Option[String] = value match {
-    case bd: java.math.BigDecimal              => Some(bd.toPlainString)
-    case d: org.apache.spark.sql.types.Decimal => Some(d.toJavaBigDecimal.toPlainString)
+    case bd: JBigDecimal              => Some(bd.toPlainString)
+    case d: Decimal => Some(d.toJavaBigDecimal.toPlainString)
     case bd: BigDecimal                        => Some(bd.bigDecimal.toPlainString)
     case n: Number                             => Some(BigDecimal(n.toString).bigDecimal.toPlainString)
     case s: String => try Some(BigDecimal(s.trim).bigDecimal.toPlainString) catch { case _: NumberFormatException => None }

@@ -2,6 +2,7 @@ package io.codeberg.hectormiguel.spark.fixate.compiler
 
 import scala.collection.mutable.ArrayBuffer
 
+import org.apache.spark.sql.connector.expressions.Expression
 import org.apache.spark.sql.connector.expressions.filter.Predicate
 import org.apache.spark.sql.types.StructType
 
@@ -119,7 +120,7 @@ object FixatePredicateCompiler {
     }
   }
 
-  private def asPredicate(e: org.apache.spark.sql.connector.expressions.Expression): Option[Predicate] = e match {
+  private def asPredicate(e: Expression): Option[Predicate] = e match {
     case p: Predicate => Some(p)
     case _            => None
   }

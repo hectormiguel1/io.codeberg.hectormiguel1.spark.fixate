@@ -1,6 +1,7 @@
 package io.codeberg.hectormiguel.spark.fixate
 
-import java.util.{Optional, OptionalLong}
+import java.math.BigDecimal
+import java.util.{Collections, Optional, OptionalLong, HashMap => JHashMap, Map => JMap}
 
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FSDataInputStream, FileStatus}
@@ -10,6 +11,8 @@ import org.apache.spark.sql.connector.read.colstats.ColumnStatistics
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.slf4j.LoggerFactory
+
+import scala.collection.mutable.LinkedHashMap
 
 import io.codeberg.hectormiguel.spark.fixate.config.FixateReaderConfig
 
@@ -42,11 +45,11 @@ object FixateStatistics {
 
   private final case class Stats(
       size: OptionalLong, rows: OptionalLong,
-      cols: java.util.Map[NamedReference, ColumnStatistics] = java.util.Collections.emptyMap()
+      cols: JMap[NamedReference, ColumnStatistics] = Collections.emptyMap()
   ) extends Statistics {
     override def sizeInBytes(): OptionalLong = size
     override def numRows(): OptionalLong = rows
-    override def columnStats(): java.util.Map[NamedReference, ColumnStatistics] = cols
+    override def columnStats(): JMap[NamedReference, ColumnStatistics] = cols
   }
 
   private final case class ColStats(nc: OptionalLong, mn: Optional[Object], mx: Optional[Object]) extends ColumnStatistics {
@@ -118,7 +121,7 @@ object FixateStatistics {
     val colStats =
       if (options.getOrDefault("statistics_sidecar", "false").trim.toBoolean)
         buildColumnStats(readSchema, originalSchema, statuses, conf)
-      else java.util.Collections.emptyMap[NamedReference, ColumnStatistics]()
+      else Collections.emptyMap[NamedReference, ColumnStatistics]()
     Stats(OptionalLong.of(sizeBytes), rowsOpt, colStats)
   }
 
@@ -130,19 +133,19 @@ object FixateStatistics {
    */
   private def buildColumnStats(
       readSchema: StructType, originalSchema: StructType, statuses: Array[FileStatus], conf: Configuration
-  ): java.util.Map[NamedReference, ColumnStatistics] = {
+  ): JMap[NamedReference, ColumnStatistics] = {
     val loaded = statuses.map(st => FixateStatsSidecar.load(conf, st, originalSchema))
-    if (loaded.isEmpty || loaded.exists(_.isEmpty)) return java.util.Collections.emptyMap()
+    if (loaded.isEmpty || loaded.exists(_.isEmpty)) return Collections.emptyMap()
 
     // Accumulate per column name across files.
-    val acc = scala.collection.mutable.LinkedHashMap[String, (Long, Long, Option[String], Option[String])]()
+    val acc = LinkedHashMap[String, (Long, Long, Option[String], Option[String])]()
     for (fs <- loaded.flatten; c <- fs.cols) {
       val (cnt, nc, mn, mx) = acc.getOrElse(c.name, (0L, 0L, None, None))
       val typ = readSchema.fields.find(_.name == c.name).map(_.dataType).getOrElse(StringType)
       acc.put(c.name, (cnt + c.count, nc + c.nullCount, mergeMin(typ, mn, c.min), mergeMax(typ, mx, c.max)))
     }
 
-    val out = new java.util.HashMap[NamedReference, ColumnStatistics]()
+    val out = new JHashMap[NamedReference, ColumnStatistics]()
     for (f <- readSchema.fields; (cnt, nc, mn, mx) <- acc.get(f.name)) {
       val _ = cnt
       out.put(Expressions.column(f.name),
@@ -167,7 +170,7 @@ object FixateStatistics {
    *  otherwise (correct for fixed-width strings and ISO yyyy-MM-dd dates). */
   private def lessThan(dt: DataType, a: String, b: String): Boolean = dt match {
     case IntegerType | LongType | ShortType | ByteType | DoubleType | FloatType | _: DecimalType =>
-      try new java.math.BigDecimal(a.trim).compareTo(new java.math.BigDecimal(b.trim)) < 0
+      try new BigDecimal(a.trim).compareTo(new BigDecimal(b.trim)) < 0
       catch { case _: Exception => a < b }
     case _ => a < b
   }
@@ -179,13 +182,13 @@ object FixateStatistics {
     case Some(v) =>
       try {
         val boxed: Object = dt match {
-          case IntegerType    => Integer.valueOf(v.trim.toInt)
-          case LongType       => java.lang.Long.valueOf(v.trim.toLong)
-          case ShortType      => java.lang.Short.valueOf(v.trim.toShort)
-          case ByteType       => java.lang.Byte.valueOf(v.trim.toByte)
-          case DoubleType     => java.lang.Double.valueOf(v.trim.toDouble)
-          case FloatType      => java.lang.Float.valueOf(v.trim.toFloat)
-          case _: DecimalType => new java.math.BigDecimal(v.trim)
+          case IntegerType    => Int.box(v.trim.toInt)
+          case LongType       => Long.box(v.trim.toLong)
+          case ShortType      => Short.box(v.trim.toShort)
+          case ByteType       => Byte.box(v.trim.toByte)
+          case DoubleType     => Double.box(v.trim.toDouble)
+          case FloatType      => Float.box(v.trim.toFloat)
+          case _: DecimalType => new BigDecimal(v.trim)
           case StringType     => v
           case _              => return Optional.empty()
         }

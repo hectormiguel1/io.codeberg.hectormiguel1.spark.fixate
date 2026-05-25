@@ -7,7 +7,7 @@ import scala.io.Source
 
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileStatus, Path}
-import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.{Column, SparkSession}
 import org.apache.spark.sql.functions.{col, count, lit, max, min}
 import org.apache.spark.sql.types._
 
@@ -70,7 +70,7 @@ object FixateStatsSidecar {
     options.foreach { case (k, v) => reader = reader.option(k, v) }
     val df = reader.schema(schema).load(st.getPath.toString)
 
-    val exprs = ArrayBuffer[org.apache.spark.sql.Column](count(lit(1)).as("__cnt"))
+    val exprs = ArrayBuffer[Column](count(lit(1)).as("__cnt"))
     for (f <- schema.fields) {
       exprs += count(col(f.name)).as(s"c_${f.name}")
       exprs += min(col(f.name)).cast(StringType).as(s"mn_${f.name}")

@@ -11,6 +11,8 @@ import org.apache.spark.util.LongAccumulator
 import io.codeberg.hectormiguel.spark.fixate.metric._
 import io.codeberg.hectormiguel.spark.fixate.compiler.{FixateAggSpec, FixateFilterCompiler, FixatePredicateCompiler}
 
+import scala.collection.mutable.ArrayBuffer
+
 /**
  * Defines the logical scan for the pruned schema.
  *
@@ -119,7 +121,7 @@ class FixateScan(
    * ReadSchema — mirroring Spark's built-in DataSource V2 scans.
    */
   override def description(): String = {
-    val parts = scala.collection.mutable.ArrayBuffer.empty[String]
+    val parts = ArrayBuffer.empty[String]
     if (pushedPredicates.nonEmpty) {
       parts += s"PushedFilters: [${pushedPredicates.map(_.describe()).mkString(", ")}]"
     }

@@ -6,6 +6,7 @@ import java.util
 import scala.jdk.CollectionConverters._
 
 import org.apache.spark.sql.connector.read.colstats.ColumnStatistics
+import org.apache.spark.sql.connector.read.Statistics
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 
@@ -32,7 +33,7 @@ class StatsSidecarSpec extends FixateTestBase {
 
   private def conf = spark.sparkContext.hadoopConfiguration
 
-  private def colOf(stats: org.apache.spark.sql.connector.read.Statistics, name: String): ColumnStatistics =
+  private def colOf(stats: Statistics, name: String): ColumnStatistics =
     stats.columnStats().asScala.collectFirst { case (ref, cs) if ref.fieldNames()(0) == name => cs }.orNull
 
   test("sidecar generation + load surfaces per-column nullCount and min/max") {

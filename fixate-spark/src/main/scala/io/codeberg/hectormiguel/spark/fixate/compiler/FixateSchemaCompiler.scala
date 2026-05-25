@@ -2,6 +2,8 @@ package io.codeberg.hectormiguel.spark.fixate.compiler
 
 import java.lang.foreign.{Arena, MemorySegment, ValueLayout}
 import java.util.HashMap
+import java.util.{Map => JMap}
+import java.time.{Instant, ZoneId}
 import org.apache.spark.sql.types._
 import io.codeberg.hectormiguel.spark.fixate.config.FixateOptionHelper
 import io.codeberg.hectormiguel.spark.fixate.jni.{FixateFieldType, Layouts}
@@ -18,7 +20,7 @@ object FixateSchemaCompiler {
    *   1. If `format` contains an in-pattern OFFSET TOKEN (an `X`/`x` run, or a bare `Z`
    *      used as an offset literal, detected outside quoted `'...'` sections), the raw
    *      value carries the offset per row → return `format` UNCHANGED.
-   *   2. Else if `timezone` metadata is present → resolve via `java.time.ZoneId.of`. A
+   *   2. Else if `timezone` metadata is present → resolve via `ZoneId.of`. A
    *      FIXED-offset zone yields a constant offset appended as a `" TZ<seconds>"` suffix
    *      (the native side splits on the leading NUL we prepend below). A zone WITH DST
    *      transitions is rejected with a clear `IllegalArgumentException`.
@@ -37,7 +39,7 @@ object FixateSchemaCompiler {
       case None => format
       case Some(tz) =>
         val zoneId =
-          try java.time.ZoneId.of(tz)
+          try ZoneId.of(tz)
           catch {
             case e: Exception =>
               throw new IllegalArgumentException(
@@ -51,7 +53,7 @@ object FixateSchemaCompiler {
             s"for a fixed column offset. Use an offset token in the 'format' (e.g. 'XXX') so the per-row " +
             s"offset comes from the data, or specify a fixed offset like '+05:30' or 'UTC'.")
         }
-        val offsetSeconds = rules.getOffset(java.time.Instant.EPOCH).getTotalSeconds
+        val offsetSeconds = rules.getOffset(Instant.EPOCH).getTotalSeconds
         format + "\u0000TZ" + offsetSeconds
     }
   }
@@ -96,7 +98,7 @@ object FixateSchemaCompiler {
   def compileSchema(
       schema: StructType,
       originalSchema: StructType,
-      options: java.util.Map[String, String],
+      options: JMap[String, String],
       arena: Arena
   ): (MemorySegment, MemorySegment, MemorySegment) = {
     val blueprintSegment = compileDataType(schema, 0, 0, Some(originalSchema), Metadata.empty, options, arena)
@@ -135,7 +137,7 @@ object FixateSchemaCompiler {
       length: Int,
       parentSchema: Option[StructType],
       metadata: Metadata,
-      options: java.util.Map[String, String],
+      options: JMap[String, String],
       arena: Arena
   ): MemorySegment = {
     val fieldSeg = arena.allocate(Layouts.FieldDefinitionLayout)
@@ -302,7 +304,7 @@ object FixateSchemaCompiler {
   private def buildOriginalFieldsMap(
       st: StructType,
       parentSchema: Option[StructType],
-      options: java.util.Map[String, String]
+      options: JMap[String, String]
   ): HashMap[String, (Int, Int)] = {
     val map = new HashMap[String, (Int, Int)]()
     val refSchema = parentSchema.getOrElse(st)
@@ -335,7 +337,7 @@ object FixateSchemaCompiler {
     map
   }
 
-  private def validateChildField(child: StructField, childLength: Int, options: java.util.Map[String, String]): Unit = {
+  private def validateChildField(child: StructField, childLength: Int, options: JMap[String, String]): Unit = {
     val corruptColName = FixateOptionHelper.getOption(options, "column_name_of_corrupt_record", "columnnameofcorruptrecord", "_corrupt_record")
     if (child.name != corruptColName &&
         !child.dataType.isInstanceOf[StructType] &&
@@ -354,7 +356,7 @@ object FixateSchemaCompiler {
       length: Int,
       st: StructType,
       parentSchema: Option[StructType],
-      options: java.util.Map[String, String],
+      options: JMap[String, String],
       arena: Arena
   ): Unit = {
     fieldSeg.set(ValueLayout.JAVA_BYTE, 0, FixateFieldType.Struct)
@@ -392,7 +394,7 @@ object FixateSchemaCompiler {
       length: Int,
       at: ArrayType,
       metadata: Metadata,
-      options: java.util.Map[String, String],
+      options: JMap[String, String],
       arena: Arena
   ): Unit = {
     fieldSeg.set(ValueLayout.JAVA_BYTE, 0, FixateFieldType.Array)

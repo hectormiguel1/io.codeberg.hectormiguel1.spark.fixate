@@ -1,6 +1,7 @@
 package io.codeberg.hectormiguel.spark.fixate.metric
 
 import java.lang.foreign.{MemorySegment, ValueLayout}
+import java.nio.charset.StandardCharsets
 import org.apache.spark.sql.types.StructType
 import org.slf4j.LoggerFactory
 import io.codeberg.hectormiguel.spark.fixate.jni.NativeLibLoader
@@ -68,7 +69,7 @@ class FixateTelemetryLogger(
     MemorySegment.copy(seg, ValueLayout.JAVA_BYTE, offset, bytes, 0, max)
     val nul = bytes.indexOf(0.toByte)
     val end = if (nul < 0) max else nul
-    new String(bytes, 0, end, java.nio.charset.StandardCharsets.UTF_8)
+    new String(bytes, 0, end, StandardCharsets.UTF_8)
   }
 
   /**

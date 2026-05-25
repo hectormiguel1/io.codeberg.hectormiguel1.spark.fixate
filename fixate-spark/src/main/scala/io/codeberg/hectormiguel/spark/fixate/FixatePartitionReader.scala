@@ -1,12 +1,13 @@
 package io.codeberg.hectormiguel.spark.fixate
 
 import java.lang.{Byte => JByte, Integer => JInteger, Long => JLong}
-import java.lang.foreign.{Arena, MemorySegment, ValueLayout}
+import java.lang.foreign.{Arena, MemoryLayout, MemorySegment, ValueLayout}
 import java.lang.invoke.VarHandle
 import java.util
 import org.apache.spark.SparkException
 import org.apache.spark.TaskContext
-import org.apache.spark.util.SerializableConfiguration
+import org.apache.spark.util.{SerializableConfiguration, LongAccumulator}
+import org.apache.spark.SparkEnv
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.UnsafeRow
 import org.apache.spark.sql.connector.read._
@@ -33,8 +34,8 @@ case class FixateReaderContext(
     serializableConf: SerializableConfiguration,
     limit: Int,
     program: FixatePredicateCompiler.PredicateProgram,
-    aggSpec: Option[io.codeberg.hectormiguel.spark.fixate.compiler.FixateAggSpec] = None,
-    uncompressedAcc: org.apache.spark.util.LongAccumulator = null,
+    aggSpec: Option[FixateAggSpec] = None,
+    uncompressedAcc: LongAccumulator = null,
     sampleFraction: Double = 0.0,
     sampleSeed: Long = 0L,
     partitionShortCircuit: Boolean = false
@@ -53,8 +54,8 @@ class FixatePartitionReader(
 
   private val arena: Arena = Arena.ofShared()
   private var engineHandle: MemorySegment = MemorySegment.NULL
-  private val writePtrHandle: VarHandle = Layouts.RingBuffer1HeaderLayout.varHandle(java.lang.foreign.MemoryLayout.PathElement.groupElement("write_ptr"))
-  private val readPtrHandle: VarHandle = Layouts.RingBuffer1HeaderLayout.varHandle(java.lang.foreign.MemoryLayout.PathElement.groupElement("read_ptr"))
+  private val writePtrHandle: VarHandle = Layouts.RingBuffer1HeaderLayout.varHandle(MemoryLayout.PathElement.groupElement("write_ptr"))
+  private val readPtrHandle: VarHandle = Layouts.RingBuffer1HeaderLayout.varHandle(MemoryLayout.PathElement.groupElement("read_ptr"))
   private var currentInternalRow: InternalRow = _
   
   private var rb1Addr: MemorySegment = MemorySegment.NULL
@@ -235,7 +236,7 @@ class FixatePartitionReader(
    */
   private def checkMemoryLimit(requiredMemorySize: Long): Unit = {
     val executorMemory = {
-      val sparkMem = Option(org.apache.spark.SparkEnv.get)
+      val sparkMem = Option(SparkEnv.get)
         .flatMap(env => scala.util.Try(env.conf.getSizeAsBytes("spark.executor.memory")).toOption)
         .getOrElse(0L)
       if (sparkMem > 0) sparkMem else Runtime.getRuntime.maxMemory()
@@ -328,14 +329,14 @@ class FixatePartitionReader(
     // ~(1-fraction) of rows it discards. 0 / out-of-range ⇒ no sampling.
     if (sampleFraction > 0.0 && sampleFraction < 1.0) {
       NativeLibLoader.fixate_set_sample.invoke(
-        engineHandle, java.lang.Double.valueOf(sampleFraction), JLong.valueOf(sampleSeed))
+        engineHandle, Double.box(sampleFraction), JLong.valueOf(sampleSeed))
     }
 
     // Partition short-circuit (Proposal 04): every pushed predicate is on a constant-per-file
     // column, so the engine can abort a non-matching file after its first record.
     if (partitionShortCircuit) {
       NativeLibLoader.fixate_set_partition_short_circuit.invoke(
-        engineHandle, java.lang.Boolean.valueOf(true))
+        engineHandle, Boolean.box(true))
     }
 
     setupRingBuffer1(NativeLibLoader.fixate_get_raw_buffer_address.invoke(engineHandle).asInstanceOf[MemorySegment])
