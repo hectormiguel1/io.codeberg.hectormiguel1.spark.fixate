@@ -9,11 +9,14 @@ import "../decimal"
 // Helper to write all nested fields within a structure using flat schedule.
 write_nested_struct_flat :: proc(
     eng: ^engine.EngineInstance,
-    record: []u8,
     inst: ^bp.ParseInstruction,
     parent_writer: ^UnsafeRowWriter,
-    instructions: []bp.ParseInstruction,
 ) -> bool {
+    // record / instructions are read via eng (eng.cur_record, set once per record in
+    // parse_normal_fields, and eng.schedule.instructions) instead of being passed by value,
+    // mirroring the scalar parse_field_flat path. This removes the per-call 16-byte slice
+    // spill the nested profile charged ~75% of parse_normal_record's self-time to.
+    instructions := eng.schedule.instructions
     offset := parent_writer.current_var_offset
     nested_buf := parent_writer.buffer[offset:]
     nested_writer: UnsafeRowWriter
@@ -45,11 +48,14 @@ write_nested_struct_flat :: proc(
 // Date / Timestamp are unbounded), inlined per case so output is byte-identical.
 parse_array_element_flat :: #force_inline proc(
     eng: ^engine.EngineInstance,
-    record: []u8,
     inst: ^bp.ParseInstruction,
     array_writer: ^UnsafeArrayWriter,
-    instructions: []bp.ParseInstruction,
 ) -> bool {
+    // record / instructions read via eng (same values as the by-value args they replace),
+    // eliminating the per-element 16-byte slice respill (vmovups %xmm0,(%rsp)) the profile
+    // charged >50% of write_nested_array_flat's self-time to. instructions is only needed on
+    // the cold arms, where parse_array_element_flat_cold reads it from eng itself.
+    record := eng.cur_record
     start := int(inst.src_offset)
     length := int(inst.src_length)
     if start + length > len(record) {
@@ -109,7 +115,7 @@ parse_array_element_flat :: #force_inline proc(
         }
     case .Date:
         if .HasFormat in inst.flags {
-            return parse_array_element_flat_cold(eng, record, inst, array_writer, instructions, trimmed)
+            return parse_array_element_flat_cold(eng, inst, array_writer, trimmed)
         }
         val, parse_ok := parse_long_inline(eng, trimmed)
         if !parse_ok || val < -2147483648 || val > 2147483647 do return false
@@ -120,7 +126,7 @@ parse_array_element_flat :: #force_inline proc(
         }
     case .Timestamp:
         if .HasFormat in inst.flags {
-            return parse_array_element_flat_cold(eng, record, inst, array_writer, instructions, trimmed)
+            return parse_array_element_flat_cold(eng, inst, array_writer, trimmed)
         }
         val, parse_ok := parse_long_inline(eng, trimmed)
         if !parse_ok do return false
@@ -131,7 +137,7 @@ parse_array_element_flat :: #force_inline proc(
         }
     case:
         // Double/Float, Decimal, Struct, Array — all out-of-line.
-        return parse_array_element_flat_cold(eng, record, inst, array_writer, instructions, trimmed)
+        return parse_array_element_flat_cold(eng, inst, array_writer, trimmed)
     }
     return true
 }
@@ -145,10 +151,8 @@ parse_array_element_flat :: #force_inline proc(
 @(private="file")
 parse_array_element_flat_cold :: #force_no_inline proc(
     eng: ^engine.EngineInstance,
-    record: []u8,
     inst: ^bp.ParseInstruction,
     array_writer: ^UnsafeArrayWriter,
-    instructions: []bp.ParseInstruction,
     trimmed: []u8,
 ) -> bool {
     #partial switch inst.type_code {
@@ -193,7 +197,7 @@ parse_array_element_flat_cold :: #force_no_inline proc(
             }
         }
     case .Struct:
-        if !write_array_struct_element_flat(eng, record, inst, array_writer, instructions) do return false
+        if !write_array_struct_element_flat(eng, inst, array_writer) do return false
     case .Array:
         return false
     }
@@ -203,11 +207,12 @@ parse_array_element_flat_cold :: #force_no_inline proc(
 // Parses and writes structural elements inside arrays using flat schedule.
 write_array_struct_element_flat :: proc(
     eng: ^engine.EngineInstance,
-    record: []u8,
     inst: ^bp.ParseInstruction,
     array_writer: ^UnsafeArrayWriter,
-    instructions: []bp.ParseInstruction,
 ) -> bool {
+    // instructions read via eng (eng.schedule.instructions) instead of by value, matching the
+    // other nested writers; eng.cur_record is the record the child parsers read.
+    instructions := eng.schedule.instructions
     offset := array_writer.current_var_offset
     nested_buf := array_writer.buffer[offset:]
     nested_writer: UnsafeRowWriter
@@ -230,11 +235,13 @@ write_array_struct_element_flat :: proc(
 // Helper to write all nested arrays using flat schedule.
 write_nested_array_flat :: proc(
     eng: ^engine.EngineInstance,
-    record: []u8,
     inst: ^bp.ParseInstruction,
     parent_writer: ^UnsafeRowWriter,
-    instructions: []bp.ParseInstruction,
 ) -> bool {
+    // instructions read via eng (eng.schedule.instructions) instead of by value; the element
+    // parser reads eng.cur_record itself. Removing the loop-invariant 16-byte slice args kills
+    // the per-element vmovups %xmm0,(%rsp) respill that dominated this function's self-time.
+    instructions := eng.schedule.instructions
     offset := parent_writer.current_var_offset
     array_buf := parent_writer.buffer[offset:]
     num_elements := inst.array_count
@@ -253,7 +260,7 @@ write_nested_array_flat :: proc(
     
     for i in 0..<num_elements {
         child_inst := &instructions[inst.nested_start + i]
-        if !parse_array_element_flat(eng, record, child_inst, &array_writer, instructions) {
+        if !parse_array_element_flat(eng, child_inst, &array_writer) {
             return false
         }
     }
@@ -409,9 +416,9 @@ parse_field_flat :: #force_inline proc(
             }
         }
     case .Struct:
-        if !write_nested_struct_flat(eng, record, inst, writer, eng.schedule.instructions) do return false
+        if !write_nested_struct_flat(eng, inst, writer) do return false
     case .Array:
-        if !write_nested_array_flat(eng, record, inst, writer, eng.schedule.instructions) do return false
+        if !write_nested_array_flat(eng, inst, writer) do return false
     }
     return true
 }
