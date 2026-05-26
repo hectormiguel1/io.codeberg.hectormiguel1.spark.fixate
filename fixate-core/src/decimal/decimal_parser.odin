@@ -601,18 +601,42 @@ parse_decimal_fast :: proc(s: []u8, precision, scale: int, rounding_mode: int) -
 // Allocator behavior:
 //   This procedure does not allocate dynamic memory.
 i128_to_biginteger_bytes :: proc(val: i128, buf: []u8) -> (byte_count: int) {
-    temp := val
     byte_buf: [16]u8
-    #unroll for i in 0..<16 {
-        byte_buf[15 - i] = u8(temp & 0xFF)
-        temp >>= 8
+    uval := transmute(u128)val
+    hi := u64(uval >> 64)
+    lo := u64(uval)
+    when ODIN_ENDIAN == .Little {
+        // Materialize the big-endian two's-complement bytes via two byte-swaps of the u64
+        // halves (hi -> byte_buf[0:8], lo -> byte_buf[8:16]). Bit-identical to the prior
+        // byte_buf[15-i]=u8(temp); temp>>=8 shift loop, but 2 BSWAP + 2 stores instead of 16
+        // dependent shift/mask/store steps. byte_swap is a portable Odin builtin (REV on arm64).
+        (transmute(^u64)&byte_buf[0])^ = intrinsics.byte_swap(hi)
+        (transmute(^u64)&byte_buf[8])^ = intrinsics.byte_swap(lo)
+    } else {
+        temp := val
+        #unroll for i in 0..<16 {
+            byte_buf[15 - i] = u8(temp & 0xFF)
+            temp >>= 8
+        }
     }
     
     sign_byte := u8(val < 0 ? 0xFF : 0x00)
+    // start_idx = number of leading bytes equal to the sign byte (the minimal big-endian
+    // two's-complement form trims them). XOR each u64 half with the sign extension so leading
+    // sign bytes become zero, then one count_leading_zeros per half locates the first byte that
+    // differs from the sign byte — replacing the up-to-16-iteration per-byte scan. Operates on
+    // the value (endianness-independent); both halves all-sign-bytes => 16, preserving the
+    // EDGE-007 (val 0 / -1) branch below. The msb sign-extension fixup below still applies.
+    sign_word := val < 0 ? ~u64(0) : u64(0)
+    diff_hi := hi ~ sign_word
+    diff_lo := lo ~ sign_word
     start_idx := 0
-    for start_idx < 16 {
-        if byte_buf[start_idx] != sign_byte do break
-        start_idx += 1
+    if diff_hi != 0 {
+        start_idx = int(intrinsics.count_leading_zeros(diff_hi)) / 8
+    } else if diff_lo != 0 {
+        start_idx = 8 + int(intrinsics.count_leading_zeros(diff_lo)) / 8
+    } else {
+        start_idx = 16
     }
     
     if start_idx == 16 {

@@ -1,12 +1,13 @@
 package io.codeberg.hectormiguel.spark.fixate
 
 import java.lang.{Byte => JByte, Integer => JInteger, Long => JLong}
-import java.lang.foreign.{Arena, MemorySegment, ValueLayout}
+import java.lang.foreign.{Arena, MemoryLayout, MemorySegment, ValueLayout}
 import java.lang.invoke.VarHandle
 import java.util
 import org.apache.spark.SparkException
 import org.apache.spark.TaskContext
-import org.apache.spark.util.SerializableConfiguration
+import org.apache.spark.util.{SerializableConfiguration, LongAccumulator}
+import org.apache.spark.SparkEnv
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.UnsafeRow
 import org.apache.spark.sql.connector.read._
@@ -32,9 +33,12 @@ case class FixateReaderContext(
     options: util.Map[String, String],
     serializableConf: SerializableConfiguration,
     limit: Int,
-    pushedFilters: Array[sources.Filter],
-    aggSpec: Option[io.codeberg.hectormiguel.spark.fixate.compiler.FixateAggSpec] = None,
-    uncompressedAcc: org.apache.spark.util.LongAccumulator = null
+    program: FixatePredicateCompiler.PredicateProgram,
+    aggSpec: Option[FixateAggSpec] = None,
+    uncompressedAcc: LongAccumulator = null,
+    sampleFraction: Double = 0.0,
+    sampleSeed: Long = 0L,
+    partitionShortCircuit: Boolean = false
 )
 
 /**
@@ -50,8 +54,8 @@ class FixatePartitionReader(
 
   private val arena: Arena = Arena.ofShared()
   private var engineHandle: MemorySegment = MemorySegment.NULL
-  private val writePtrHandle: VarHandle = Layouts.RingBuffer1HeaderLayout.varHandle(java.lang.foreign.MemoryLayout.PathElement.groupElement("write_ptr"))
-  private val readPtrHandle: VarHandle = Layouts.RingBuffer1HeaderLayout.varHandle(java.lang.foreign.MemoryLayout.PathElement.groupElement("read_ptr"))
+  private val writePtrHandle: VarHandle = Layouts.RingBuffer1HeaderLayout.varHandle(MemoryLayout.PathElement.groupElement("write_ptr"))
+  private val readPtrHandle: VarHandle = Layouts.RingBuffer1HeaderLayout.varHandle(MemoryLayout.PathElement.groupElement("read_ptr"))
   private var currentInternalRow: InternalRow = _
   
   private var rb1Addr: MemorySegment = MemorySegment.NULL
@@ -208,13 +212,31 @@ class FixatePartitionReader(
   }
 
   /**
+   * Marshals the V2 predicate-tree nodes into an off-heap FilterNode[] segment for
+   * fixate_set_predicate_nodes. Each node is 12 bytes: kind(u8) + pad(3) + child_a(i32) +
+   * child_b(i32). The root is the last node (post-order materialization).
+   */
+  private def allocateNodesSegment(nodes: Array[FixatePredicateCompiler.CompiledNode], arena: Arena): MemorySegment = {
+    val nodeSize = Layouts.FilterNodeLayout.byteSize()
+    val seg = arena.allocate(nodeSize * nodes.length, 4)
+    for (i <- nodes.indices) {
+      val n = nodes(i)
+      val off = i * nodeSize
+      seg.set(ValueLayout.JAVA_BYTE, off + 0, n.kind)
+      seg.set(ValueLayout.JAVA_INT, off + 4, n.childA)
+      seg.set(ValueLayout.JAVA_INT, off + 8, n.childB)
+    }
+    seg
+  }
+
+  /**
    * Validates that the requested native parser memory footprint fits inside JVM limits.
    *
    * @param requiredMemorySize The estimated native memory requirement in bytes.
    */
   private def checkMemoryLimit(requiredMemorySize: Long): Unit = {
     val executorMemory = {
-      val sparkMem = Option(org.apache.spark.SparkEnv.get)
+      val sparkMem = Option(SparkEnv.get)
         .flatMap(env => scala.util.Try(env.conf.getSizeAsBytes("spark.executor.memory")).toOption)
         .getOrElse(0L)
       if (sparkMem > 0) sparkMem else Runtime.getRuntime.maxMemory()
@@ -279,21 +301,44 @@ class FixatePartitionReader(
    * Initializes the native parser engine downcall setup.
    */
   private def initializeNativeEngine(): Unit = {
-    // Compile filters against the ORIGINAL schema (not the pruned one) so a filter on a
-    // column excluded from the projection still resolves its byte offset/length.
-    val pushedFiltersList = FixateFilterCompiler.compileFilters(pushedFilters, originalSchema, options)
-    val filtersSegment = allocateFiltersSegment(pushedFiltersList, arena)
-    val reqMem = getRequiredMemory(pushedFiltersList.length, filtersSegment)
-    
+    // The leaf comparisons were already compiled (against the ORIGINAL schema's byte offsets) by
+    // FixatePredicateCompiler in FixateScan, so a filter on a pruned column still resolves; the
+    // reader only marshals them. The parallel node tree (program.nodes) composes them with
+    // AND/OR/NOT and is installed post-init via fixate_set_predicate_nodes.
+    val leaves = program.leaves
+    val filtersSegment = allocateFiltersSegment(leaves, arena)
+    val reqMem = getRequiredMemory(leaves.length, filtersSegment)
+
     checkMemoryLimit(reqMem)
-    
+
     val nativeArenaSegment = arena.allocate(reqMem, 64)
-    engineHandle = callFixateInitialize(pushedFiltersList.length, filtersSegment, nativeArenaSegment, reqMem)
-    
+    engineHandle = callFixateInitialize(leaves.length, filtersSegment, nativeArenaSegment, reqMem)
+
     if (engineHandle == null || engineHandle.address() == 0) {
       throw new RuntimeException("Failed to initialize native Fixate engine instance")
     }
-    
+
+    // Install the V2 predicate tree (OR/AND/NOT). Empty ⇒ engine ANDs the leaves (flat parity).
+    if (program.nodes.nonEmpty) {
+      val nodesSegment = allocateNodesSegment(program.nodes, arena)
+      NativeLibLoader.fixate_set_predicate_nodes.invoke(
+        engineHandle, JInteger.valueOf(program.nodes.length), nodesSegment)
+    }
+
+    // Install pushed TABLESAMPLE (Proposal 01): the engine skips the field parse for the
+    // ~(1-fraction) of rows it discards. 0 / out-of-range ⇒ no sampling.
+    if (sampleFraction > 0.0 && sampleFraction < 1.0) {
+      NativeLibLoader.fixate_set_sample.invoke(
+        engineHandle, Double.box(sampleFraction), JLong.valueOf(sampleSeed))
+    }
+
+    // Partition short-circuit (Proposal 04): every pushed predicate is on a constant-per-file
+    // column, so the engine can abort a non-matching file after its first record.
+    if (partitionShortCircuit) {
+      NativeLibLoader.fixate_set_partition_short_circuit.invoke(
+        engineHandle, Boolean.box(true))
+    }
+
     setupRingBuffer1(NativeLibLoader.fixate_get_raw_buffer_address.invoke(engineHandle).asInstanceOf[MemorySegment])
     rowPtrsSegment = arena.allocate(ValueLayout.JAVA_LONG.byteSize() * maxBatch, 8)
     rowSizesSegment = arena.allocate(ValueLayout.JAVA_INT.byteSize() * maxBatch, 4)

@@ -2,6 +2,7 @@ package io.codeberg.hectormiguel.spark.fixate.jni
 
 import java.lang.foreign.{Arena, MemorySegment, ValueLayout}
 import java.lang.{Integer => JInteger, Long => JLong}
+import java.util.{HashMap => JHashMap, Map => JMap}
 
 import org.apache.spark.sql.types._
 import org.slf4j.LoggerFactory
@@ -71,7 +72,7 @@ object FixateMemoryEstimator {
       avgCompressionRatio: Double = 0.20,
       targetGcPauseMs: Int = 50,
       throughputRowsPerSec: Int = 150000,
-      options: java.util.Map[String, String] = new java.util.HashMap[String, String]()
+      options: JMap[String, String] = new JHashMap[String, String]()
   ): Recommendation = {
     val maxRowSize = calculateMaxRowSize(schema)
     val recommendedSlots = recommendSlots(throughputRowsPerSec, targetGcPauseMs)
@@ -113,7 +114,7 @@ object FixateMemoryEstimator {
    */
   def nativeRequiredMemory(
       schema: StructType,
-      options: java.util.Map[String, String],
+      options: JMap[String, String],
       rb1Size: Long
   ): Option[Long] = {
     var arena: Arena = null
@@ -148,7 +149,7 @@ object FixateMemoryEstimator {
    */
   private def sizingConfigSegment(
       schema: StructType,
-      options: java.util.Map[String, String],
+      options: JMap[String, String],
       arena: Arena
   ): MemorySegment = {
     val seg = arena.allocate(Layouts.EngineConfigLayout)
@@ -220,7 +221,7 @@ object FixateMemoryEstimator {
       avgCompressionRatio: Double = 0.20,
       targetGcPauseMs: Int = 50,
       throughputRowsPerSec: Int = 150000,
-      options: java.util.Map[String, String] = new java.util.HashMap[String, String]()
+      options: JMap[String, String] = new JHashMap[String, String]()
   ): Unit = {
     val rec = estimate(schema, avgUncompressedRecordLength, avgCompressionRatio, targetGcPauseMs, throughputRowsPerSec, options)
     println("==================================================")

@@ -79,8 +79,22 @@ fixate_get_required_memory_size :: proc "c" (
     total_size += decode_buf_size + 64 // local_buf (decode output buffer)
     total_size += 128 * 1024
     if filter_count > 0 {
-        total_size += int(filter_count) * size_of(bp.FilterDefinition) + 16384
+        total_size += int(filter_count) * size_of(bp.FilterDefinition) + 64
+        // R2: each filter's comparison value (the In value-set blob, a string comparand, a
+        // StringStartsWith prefix, or a Decimal literal) is deep-copied into the arena at
+        // init_filters. A flat 16 KiB slack under-counts a large In / runtime-DPP key set and
+        // would over-run the caller arena, so sum the ACTUAL per-filter val_str_len here.
+        if filters != nil {
+            fs := ([^]bp.FilterDefinition)(filters)
+            for i in 0..<filter_count {
+                total_size += int(fs[i].val_str_len) + 16
+            }
+        }
+        total_size += 4096 // small fixed slack
     }
+    // V2 predicate tree: reserve the bounded node array (set post-init via
+    // fixate_set_predicate_nodes, copied into the arena). MAX_PREDICATE_NODES caps it.
+    total_size += eng.MAX_PREDICATE_NODES * size_of(bp.FilterNode) + 64
     total_size += int(blueprint.field_count) * size_of(u64) + 64
     // zlib-ng inflate state + 32KB window now allocate from the arena (custom zalloc).
     total_size += 256 * 1024
@@ -825,4 +839,59 @@ fixate_set_aggregates :: proc "c" (engine_ptr: rawptr, agg_count: i32, agg_defs:
     engine_inst.agg_count = i32(n)
     engine_inst.agg_mode = true
     engine_inst.agg_emitted = false
+}
+
+// C-ABI boundary (@(export) proc "c"). Installs the V2 predicate TREE (AND/OR/NOT over the leaf
+// filters passed to fixate_initialize) on an already-initialized engine. Must be called AFTER
+// fixate_initialize and BEFORE the first fixate_next_rows. node_count == 0 is a no-op — the
+// engine keeps flat-AND over the leaves (pure-conjunction parity). nodes points to an array of
+// node_count FilterNode (12 bytes each); the root is the LAST node. The nodes are copied into
+// the engine arena (reserved by MAX_PREDICATE_NODES in fixate_get_required_memory_size), so no
+// hot-path allocation occurs during parsing.
+@(export)
+fixate_set_predicate_nodes :: proc "c" (engine_ptr: rawptr, node_count: i32, nodes: rawptr) {
+    context = runtime.default_context()
+    engine_inst := transmute(^eng.EngineInstance)engine_ptr
+    if engine_inst == nil || node_count <= 0 || nodes == nil do return
+    // Allocate from the engine arena (the reserve covers up to MAX_PREDICATE_NODES nodes).
+    context.allocator = engine_inst.allocator
+
+    n := int(node_count)
+    if n > eng.MAX_PREDICATE_NODES do n = eng.MAX_PREDICATE_NODES
+    engine_inst.nodes = make([]bp.FilterNode, n, engine_inst.allocator)
+    mem.copy(raw_data(engine_inst.nodes), nodes, n * size_of(bp.FilterNode))
+    engine_inst.node_count = i32(n)
+}
+
+// C-ABI boundary (@(export) proc "c"). Configures pushed-down TABLESAMPLE (Proposal 01) on an
+// already-initialized engine: an approximate, deterministic, seed-respecting Bernoulli sample
+// where a non-selected data row skips the field parse. rate is the keep fraction; values <= 0 or
+// >= 1 disable sampling (no-op / keep-all). Must be called before the first fixate_next_rows.
+@(export)
+fixate_set_sample :: proc "c" (engine_ptr: rawptr, rate: f64, seed: i64) {
+    context = runtime.default_context()
+    engine_inst := transmute(^eng.EngineInstance)engine_ptr
+    if engine_inst == nil do return
+    if rate <= 0.0 || rate >= 1.0 {
+        engine_inst.sample_active = false
+        return
+    }
+    engine_inst.sample_active = true
+    engine_inst.sample_seed = u64(seed)
+    // Keep a row when splitmix64(seed+ordinal) < threshold; threshold = rate * 2^64.
+    engine_inst.sample_threshold = u64(rate * 18446744073709551616.0)
+    engine_inst.sample_ordinal = 0
+}
+
+// C-ABI boundary (@(export) proc "c"). Enables partition short-circuit (Proposal 04): the caller
+// asserts every pushed filter is on columns constant per file, so the engine decides the whole
+// file from its first data record (aborting non-matching files without parsing them). Opt-in;
+// the Scala side enables it only when all pushed predicates reference the declared partition set.
+@(export)
+fixate_set_partition_short_circuit :: proc "c" (engine_ptr: rawptr, enabled: bool) {
+    context = runtime.default_context()
+    engine_inst := transmute(^eng.EngineInstance)engine_ptr
+    if engine_inst != nil {
+        engine_inst.partition_short_circuit = enabled
+    }
 }

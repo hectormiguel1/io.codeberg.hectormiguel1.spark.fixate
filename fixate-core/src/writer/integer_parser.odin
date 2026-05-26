@@ -69,6 +69,21 @@ parse_f64_fast :: proc(s: []u8) -> (val: f64, ok: bool) {
                 if seen_dot do scale += 8
                 i += 8
             }
+            // 4-wide SWAR residual for the common 4-7 digit run the 8-wide loop leaves (mirrors
+            // parse_long_fast's 4-fold). MANDATORY 32-bit dot guard: parse_long_fast's 4-fold has
+            // none, but a 4-byte run straddling '.' must NOT fold as an integer. mantissa*10^4 +
+            // parse_4 is bit-identical to four chained mantissa*10+d.
+            if i + 4 <= n {
+                chunk := intrinsics.unaligned_load((^u32)(&s[i]))
+                dot_x := chunk ~ 0x2E2E2E2E
+                has_dot := ((dot_x - 0x01010101) & ~dot_x & 0x80808080) != 0
+                if !has_dot && swar_all_digits_4(chunk) {
+                    mantissa = mantissa * 10_000 + u64(parse_4_digits_swar(chunk))
+                    digits += 4
+                    if seen_dot do scale += 4
+                    i += 4
+                }
+            }
         }
         for i < n {
             c := s[i]
@@ -96,6 +111,19 @@ parse_f64_fast :: proc(s: []u8) -> (val: f64, ok: bool) {
                         digits += 8
                         scale += 8
                         i += 8
+                    }
+                    // 4-wide SWAR residual for the fractional run (scale advances with digits).
+                    // Same mandatory dot guard so a second '.' (malformed) is not folded.
+                    if i + 4 <= n {
+                        chunk := intrinsics.unaligned_load((^u32)(&s[i]))
+                        dot_x := chunk ~ 0x2E2E2E2E
+                        has_dot := ((dot_x - 0x01010101) & ~dot_x & 0x80808080) != 0
+                        if !has_dot && swar_all_digits_4(chunk) {
+                            mantissa = mantissa * 10_000 + u64(parse_4_digits_swar(chunk))
+                            digits += 4
+                            scale += 4
+                            i += 4
+                        }
                     }
                 }
             } else {

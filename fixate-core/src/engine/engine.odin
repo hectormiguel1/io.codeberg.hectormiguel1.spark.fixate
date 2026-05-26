@@ -104,6 +104,11 @@ FixateAggDef :: struct #packed {
 // in EngineInstance (part of the single arena allocation) — no post-init allocation.
 MAX_AGGS :: 64
 
+// MAX_PREDICATE_NODES bounds the V2 predicate-tree node array so it fits the arena reserve
+// computed in fixate_get_required_memory_size. The Scala compiler declines larger trees (Spark
+// evaluates them post-scan), so this is a safety clamp, not a hard query limit.
+MAX_PREDICATE_NODES :: 1024
+
 // AggState holds the running accumulator for a single aggregate definition.
 AggState :: struct {
     // Integer accumulator for integral types (Byte/Short/Int/Long/Date/Timestamp)
@@ -247,6 +252,26 @@ EngineInstance :: struct {
     emitted_count:      i32,
     filter_count:       i32,
     filters:            []bp.FilterDefinition,
+    // Optional predicate TREE composing filters[] with AND/OR/NOT (V2 Predicate pushdown).
+    // When node_count == 0 the engine ANDs all filters[] (legacy / pure-conjunction parity);
+    // otherwise it evaluates the tree from the root at nodes[node_count-1]. Populated post-init
+    // by fixate_set_predicate_nodes (copied into the arena, no hot-path allocation).
+    node_count:         i32,
+    nodes:              []bp.FilterNode,
+    // Pushed TABLESAMPLE (Proposal 01). Approximate, deterministic, seed-respecting Bernoulli:
+    // a non-selected data row SKIPS the field parse (the expensive part) entirely. sample_active
+    // is set only for a fraction in (0,1); a row is kept when splitmix64(seed+ordinal) <
+    // sample_threshold. Set post-init via fixate_set_sample.
+    sample_active:      bool,
+    sample_seed:        u64,
+    sample_threshold:   u64,
+    sample_ordinal:     u64,
+    // Partition short-circuit (Proposal 04): the user declared a column constant per file, and
+    // every pushed predicate is on that column. The first data record's partition value decides
+    // the whole file — if it fails the pushed filters, the engine aborts the file (skips parsing
+    // the rest) instead of evaluating every row. partition_checked guards the once-per-file probe.
+    partition_short_circuit: bool,
+    partition_checked:       bool,
     dispatch:           Dispatch,
     schedule:           bp.ParseSchedule,
     // The record currently being parsed. Set once per record in parse_normal_fields so the

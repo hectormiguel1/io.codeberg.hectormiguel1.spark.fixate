@@ -67,11 +67,11 @@ days_from_civil :: proc(y, m, d: i32) -> i32 {
 @(private)
 micros_from_civil_hms :: proc(y, m, d, h, min, s, micros_frac: i32) -> i64 {
     days := i64(days_from_civil(y, m, d))
-    return days * 86400_000_000 +
-           i64(h)           * 3600_000_000 +
-           i64(min)         *   60_000_000 +
-           i64(s)           *    1_000_000 +
-           i64(micros_frac)
+    // h/min/s are pre-validated (<=23/59/59) before this call, so the seconds-of-day fits
+    // i32 (max 86399 < 2^31). Computing it in i32 and doing ONE i64 multiply folds the three
+    // i64 imuls (h*3600e6 + min*60e6 + s*1e6) into one — a pure integer identity (distributive).
+    sec_of_day := h * 3600 + min * 60 + s
+    return days * 86400_000_000 + i64(sec_of_day) * 1_000_000 + i64(micros_frac)
 }
 
 // ---- low-level digit helpers -----------------------------------------------

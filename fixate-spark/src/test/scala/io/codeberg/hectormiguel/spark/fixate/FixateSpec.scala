@@ -997,7 +997,11 @@ class FixateSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
     val plan = df.queryExecution.explainString(org.apache.spark.sql.execution.ExplainMode.fromString("simple"))
     info(plan)
     plan should include ("PushedAggregation")           // aggregate pushed
-    plan should include ("EqualTo(grp")                  // filter pushed alongside it
+    // V2 predicate pushdown renders the pushed filter as `grp = 'AAA'` (not `EqualTo(grp,...)`).
+    // In aggregate mode the read schema is the partial-aggregate column only, so `grp` appears in
+    // the plan solely via the pushed filter — proving it pushed alongside the aggregate.
+    plan should include ("PushedFilters")
+    plan should include ("grp")
     // Sum of v over only the AAA rows = 10 + 30 = 40 (NOT 60); proves the filter was
     // applied natively before aggregation.
     df.collect()(0).getLong(0) shouldBe 40L

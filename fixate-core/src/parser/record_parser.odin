@@ -215,12 +215,70 @@ check_string_filter :: proc(trimmed: []u8, filter: ^bp.FilterDefinition) -> bool
 //
 // Allocator behavior:
 //   This procedure does not allocate dynamic memory.
+// sample_hash is splitmix64 — a fast, well-distributed integer finalizer. Mixing
+// (seed + per-row ordinal) gives a deterministic, seed-respecting pseudo-random value per row
+// for the Bernoulli TABLESAMPLE decision (kept when the value < sample_threshold). No allocation.
+sample_hash :: proc(x: u64) -> u64 {
+    z := x + 0x9E3779B97F4A7C15
+    z = (z ~ (z >> 30)) * 0xBF58476D1CE4E5B9
+    z = (z ~ (z >> 27)) * 0x94D049BB133111EB
+    return z ~ (z >> 31)
+}
+
+// sample_skip returns true when the current data row should be DROPPED by the pushed Bernoulli
+// TABLESAMPLE (so the caller skips it before any field parse / aggregate fold). No-op when
+// sampling is inactive. Applied uniformly on the row path and the aggregate path so that, e.g.,
+// df.sample(f).count() counts only the sampled rows.
+sample_skip :: #force_inline proc(engine: ^engine.EngineInstance) -> bool {
+    if !engine.sample_active do return false
+    engine.sample_ordinal += 1
+    return sample_hash(engine.sample_seed + engine.sample_ordinal) >= engine.sample_threshold
+}
+
 check_starts_with_filter :: proc(trimmed: []u8, filter: ^bp.FilterDefinition) -> bool {
     prefix_len := int(filter.val_str_len)
     if prefix_len <= 0 do return true
     if len(trimmed) < prefix_len do return false
     prefix := filter.val_str_ptr[:prefix_len]
     return mem.compare(trimmed[:prefix_len], prefix) == 0
+}
+
+// check_ends_with_filter: endswith(col, suffix) — memcmp the trailing bytes of the trimmed
+// field against the suffix in val_str. No String allocation.
+check_ends_with_filter :: proc(trimmed: []u8, filter: ^bp.FilterDefinition) -> bool {
+    suffix_len := int(filter.val_str_len)
+    if suffix_len <= 0 do return true
+    if len(trimmed) < suffix_len do return false
+    suffix := filter.val_str_ptr[:suffix_len]
+    return mem.compare(trimmed[len(trimmed) - suffix_len:], suffix) == 0
+}
+
+// check_char_length_filter: length(col) <cmp> N. The trimmed field length (a memrchr for the
+// pad byte, already done by trim_space_bytes — no String, no codepoint count) is compared to
+// val_int using the comparison sub-op stored in `precision` (0=Eq,1=Lt,2=Le,3=Gt,4=Ge).
+check_char_length_filter :: proc(trimmed: []u8, filter: ^bp.FilterDefinition) -> bool {
+    n := i32(len(trimmed))
+    target := filter.val_int
+    switch filter.precision {
+    case 0: return n == target
+    case 1: return n <  target
+    case 2: return n <= target
+    case 3: return n >  target
+    case 4: return n >= target
+    }
+    return false
+}
+
+// check_substring_eq_filter: substring(col, off, len) == literal (and year/month/day on a
+// compact fixed-width date, which the Scala compiler lowers to a byte window). Compares the
+// trimmed field's [val_int : val_int+val_str_len] window to val_str via memcmp. No allocation.
+check_substring_eq_filter :: proc(trimmed: []u8, filter: ^bp.FilterDefinition) -> bool {
+    sub_off := int(filter.val_int)
+    sub_len := int(filter.val_str_len)
+    if sub_off < 0 || sub_len <= 0 do return false
+    if sub_off + sub_len > len(trimmed) do return false
+    expected := filter.val_str_ptr[:sub_len]
+    return mem.compare(trimmed[sub_off : sub_off + sub_len], expected) == 0
 }
 
 // check_in_filter evaluates an In (membership) pushed-down filter. The value-set blob is
@@ -241,7 +299,7 @@ check_in_filter :: proc(eng: ^engine.EngineInstance, trimmed: []u8, filter: ^bp.
 
     #partial switch filter.type_code {
     case .Int, .Long, .Short, .Byte:
-        val, parse_ok := eng.dispatch.parse_long(trimmed)
+        val, parse_ok := writer.parse_long_inline(eng, trimmed)
         if !parse_ok do return false
         if val == 0 && eng.config.zero_numerics_as_null do return false
         if !writer.check_numeric_bounds(val, filter.type_code) do return false
@@ -283,7 +341,7 @@ check_in_filter :: proc(eng: ^engine.EngineInstance, trimmed: []u8, filter: ^bp.
 // Allocator behavior:
 //   This procedure does not allocate dynamic memory.
 check_int_filter :: proc(eng: ^engine.EngineInstance, trimmed: []u8, filter: ^bp.FilterDefinition) -> bool {
-    val, parse_ok := eng.dispatch.parse_long(trimmed)
+    val, parse_ok := writer.parse_long_inline(eng, trimmed)
     if !parse_ok do return false
     if val == 0 && eng.config.zero_numerics_as_null do return false
     // C1: the field value must fit in the column's declared integer range
@@ -323,7 +381,7 @@ check_int_filter :: proc(eng: ^engine.EngineInstance, trimmed: []u8, filter: ^bp
 // Allocator behavior:
 //   This procedure does not allocate dynamic memory.
 check_long_filter :: proc(eng: ^engine.EngineInstance, trimmed: []u8, filter: ^bp.FilterDefinition) -> bool {
-    val, parse_ok := eng.dispatch.parse_long(trimmed)
+    val, parse_ok := writer.parse_long_inline(eng, trimmed)
     if !parse_ok do return false
     if val == 0 && eng.config.zero_numerics_as_null do return false
     
@@ -382,6 +440,12 @@ check_single_filter :: proc(engine: ^engine.EngineInstance, record: []u8, filter
     #partial switch filter.op {
     case .StringStartsWith:
         return check_starts_with_filter(trimmed, filter)
+    case .StringEndsWith:
+        return check_ends_with_filter(trimmed, filter)
+    case .CharLength:
+        return check_char_length_filter(trimmed, filter)
+    case .SubstringEq:
+        return check_substring_eq_filter(trimmed, filter)
     case .In:
         return check_in_filter(engine, trimmed, filter)
     }
@@ -411,7 +475,7 @@ check_single_filter :: proc(engine: ^engine.EngineInstance, record: []u8, filter
 // val_long (the Scala side rounds it to f32 for Float columns, and a Float field is likewise
 // narrowed to f32 before comparing so both sides share f32 precision).
 check_double_filter :: proc(eng: ^engine.EngineInstance, trimmed: []u8, filter: ^bp.FilterDefinition) -> bool {
-    val, parse_ok := eng.dispatch.parse_f64(trimmed)
+    val, parse_ok := writer.parse_f64_inline(eng, trimmed)
     if !parse_ok do return false
     if val == 0 && eng.config.zero_numerics_as_null do return false
     if filter.type_code == .Float do val = f64(f32(val))
@@ -502,7 +566,7 @@ check_date_filter :: proc(eng: ^engine.EngineInstance, trimmed: []u8, filter: ^b
     if filter.val_str_len > 0 {
         days, ok = dt.parse_date(trimmed, filter.val_str_ptr[:filter.val_str_len])
     } else {
-        v, pok := eng.dispatch.parse_long(trimmed)
+        v, pok := writer.parse_long_inline(eng, trimmed)
         days, ok = i32(v), pok
     }
     if !ok do return false
@@ -539,8 +603,35 @@ check_date_filter :: proc(eng: ^engine.EngineInstance, trimmed: []u8, filter: ^b
 // Allocator behavior:
 //   This procedure does not allocate dynamic memory.
 evaluate_early_filters :: proc(engine: ^engine.EngineInstance, record: []u8) -> bool {
+    // V2 Predicate pushdown: when a node tree is present, evaluate the boolean expression from
+    // its root (the last node). Recursion depth is the (small, init-bounded) tree depth and uses
+    // the C stack, not the allocator, so the panic-allocator/no-hot-path-alloc invariant holds.
+    if engine.node_count > 0 {
+        return eval_predicate_node(engine, record, int(engine.node_count) - 1)
+    }
+    // Legacy / pure-conjunction parity: AND all leaf filters, short-circuiting on first failure.
     for i in 0..<engine.filter_count {
         if !check_single_filter(engine, record, &engine.filters[i]) do return false
+    }
+    return true
+}
+
+// eval_predicate_node evaluates the predicate tree node at `idx`. Leaves dispatch to
+// check_single_filter on filters[child_a]; And/Or short-circuit over their two child nodes; Not
+// negates its single child. No dynamic allocation.
+eval_predicate_node :: proc(engine: ^engine.EngineInstance, record: []u8, idx: int) -> bool {
+    n := &engine.nodes[idx]
+    switch n.kind {
+    case .Leaf:
+        return check_single_filter(engine, record, &engine.filters[n.child_a])
+    case .Not:
+        return !eval_predicate_node(engine, record, int(n.child_a))
+    case .And:
+        return eval_predicate_node(engine, record, int(n.child_a)) &&
+               eval_predicate_node(engine, record, int(n.child_b))
+    case .Or:
+        return eval_predicate_node(engine, record, int(n.child_a)) ||
+               eval_predicate_node(engine, record, int(n.child_b))
     }
     return true
 }
@@ -615,12 +706,28 @@ parse_normal_fields :: proc(engine: ^engine.EngineInstance, record: []u8, wr: ^w
 // Allocator behavior:
 //   This procedure does not itself allocate; variable-width writes may grow the row buffer.
 parse_normal_record :: proc(engine: ^engine.EngineInstance, record: []u8) {
+    // Partition short-circuit (Proposal 04): the pushed predicates are all on columns the user
+    // declared constant per file, so the FIRST data record's partition value decides the whole
+    // file. If it fails the filters, abort the file (skip parsing every remaining record) rather
+    // than evaluating each row. Per-row filtering below remains the correctness backstop for a
+    // file that passes. Bounds must be valid to read the partition columns.
+    if engine.partition_short_circuit && !engine.partition_checked {
+        engine.partition_checked = true
+        if validate_record_bounds(engine, record) && !evaluate_early_filters(engine, record) {
+            engine.destroy_requested = true
+            return
+        }
+    }
+
     // In aggregate mode, accumulate into the agg accumulators instead of building an
     // output row. Pushed filters are applied first (filters are self-describing via
     // src_offset/len, so they work without the column being in the output blueprint),
     // then the surviving record is folded into the aggregates.
     if engine.agg_mode {
         if engine.filter_count > 0 && !evaluate_early_filters(engine, record) do return
+        // Sample BEFORE folding so a pushed sample composes with a pushed aggregate
+        // (e.g. df.sample(f).count() aggregates only the sampled rows).
+        if sample_skip(engine) do return
         ag.agg_update_record(engine, record)
         return
     }
@@ -634,6 +741,11 @@ parse_normal_record :: proc(engine: ^engine.EngineInstance, record: []u8) {
         return
     }
     if !evaluate_early_filters(engine, record) do return
+
+    // Pushed TABLESAMPLE: a non-selected surviving row is dropped BEFORE the field parse, so the
+    // ~(1-fraction) of rows we discard never pay the parse cost (the whole point — parse is ~44%
+    // of the work, decompression ~0.6%, so this captures nearly all of df.sample()'s win).
+    if sample_skip(engine) do return
 
     row_buf := writer.get_row_buffer(engine)
     wr: writer.UnsafeRowWriter

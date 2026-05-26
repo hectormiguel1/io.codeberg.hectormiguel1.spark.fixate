@@ -2,11 +2,11 @@ package io.codeberg.hectormiguel.spark.fixate
 
 import org.apache.spark.sql.connector.read._
 import org.apache.spark.sql.connector.expressions.aggregate.Aggregation
+import org.apache.spark.sql.connector.expressions.filter.Predicate
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
-import org.apache.spark.sql.sources
 
-import io.codeberg.hectormiguel.spark.fixate.compiler.{FixateAggregateCompiler, FixateAggSpec, FixateFilterCompiler}
+import io.codeberg.hectormiguel.spark.fixate.compiler.{FixateAggregateCompiler, FixateAggSpec, FixateFilterCompiler, FixatePredicateCompiler}
 
 /**
  * Scan builder that supports required column push-down, limit push-down, filter
@@ -21,13 +21,25 @@ class FixateScanBuilder(
 ) extends ScanBuilder
   with SupportsPushDownRequiredColumns
   with SupportsPushDownLimit
-  with SupportsPushDownFilters
-  with SupportsPushDownAggregates {
+  with SupportsPushDownV2Filters
+  with SupportsPushDownAggregates
+  with SupportsPushDownTableSample {
 
   private var prunedSchema: StructType = schema
   private var limitValue: Int = -1
-  private var pushedFiltersArray: Array[sources.Filter] = Array.empty
+  private var pushedPredicatesArray: Array[Predicate] = Array.empty
   private var pushedAgg: Option[FixateAggSpec] = None
+  private var sampleFraction: Double = 0.0 // 0 = no sample pushed
+  private var sampleSeed: Long = 0L
+  private var partitionShortCircuit: Boolean = false
+
+  // Opt-in (Proposal 04): columns the user declares CONSTANT per file (e.g. a date the files are
+  // partitioned by). When every pushed predicate references only these columns, the engine can
+  // decide a whole file from its first record. Empty ⇒ feature off.
+  private val partitionColumns: Set[String] =
+    Option(options.get("partition_columns")).orElse(Option(options.get("partitioncolumns")))
+      .map(_.split(",").iterator.map(_.trim).filter(_.nonEmpty).toSet)
+      .getOrElse(Set.empty)
 
   /**
    * Captures the pruned schema requested by Spark's optimizer.
@@ -85,36 +97,36 @@ class FixateScanBuilder(
   }
 
   /**
-   * Pushes down filters to the scanner.
+   * Pushes down V2 predicates (Proposal 00). Each top-level Predicate is compiled — including
+   * AND/OR/NOT trees and IN/IS NULL/STARTS_WITH leaves — to the native filter program, all-or-
+   * nothing. A predicate is reported as pushed iff its entire tree compiles (generalizing the
+   * FIX-002 contract); anything that does not is returned for Spark to evaluate post-scan, so a
+   * partially-supported predicate never silently drops rows. OR composition — which the legacy
+   * V1 list API could not express — now pushes natively as one pass.
    *
-   * FIX-002: a filter is reported as pushed if and only if it actually compiles to a
-   * PushedFilter via the compiler's single source of truth (FixateFilterCompiler.compileOne).
-   * Previously a separate isFilterSupported heuristic could mark a filter "pushed" that the
-   * compiler then failed to build (e.g. a Date literal of an unexpected type, or an
-   * unparseable Int/Long literal), so the filter was silently dropped from BOTH the pushed
-   * set and Spark's post-scan set — returning wrong rows. Now every supported-but-uncompilable
-   * filter is returned to Spark for post-scan evaluation.
-   *
-   * @param filters Input array of filters.
-   * @return Filters Spark must still evaluate (everything that did not compile).
+   * @param predicates Input array of V2 predicates.
+   * @return Predicates Spark must still evaluate (everything that did not fully compile).
    */
-  override def pushFilters(filters: Array[sources.Filter]): Array[sources.Filter] = {
-    // Resolve positions against the full schema (same as the partition reader at init time)
-    // so a filter on a pruned column still compiles identically.
+  override def pushPredicates(predicates: Array[Predicate]): Array[Predicate] = {
+    // Resolve positions against the full schema (same as the reader at init) so a predicate on a
+    // pruned column still compiles identically.
     val positions = FixateFilterCompiler.fieldPositions(schema, options)
-    val (pushed, postScan) = filters.partition { f =>
-      FixateFilterCompiler.compileOne(f, schema, positions).isDefined
-    }
-    this.pushedFiltersArray = pushed
-    postScan
+    val result = FixatePredicateCompiler.compile(predicates, schema, positions)
+    this.pushedPredicatesArray = result.pushed
+    // Partition short-circuit (Proposal 04) is safe only when EVERY pushed predicate references
+    // columns exclusively within the declared (constant-per-file) partition set — then the first
+    // record's value decides the whole file. A non-partition predicate could fail row 1 yet pass
+    // a later row, so it must not trigger an early abort.
+    this.partitionShortCircuit = partitionColumns.nonEmpty && result.pushed.nonEmpty &&
+      result.pushed.forall(p => p.references().forall(r =>
+        r.fieldNames().length == 1 && partitionColumns.contains(r.fieldNames()(0))))
+    result.residual
   }
 
   /**
-   * Returns currently pushed down filters.
-   *
-   * @return Array of pushed filters.
+   * Returns the predicates pushed to the native engine.
    */
-  override def pushedFilters(): Array[sources.Filter] = pushedFiltersArray
+  override def pushedPredicates(): Array[Predicate] = pushedPredicatesArray
 
   /**
    * Attempts to push a global aggregate (COUNT/SUM/MIN/MAX, no GROUP BY) to the
@@ -147,11 +159,33 @@ class FixateScanBuilder(
   override def supportCompletePushDown(aggregation: Aggregation): Boolean = false
 
   /**
+   * Pushes a TABLESAMPLE (Proposal 01) into the native engine as an approximate, deterministic,
+   * seed-respecting Bernoulli sample that SKIPS the field parse for discarded rows. Returning
+   * true makes Spark DELETE its Sample operator, so we only accept cases our sampler reproduces
+   * faithfully: a `[0, fraction)` window (lowerBound == 0), without replacement, fraction in
+   * (0,1). Declined (false, Spark keeps its Sample) for withReplacement, a non-zero lowerBound,
+   * an out-of-range fraction, a pushed aggregate (the scan emits partial rows, not data rows),
+   * or header/trailer routing (those rows are emitted regardless of the data-row sample).
+   */
+  override def pushTableSample(
+      lowerBound: Double, upperBound: Double, withReplacement: Boolean, seed: Long
+  ): Boolean = {
+    val fraction = upperBound - lowerBound
+    // Sampling is applied before aggregation/field-parse in the engine, so it composes with a
+    // pushed aggregate (df.sample(f).count() counts the sampled rows). Header/trailer routing is
+    // declined: those rows are emitted at EOF independent of the data-row sample.
+    val ok = !withReplacement && lowerBound == 0.0 && fraction > 0.0 && fraction < 1.0 &&
+      !hasHeaderTrailerRouting
+    if (ok) { sampleFraction = fraction; sampleSeed = seed }
+    ok
+  }
+
+  /**
    * Builds the logical Scan.
    *
    * @return A Scan instance.
    */
   override def build(): Scan = {
-    new FixateScan(schema, prunedSchema, options, limitValue, pushedFiltersArray, pushedAgg)
+    new FixateScan(schema, prunedSchema, options, limitValue, pushedPredicatesArray, pushedAgg, sampleFraction, sampleSeed, partitionShortCircuit, partitionColumns)
   }
 }

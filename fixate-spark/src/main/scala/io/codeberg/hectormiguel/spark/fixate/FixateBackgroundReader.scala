@@ -8,7 +8,7 @@ import org.apache.hadoop.fs.{FileSystem, Path}
 import org.apache.spark.TaskContext
 import org.apache.spark.util.SerializableConfiguration
 import io.codeberg.hectormiguel.spark.fixate.config.FixateReaderConfig
-import io.codeberg.hectormiguel.spark.fixate.jni.NativeLibLoader
+import io.codeberg.hectormiguel.spark.fixate.jni.{Layouts, NativeLibLoader}
 
 /**
  * Handles background I/O reading from Hadoop file system and pushing data to Ring Buffer 1.
@@ -180,7 +180,7 @@ class FixateBackgroundReader(
   }
 
   private def pushChunksToRingBuffer(tempBuffer: Array[Byte], bytesRead: Int): Unit = {
-    val rb1HeaderSize = io.codeberg.hectormiguel.spark.fixate.jni.Layouts.RingBuffer1HeaderLayout.byteSize()
+    val rb1HeaderSize = Layouts.RingBuffer1HeaderLayout.byteSize()
     val rb1DataSegment = rb1Addr.asSlice(rb1HeaderSize, rb1Capacity)
     var bytesWritten = 0
     while (bytesWritten < bytesRead && !destroyRequested) {

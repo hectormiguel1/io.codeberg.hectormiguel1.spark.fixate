@@ -3,7 +3,7 @@ package io.codeberg.hectormiguel.spark.fixate
 import java.io.File
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.functions.{col, sum, count, lit}
+import org.apache.spark.sql.functions.{col, sum, count, lit, length, year}
 import io.codeberg.hectormiguel.spark.fixate.jni._
 import BenchmarkPhaseRunner.PhaseResult
 
@@ -240,13 +240,27 @@ object PerformanceBenchmark {
         (9, "PHASE 9: SELECTIVE PREDICATE (int_1 < 500000)",
           (df: DataFrame) => df.filter(col("int_1") < 500000)),
         (10, "PHASE 10: FILTER ON PRUNED COLUMN (select str_1,str_2 where int_1 < 500000)",
-          (df: DataFrame) => df.select("str_1", "str_2").filter(col("int_1") < 500000))
+          (df: DataFrame) => df.select("str_1", "str_2").filter(col("int_1") < 500000)),
+        // --- V2 pushdown additions (Proposals 00/01) — exercise the new native filter ops ---
+        // Phase 11: OR composition — V1 could not push this; V2 evaluates the tree natively in
+        // one pass. int_1/int_2 are ascending-unique, so this is selective.
+        (11, "PHASE 11: OR PREDICATE (int_1 < 500000 OR int_2 > 9500000)",
+          (df: DataFrame) => df.filter(col("int_1") < 500000 || col("int_2") > 9500000)),
+        // Phase 12: CHAR_LENGTH function-call filter — a memrchr on the field, no String build.
+        (12, "PHASE 12: length(str_1) >= 7 (CHAR_LENGTH pushdown)",
+          (df: DataFrame) => df.filter(length(col("str_1")) >= 7)),
+        // Phase 13: year(date_1) date-part filter — a 4-byte memcmp instead of a date parse.
+        (13, "PHASE 13: year(date_1) = 2020 (Extract date-part pushdown)",
+          (df: DataFrame) => df.filter(year(col("date_1")) === 2020)),
+        // Phase 14: TABLESAMPLE — the engine skips the field parse for ~90% of rows.
+        (14, "PHASE 14: TABLESAMPLE 10% (parse-skip)",
+          (df: DataFrame) => df.sample(withReplacement = false, fraction = 0.1, seed = 42L))
       )
 
     // -Dbenchmark.phases=5,6 runs a subset (e.g. to perf-profile the aggregate
     // phases in isolation). Default: all phases.
     val selected = System
-      .getProperty("benchmark.phases", "1,2,3,4,5,6,7,8,9,10")
+      .getProperty("benchmark.phases", "1,2,3,4,5,6,7,8,9,10,11,12,13,14")
       .split(",")
       .map(_.trim)
       .filter(_.nonEmpty)

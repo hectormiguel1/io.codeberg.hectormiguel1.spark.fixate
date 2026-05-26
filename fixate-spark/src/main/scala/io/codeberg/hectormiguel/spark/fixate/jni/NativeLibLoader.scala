@@ -232,4 +232,36 @@ object NativeLibLoader {
       ValueLayout.ADDRESS
     )
   )
+
+  /** MethodHandle for native `fixate_set_predicate_nodes` (engine, node_count, nodes ptr).
+   *  Installs the V2 predicate tree (AND/OR/NOT over the leaf filters) post-initialize. */
+  val fixate_set_predicate_nodes: MethodHandle = linker.downcallHandle(
+    findAddress("fixate_set_predicate_nodes"),
+    FunctionDescriptor.ofVoid(
+      ValueLayout.ADDRESS,
+      ValueLayout.JAVA_INT,
+      ValueLayout.ADDRESS
+    )
+  )
+
+  /** MethodHandle for native `fixate_set_sample` (engine, rate:double, seed:long).
+   *  Configures pushed TABLESAMPLE (approximate deterministic Bernoulli). */
+  val fixate_set_sample: MethodHandle = linker.downcallHandle(
+    findAddress("fixate_set_sample"),
+    FunctionDescriptor.ofVoid(
+      ValueLayout.ADDRESS,
+      ValueLayout.JAVA_DOUBLE,
+      ValueLayout.JAVA_LONG
+    )
+  )
+
+  /** MethodHandle for native `fixate_set_partition_short_circuit` (engine, enabled:bool).
+   *  Enables first-record file pruning for a declared constant-per-file partition set. */
+  val fixate_set_partition_short_circuit: MethodHandle = linker.downcallHandle(
+    findAddress("fixate_set_partition_short_circuit"),
+    FunctionDescriptor.ofVoid(
+      ValueLayout.ADDRESS,
+      ValueLayout.JAVA_BOOLEAN
+    )
+  )
 }
