@@ -299,7 +299,7 @@ check_in_filter :: proc(eng: ^engine.EngineInstance, trimmed: []u8, filter: ^bp.
 
     #partial switch filter.type_code {
     case .Int, .Long, .Short, .Byte:
-        val, parse_ok := eng.dispatch.parse_long(trimmed)
+        val, parse_ok := writer.parse_long_inline(eng, trimmed)
         if !parse_ok do return false
         if val == 0 && eng.config.zero_numerics_as_null do return false
         if !writer.check_numeric_bounds(val, filter.type_code) do return false
@@ -341,7 +341,7 @@ check_in_filter :: proc(eng: ^engine.EngineInstance, trimmed: []u8, filter: ^bp.
 // Allocator behavior:
 //   This procedure does not allocate dynamic memory.
 check_int_filter :: proc(eng: ^engine.EngineInstance, trimmed: []u8, filter: ^bp.FilterDefinition) -> bool {
-    val, parse_ok := eng.dispatch.parse_long(trimmed)
+    val, parse_ok := writer.parse_long_inline(eng, trimmed)
     if !parse_ok do return false
     if val == 0 && eng.config.zero_numerics_as_null do return false
     // C1: the field value must fit in the column's declared integer range
@@ -381,7 +381,7 @@ check_int_filter :: proc(eng: ^engine.EngineInstance, trimmed: []u8, filter: ^bp
 // Allocator behavior:
 //   This procedure does not allocate dynamic memory.
 check_long_filter :: proc(eng: ^engine.EngineInstance, trimmed: []u8, filter: ^bp.FilterDefinition) -> bool {
-    val, parse_ok := eng.dispatch.parse_long(trimmed)
+    val, parse_ok := writer.parse_long_inline(eng, trimmed)
     if !parse_ok do return false
     if val == 0 && eng.config.zero_numerics_as_null do return false
     
@@ -475,7 +475,7 @@ check_single_filter :: proc(engine: ^engine.EngineInstance, record: []u8, filter
 // val_long (the Scala side rounds it to f32 for Float columns, and a Float field is likewise
 // narrowed to f32 before comparing so both sides share f32 precision).
 check_double_filter :: proc(eng: ^engine.EngineInstance, trimmed: []u8, filter: ^bp.FilterDefinition) -> bool {
-    val, parse_ok := eng.dispatch.parse_f64(trimmed)
+    val, parse_ok := writer.parse_f64_inline(eng, trimmed)
     if !parse_ok do return false
     if val == 0 && eng.config.zero_numerics_as_null do return false
     if filter.type_code == .Float do val = f64(f32(val))
@@ -566,7 +566,7 @@ check_date_filter :: proc(eng: ^engine.EngineInstance, trimmed: []u8, filter: ^b
     if filter.val_str_len > 0 {
         days, ok = dt.parse_date(trimmed, filter.val_str_ptr[:filter.val_str_len])
     } else {
-        v, pok := eng.dispatch.parse_long(trimmed)
+        v, pok := writer.parse_long_inline(eng, trimmed)
         days, ok = i32(v), pok
     }
     if !ok do return false
