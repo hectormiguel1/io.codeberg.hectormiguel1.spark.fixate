@@ -192,17 +192,21 @@ parse_array_element_flat_cold :: #force_no_inline proc(
         } else {
             array_writer_write_long(array_writer, inst.dst_field, micros)
         }
-    case .Double, .Float:
+    case .Float:
         val, parse_ok := parse_f64_inline(eng, trimmed)
         if !parse_ok do return false
         if val == 0.0 && eng.config.zero_numerics_as_null {
             array_writer_write_null(array_writer, inst.dst_field)
         } else {
-            if inst.type_code == .Float {
-                array_writer_write_float(array_writer, inst.dst_field, f32(val))
-            } else {
-                array_writer_write_double(array_writer, inst.dst_field, val)
-            }
+            array_writer_write_float(array_writer, inst.dst_field, f32(val))
+        }
+    case .Double:
+        val, parse_ok := parse_f64_inline(eng, trimmed)
+        if !parse_ok do return false
+        if val == 0.0 && eng.config.zero_numerics_as_null {
+            array_writer_write_null(array_writer, inst.dst_field)
+        } else {
+            array_writer_write_double(array_writer, inst.dst_field, val)
         }
     case .Decimal:
         val, parse_ok := parse_decimal_inline(eng, trimmed, int(inst.precision), int(inst.scale), int(eng.config.decimal_rounding_mode))
@@ -563,17 +567,24 @@ parse_field_flat :: #force_inline proc(
                 row_writer_write_long(writer, inst.dst_field, val)
             }
         }
-    case .Double, .Float:
+    // Split Double/Float into separate arms: the outer #partial switch already
+    // discriminated type_code, so a shared arm re-loaded inst.type_code (`if == .Float`)
+    // per field (the hot cmpb on the float/double path). Two arms route directly.
+    case .Float:
         val, parse_ok := parse_f64_inline(eng, trimmed)
         if !parse_ok do return false
         if val == 0.0 && eng.config.zero_numerics_as_null {
             row_writer_write_null(writer, inst.dst_field)
         } else {
-            if inst.type_code == .Float {
-                row_writer_write_float(writer, inst.dst_field, f32(val))
-            } else {
-                row_writer_write_double(writer, inst.dst_field, val)
-            }
+            row_writer_write_float(writer, inst.dst_field, f32(val))
+        }
+    case .Double:
+        val, parse_ok := parse_f64_inline(eng, trimmed)
+        if !parse_ok do return false
+        if val == 0.0 && eng.config.zero_numerics_as_null {
+            row_writer_write_null(writer, inst.dst_field)
+        } else {
+            row_writer_write_double(writer, inst.dst_field, val)
         }
     case .Decimal:
         val, parse_ok := parse_decimal_inline(eng, trimmed, int(inst.precision), int(inst.scale), int(eng.config.decimal_rounding_mode))
