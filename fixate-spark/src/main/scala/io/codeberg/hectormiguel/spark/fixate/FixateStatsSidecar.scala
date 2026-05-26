@@ -8,7 +8,7 @@ import scala.io.Source
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileStatus, Path}
 import org.apache.spark.sql.{Column, SparkSession}
-import org.apache.spark.sql.functions.{col, count, lit, max, min}
+import org.apache.spark.sql.functions.{approx_count_distinct, col, count, lit, max, min}
 import org.apache.spark.sql.types._
 
 /**
@@ -23,11 +23,16 @@ import org.apache.spark.sql.types._
 object FixateStatsSidecar {
 
   private val Magic = "FIXATESTATS"
-  private val Version = "1"
+  // Version 2 added the per-column ndv (approx distinct count) field. Bumping the version
+  // invalidates any v1 sidecar (load returns None ⇒ Tier A still stands), so they are simply
+  // regenerated; sidecars are advisory and never affect row output.
+  private val Version = "2"
 
   /** Per-column stats. min/max are kept as their textual form (the field value) for storage and
-   *  type-agnostic merging via the column's ordering. */
-  final case class ColStat(name: String, count: Long, nullCount: Long, min: Option[String], max: Option[String])
+   *  type-agnostic merging via the column's ordering. `ndv` is the approximate distinct (non-null)
+   *  count — Catalyst's FilterEstimation needs it to estimate equality/range selectivity. */
+  final case class ColStat(
+      name: String, count: Long, nullCount: Long, ndv: Long, min: Option[String], max: Option[String])
 
   /** One file's sidecar: validation metadata + per-column stats. */
   final case class FileStats(srcLen: Long, srcMtime: Long, fingerprint: String, numRows: Long, cols: Seq[ColStat])
@@ -73,6 +78,9 @@ object FixateStatsSidecar {
     val exprs = ArrayBuffer[Column](count(lit(1)).as("__cnt"))
     for (f <- schema.fields) {
       exprs += count(col(f.name)).as(s"c_${f.name}")
+      // approx_count_distinct (HyperLogLog++) pushes through Fixate as a regular aggregate; exact
+      // distinct would need a full shuffle and is unnecessary for a planning-only estimate.
+      exprs += approx_count_distinct(col(f.name)).as(s"d_${f.name}")
       exprs += min(col(f.name)).cast(StringType).as(s"mn_${f.name}")
       exprs += max(col(f.name)).cast(StringType).as(s"mx_${f.name}")
     }
@@ -80,9 +88,10 @@ object FixateStatsSidecar {
     val total = row.getAs[Long]("__cnt")
     val cols = schema.fields.map { f =>
       val nonNull = row.getAs[Long](s"c_${f.name}")
+      val ndv = row.getAs[Long](s"d_${f.name}")
       val mn = Option(row.getAs[String](s"mn_${f.name}"))
       val mx = Option(row.getAs[String](s"mx_${f.name}"))
-      ColStat(f.name, nonNull, total - nonNull, mn, mx)
+      ColStat(f.name, nonNull, total - nonNull, ndv, mn, mx)
     }.toSeq
     FileStats(st.getLen, st.getModificationTime, fingerprint(schema), total, cols)
   }
@@ -92,7 +101,7 @@ object FixateStatsSidecar {
     sb.append(s"$Magic\t$Version\t${stats.srcLen}\t${stats.srcMtime}\t${stats.fingerprint}\t${stats.numRows}\n")
     for (c <- stats.cols) {
       // min/max are field values (no tabs/newlines in fixed-width fields); empty = absent.
-      sb.append(s"${c.name}\t${c.count}\t${c.nullCount}\t${c.min.getOrElse("")}\t${c.max.getOrElse("")}\n")
+      sb.append(s"${c.name}\t${c.count}\t${c.nullCount}\t${c.ndv}\t${c.min.getOrElse("")}\t${c.max.getOrElse("")}\n")
     }
     val out = sidecarPath(dataPath).getFileSystem(conf).create(sidecarPath(dataPath), true)
     try out.write(sb.toString.getBytes(StandardCharsets.UTF_8)) finally out.close()
@@ -120,9 +129,9 @@ object FixateStatsSidecar {
       }
       val cols = lines.drop(1).flatMap { line =>
         val p = line.split("\t", -1)
-        if (p.length < 5) None
-        else Some(ColStat(p(0), p(1).toLong, p(2).toLong,
-          if (p(3).isEmpty) None else Some(p(3)), if (p(4).isEmpty) None else Some(p(4))))
+        if (p.length < 6) None
+        else Some(ColStat(p(0), p(1).toLong, p(2).toLong, p(3).toLong,
+          if (p(4).isEmpty) None else Some(p(4)), if (p(5).isEmpty) None else Some(p(5))))
       }.toSeq
       Some(FileStats(srcLen, srcMtime, fp, numRows, cols))
     } catch { case _: Exception => None }

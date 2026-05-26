@@ -1,7 +1,7 @@
 # Fixate — High-Performance Fixed-Width Spark Reader
 
 [![build](https://codeberg.org/hectormiguel1/io.codeberg.hectormiguel1.spark.fixate/actions/workflows/build.yaml/badge.svg)](https://codeberg.org/hectormiguel1/io.codeberg.hectormiguel1.spark.fixate/actions)
-[![tests](https://img.shields.io/badge/tests-165%20passing-brightgreen)](#testing)
+[![tests](https://img.shields.io/badge/tests-271%20passing-brightgreen)](#testing)
 [![license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 [![Java](https://img.shields.io/badge/Java-21-orange)](#build-instructions)
 [![Scala](https://img.shields.io/badge/Scala-2.13-red)](https://www.scala-lang.org/)
@@ -245,12 +245,13 @@ classDiagram
     class FixateScanBuilder:::green {
         -prunedSchema StructType
         -limitValue Int
-        -pushedFilters Array~Filter~
+        -pushedPredicatesArray Array~Predicate~
         -pushedAgg Option~FixateAggSpec~
         +pruneColumns(required)
-        +pushLimit(n) false
-        +pushFilters(filters) unsupported[]
+        +pushLimit(n) Boolean
+        +pushPredicates(preds) residual[]
         +pushAggregation(agg) Boolean
+        +pushTableSample(...) Boolean
         +build() FixateScan
     }
 
@@ -410,7 +411,7 @@ flowchart TD
     LimitQ{"LIMIT\npushed?"}:::green
     Limit["pushLimit(n)\nEngine stops after n records\nSpark re-checks as safety net"]:::green
     FilterQ{"Filter on top-level column\n(EqualTo/LT/LTE/GT/GTE/IsNull/IsNotNull/In/StringStartsWith\nfor supported types)?"}:::green
-    Filter["pushFilters()\ncomparison ops on String/Int/Long/Short/Byte/Date/Float/Double/Decimal\nIsNull + IsNotNull on any top-level column\nIn on Int/Long/Short/Byte/String\nStringStartsWith on String\n(Boolean: EqualTo only)\nTimestamp / nested → Spark"]:::green
+    Filter["pushPredicates()\nAND/OR/NOT trees +\ncomparison ops on String/Int/Long/Short/Byte/Date/Float/Double/Decimal\nIsNull + IsNotNull on any top-level column\nIn on Int/Long/Short/Byte/String\nStringStartsWith on String\n(Boolean: EqualTo only)\nTimestamp / nested → Spark"]:::green
     FilterFB["Unsupported filters\nreturned to Spark"]:::green
     AggQ{"Global aggregate\nno GROUP BY?"}:::green
     Agg["pushAggregation()\nCOUNT★, COUNT(col), SUM, MIN, MAX\nApplies any pushed filters, then accumulates\none partial row/partition; Spark merges"]:::green
@@ -436,14 +437,15 @@ flowchart TD
     classDef green fill:#3b1f4f,stroke:#c084fc,stroke-width:2px,color:#f1f5f9
 ```
 
-`FixateScanBuilder` implements four DSv2 pushdown interfaces:
+`FixateScanBuilder` implements five DSv2 pushdown interfaces (`SupportsPushDownRequiredColumns`, `SupportsPushDownLimit`, `SupportsPushDownV2Filters`, `SupportsPushDownAggregates`, `SupportsPushDownTableSample`):
 
 | Interface | Behaviour |
 |---|---|
 | `SupportsPushDownRequiredColumns` | Only columns referenced by the query are compiled into the native blueprint and parsed. |
-| `SupportsPushDownLimit` | The limit value is forwarded to the native engine. `pushLimit` returns `false` so Spark re-enforces the limit as a safety net. |
-| `SupportsPushDownFilters` | Comparison ops (`EqualTo`, `LessThan`, `LessThanOrEqual`, `GreaterThan`, `GreaterThanOrEqual`) on top-level `StringType`, `IntegerType`, `LongType`, `ShortType`, `ByteType`, `DateType`, `FloatType`, `DoubleType`, and `DecimalType` columns; `EqualTo` only on `BooleanType`; `IsNull` / `IsNotNull` on any top-level column; `In` on `IntegerType`, `LongType`, `ShortType`, `ByteType`, and `StringType`; `StringStartsWith` on `StringType`. Additional constraints: out-of-range Int/Short/Byte literals are NOT pushed (Spark evaluates post-scan); `-0.0` Float/Double literals are normalized to `+0.0`; NaN/±Infinity literals are not pushed; filter windows exceeding `record_length` are not pushed. Predicates on `TimestampType` or nested columns (and any literal that fails to coerce) are returned to Spark for post-scan evaluation. |
+| `SupportsPushDownLimit` | The limit value is forwarded to the native engine. `pushLimit` normally returns `false` so Spark re-enforces the limit as a safety net (it returns `true` only when header/trailer routing is active, so the engine owns the limit). |
+| `SupportsPushDownV2Filters` | `pushPredicates` compiles each top-level V2 `Predicate` tree — AND/OR/NOT nodes plus leaves — to the native filter program, all-or-nothing per top-level predicate (anything not fully compilable is returned as residual for Spark). Supported leaves: comparison ops (`=`, `<`, `<=`, `>`, `>=`) on top-level `StringType`, `IntegerType`, `LongType`, `ShortType`, `ByteType`, `DateType`, `FloatType`, `DoubleType`, and `DecimalType`; `=` only on `BooleanType`; `IS_NULL` / `IS_NOT_NULL` on any top-level column; `IN` on `IntegerType`, `LongType`, `ShortType`, `ByteType`, and `StringType`; `STARTS_WITH` on `StringType`. OR composition (which the legacy V1 list API could not express) now pushes natively as one pass. Additional constraints: out-of-range Int/Short/Byte literals are NOT pushed (Spark evaluates post-scan); `-0.0` Float/Double literals are normalized to `+0.0`; NaN/±Infinity literals are not pushed; filter windows exceeding `record_length` are not pushed. Predicates on `TimestampType` or nested columns (and any literal that fails to coerce) are returned to Spark for post-scan evaluation. |
 | `SupportsPushDownAggregates` | Global COUNT(\*), COUNT(col), SUM, MIN, MAX with no GROUP BY. `Decimal SUM` is intentionally not pushed (see *Aggregate-pushdown type coverage*). Aggregate pushdown **composes with filter pushdown** — the native accumulator path applies any pushed filters before accumulating, so only matching rows are counted/summed. Each partition emits one partial-aggregate row; Spark performs the final merge. `supportCompletePushDown` returns `false`. **Declined under `mode=DROPMALFORMED`** — the accumulator fast-path treats a malformed field as null and never drops a record, so it cannot reproduce DROPMALFORMED's row-drop; Spark does the full parse + drop + aggregate instead (FAILFAST/PERMISSIVE push normally). |
+| `SupportsPushDownTableSample` | `pushTableSample` pushes a `TABLESAMPLE` into the native engine as a deterministic, seed-respecting Bernoulli sample that skips the field parse for discarded rows. Returns `true` (Spark drops its `Sample` operator) only for a `[0, fraction)` window without replacement, fraction in `(0,1)`; otherwise declines (`false`). |
 
 ### Filter-pushdown type coverage
 
@@ -688,6 +690,8 @@ make test-scala
 # Both
 make test
 ```
+
+The suite is **271 tests**: 190 Scala/Spark integration specs (`src/test/scala`) and 81 native Odin unit tests (`*_test.odin`), all passing.
 
 ### Architecture-aware tests
 

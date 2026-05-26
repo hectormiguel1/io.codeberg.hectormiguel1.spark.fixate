@@ -22,6 +22,11 @@ import scala.collection.mutable.ArrayBuffer
  * @param limitValue Limit value pushed down.
  * @param pushedPredicates V2 predicates pushed down (the static ones reported by the builder).
  * @param aggSpec Pushed aggregate spec; when present its partial schema is the read schema.
+ * @param partitionShortCircuit Plan-time short-circuit decision from the static pushed predicates
+ *        (used for the plan description); the batch uses the runtime-aware [[effectiveShortCircuit]].
+ * @param partitionColumns Columns the user declared constant per file (Proposal 04). When every
+ *        active predicate — static AND any runtime/DPP predicate — references only these, the
+ *        engine can decide a whole file from its first record.
  */
 class FixateScan(
     val originalSchema: StructType,
@@ -32,7 +37,8 @@ class FixateScan(
     val aggSpec: Option[FixateAggSpec] = None,
     val sampleFraction: Double = 0.0,
     val sampleSeed: Long = 0L,
-    val partitionShortCircuit: Boolean = false
+    val partitionShortCircuit: Boolean = false,
+    val partitionColumns: Set[String] = Set.empty
 ) extends Scan with SupportsReportStatistics with SupportsRuntimeV2Filtering {
 
   // Runtime (dynamic) predicates supplied by Spark at execution time — e.g. the matching join
@@ -81,10 +87,26 @@ class FixateScan(
   }
 
   /**
+   * Whether the partition short-circuit is safe for THIS batch, accounting for the runtime
+   * predicates that arrived after planning. It is safe exactly when partition columns were declared
+   * and every active predicate — the static pushed ones plus any runtime/DPP predicate — references
+   * only those constant-per-file columns, so the first record decides the whole file. This is what
+   * lets a runtime In filter (e.g. the broadcast join keys of a star-schema query) on a partition
+   * column skip entire non-matching files, not just filter rows. When no partition columns were
+   * declared it falls back to the plan-time decision (always false in that case).
+   */
+  private def effectiveShortCircuit(): Boolean = {
+    if (partitionColumns.isEmpty) return partitionShortCircuit
+    val all = pushedPredicates ++ runtimePredicates
+    all.nonEmpty && all.forall(p => p.references().forall(r =>
+      r.fieldNames().length == 1 && partitionColumns.contains(r.fieldNames()(0))))
+  }
+
+  /**
    * Creates the batch representation.
    */
   override def toBatch(): Batch = {
-    new FixateBatch(originalSchema, prunedSchema, options, limitValue, compiledProgram(), aggSpec, uncompressedAcc, sampleFraction, sampleSeed, partitionShortCircuit)
+    new FixateBatch(originalSchema, prunedSchema, options, limitValue, compiledProgram(), aggSpec, uncompressedAcc, sampleFraction, sampleSeed, effectiveShortCircuit())
   }
 
   /**

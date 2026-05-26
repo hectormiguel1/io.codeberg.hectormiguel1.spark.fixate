@@ -84,7 +84,7 @@ this from the `compression` reader option (`gzip` → true, `none` → false) an
 packet-beta
     0-3:   "field_idx (i32) — index in pruned schema"
     4-4:   "type_code (u8) — 0=String 1=Int 2=Long 5=Decimal 6=Bool 7=Double 8=Float 9=Short 10=Byte 11=Date"
-    5-5:   "op (u8) — 0=EQ 1=LT 2=LTE 3=GT 4=GTE 5=IsNull 6=IsNotNull 7=In 8=StartsWith (Bool: EQ only)"
+    5-5:   "op (u8) — 0=EQ 1=LT 2=LTE 3=GT 4=GTE 5=IsNull 6=IsNotNull 7=In 8=StartsWith 9=CharLength 10=EndsWith 11=SubstringEq (Bool: EQ only)"
     6-6:   "precision (u8) — Decimal filters only"
     7-7:   "scale (u8) — Decimal filters only"
     8-11:  "val_int (i32) — integer/Date filter value"
@@ -102,6 +102,8 @@ The `src_offset` / `src_length` fields make each filter self-describing against 
 Pushable types for comparison ops (0–4): `String`, `Int`, `Long`, `Short`, `Byte`, `Date`, `Float`, `Double`, `Decimal` accept all five comparison ops; `Boolean` accepts `EQ` only. `Short` / `Byte` reuse the integer comparison path (their values fit in `i32`, carried in `val_int`). For `Date` filters, `val_int` carries the epoch-day threshold and the **`val_str` slot is overloaded to carry the column's parse `format`** (empty ⇒ integer epoch-day); `check_date_filter` parses the field with that format and compares as epoch days. For `Float` / `Double`, the **`val_long` slot carries the f64 comparand** (Float compared at f32); `check_double_filter` parses the field with the fast-float kernel. For `Decimal`, `precision`/`scale` (offsets 6/7) plus the **literal string in `val_str`** let `check_decimal_filter` parse field and literal to the same unscaled integer and compare exactly.
 
 Additional ops (5–8): `IsNull` (5) and `IsNotNull` (6) carry no operand (`val_int/val_long/val_str_ptr` all zero) and apply to any top-level column type. `In` (7) carries the element count in `val_int` and the value-set blob in `val_str_ptr/val_str_len`: for numeric columns (Int/Long/Short/Byte) the blob is a packed array of `val_int` little-endian i64 values; for `String` columns it is a sequence of `(i32 little-endian length, bytes)` entries. `StringStartsWith` (8) carries the prefix bytes in `val_str_ptr/val_str_len` and applies to `String` columns only.
+
+V2 function-call leaves (9–11), compiled from `GeneralScalarExpression`/`Extract` (Proposal 00 Phase 2/3): `CHAR_LENGTH(col) <cmp> N` (9) compares the trimmed byte length against `N` in `val_int`, with the comparison sub-op (`EQ`/`LT`/…) carried in the `precision` slot — no String materialized. `ENDS_WITH(col, suffix)` (10) is a suffix memcmp from `val_str_ptr/val_str_len`. `year`/`month`/`day(dateCol) = N` (11, `SubstringEq`) is a byte-window equality on a compact `yyyyMMdd`-style format: `val_int` holds the window offset, `val_str` the zero-padded expected digits; it is declined on non-compact formats (e.g. `yyyy-MM-dd`), which stay in Spark.
 
 `Timestamp` comparison filters (op 0–4) and nested-column filters are **not** pushed (they stay in Spark), so they never produce a `FilterDefinition`. Additional Scala-side constraints: out-of-range Int/Short/Byte literals, NaN/Infinity Float/Double literals, and filter windows exceeding `record_length` (AUDIT-D001) are also not pushed.
 
@@ -339,6 +341,46 @@ Reads per-column CPU cycle profiling counters into a caller-allocated `u64` arra
 fixate_get_column_cycles(engine: rawptr, out_cycles: ^u64)
 ```
 
+### `fixate_set_predicate_nodes`
+
+Installs the V2 predicate-tree node array post-`fixate_initialize`. `pushPredicates` (the
+`SupportsPushDownV2Filters` surface) compiles each top-level `Predicate` into a flat
+`FilterDefinition` leaf array (via `fixate_initialize`'s `filters` param) **plus** an AND/OR/NOT
+node tree (`FilterNode[]`, 12 bytes each) that this call hands the engine. `node_count == 0` means
+the predicate is a pure conjunction and the engine ANDs the leaves directly (flat-AND parity with
+the legacy V1 path); a non-zero tree lets the engine short-circuit OR/NOT a row never crosses the
+FFI boundary. Must be called after `fixate_initialize` and before the first `fixate_next_rows`.
+
+```
+fixate_set_predicate_nodes(
+    engine:     rawptr,
+    node_count: i32,
+    nodes:      rawptr   -- pointer to array of FilterNode (12 bytes each)
+)
+```
+
+### `fixate_set_sample`
+
+Installs a pushed `TABLESAMPLE` (`SupportsPushDownTableSample`) as a deterministic, seed-respecting
+Bernoulli sample that skips the field parse for discarded rows. Inert when the fraction is outside
+`(0,1)`.
+
+### `fixate_set_partition_short_circuit`
+
+Enables the Proposal-04 partition short-circuit: when every active (static + runtime) predicate
+references only the user-declared constant-per-file columns, a file that fails on its first record
+is aborted whole rather than scanned row-by-row.
+
+### `fixate_get_capabilities`
+
+Reads the engine's runtime optimization tier into a caller-allocated `EngineCapabilities` struct
+(48 bytes): ABI version, arch, SIMD tier, CPU-feature mask, optimized-build flag, and the
+SIMD/arch name strings. Used for startup logging and ABI-skew detection.
+
+```
+fixate_get_capabilities(engine: rawptr, out: ^EngineCapabilities)
+```
+
 ### `fixate_set_aggregates`
 
 Configures aggregate-mode operation. Must be called after `fixate_initialize` and before the first `fixate_next_rows`. When `agg_count > 0`, the engine accumulates aggregate state for every DATA record instead of emitting individual rows. One partial-aggregate `UnsafeRow` is emitted at EOF. The defs are copied into a fixed-capacity inline array (`MAX_AGGS = 64`, part of the one-shot arena allocation), so the call performs no heap allocation; `agg_count` is clamped to `MAX_AGGS`.
@@ -395,6 +437,8 @@ The Scala `Layouts` object defines Panama `StructLayout` instances that exactly 
 | `EngineConfig` | `Layouts.EngineConfigLayout` | 64 bytes |
 | `RingBuffer1Header` | `Layouts.RingBuffer1HeaderLayout` | 152 bytes |
 | `FilterDefinition` | `Layouts.FilterDefinitionLayout` | 48 bytes |
+| `FilterNode` | `Layouts.FilterNodeLayout` | 12 bytes |
+| `EngineCapabilities` | `Layouts.EngineCapabilitiesLayout` | 48 bytes |
 | `FixateAggDef` | _(serialized inline in Java loop, 48-byte stride)_ | 48 bytes |
 
 ---

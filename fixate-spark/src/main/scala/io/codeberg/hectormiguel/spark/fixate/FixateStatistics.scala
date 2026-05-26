@@ -52,8 +52,13 @@ object FixateStatistics {
     override def columnStats(): JMap[NamedReference, ColumnStatistics] = cols
   }
 
-  private final case class ColStats(nc: OptionalLong, mn: Optional[Object], mx: Optional[Object]) extends ColumnStatistics {
+  private final case class ColStats(
+      nc: OptionalLong, dc: OptionalLong, mn: Optional[Object], mx: Optional[Object]
+  ) extends ColumnStatistics {
     override def nullCount(): OptionalLong = nc
+    // distinctCount (ndv) is what Catalyst's FilterEstimation needs to estimate equality/range
+    // selectivity — without it the optimizer falls back to a flat default and the min/max are unused.
+    override def distinctCount(): OptionalLong = dc
     override def min(): Optional[Object] = mn
     override def max(): Optional[Object] = mx
   }
@@ -137,19 +142,24 @@ object FixateStatistics {
     val loaded = statuses.map(st => FixateStatsSidecar.load(conf, st, originalSchema))
     if (loaded.isEmpty || loaded.exists(_.isEmpty)) return Collections.emptyMap()
 
-    // Accumulate per column name across files.
-    val acc = LinkedHashMap[String, (Long, Long, Option[String], Option[String])]()
+    // Accumulate per column name across files: (count, nullCount, ndv, min, max).
+    val acc = LinkedHashMap[String, (Long, Long, Long, Option[String], Option[String])]()
     for (fs <- loaded.flatten; c <- fs.cols) {
-      val (cnt, nc, mn, mx) = acc.getOrElse(c.name, (0L, 0L, None, None))
+      val (cnt, nc, ndv, mn, mx) = acc.getOrElse(c.name, (0L, 0L, 0L, None, None))
       val typ = readSchema.fields.find(_.name == c.name).map(_.dataType).getOrElse(StringType)
-      acc.put(c.name, (cnt + c.count, nc + c.nullCount, mergeMin(typ, mn, c.min), mergeMax(typ, mx, c.max)))
+      acc.put(c.name, (cnt + c.count, nc + c.nullCount, ndv + c.ndv,
+        mergeMin(typ, mn, c.min), mergeMax(typ, mx, c.max)))
     }
 
     val out = new JHashMap[NamedReference, ColumnStatistics]()
-    for (f <- readSchema.fields; (cnt, nc, mn, mx) <- acc.get(f.name)) {
-      val _ = cnt
+    for (f <- readSchema.fields; (cnt, nc, ndv, mn, mx) <- acc.get(f.name)) {
+      // Per-file HLL sketches can't be unioned from their scalar results, so sum the per-file ndvs
+      // (assumes disjoint values across files) and cap at the non-null count — a slight over-estimate
+      // that only sharpens equality selectivity (≈1/ndv) conservatively, never inflates row counts.
+      val mergedNdv = if (cnt > 0L) math.min(ndv, cnt) else ndv
       out.put(Expressions.column(f.name),
-        ColStats(OptionalLong.of(nc), boxValue(f.dataType, mn), boxValue(f.dataType, mx)))
+        ColStats(OptionalLong.of(nc), OptionalLong.of(mergedNdv),
+          boxValue(f.dataType, mn), boxValue(f.dataType, mx)))
     }
     out
   }

@@ -66,7 +66,7 @@ sequenceDiagram
     Driver->>SB: new FixateScanBuilder(schema, options)
     Optimizer->>SB: pruneColumns(requiredSchema)
     Optimizer->>SB: pushLimit(n)
-    Optimizer->>SB: pushFilters(filters)
+    Optimizer->>SB: pushPredicates(predicates)
     Optimizer->>SB: pushAggregation(agg)
     Optimizer->>SB: build()
     SB-->>Driver: FixateScan → FixateBatch

@@ -23,8 +23,9 @@ lever (`docs/audits/audit-opus.md:242`, `docs/audits/audit-sonnet.md:356`,
 
 **Recommended approach:** Add a columnar output path **gated behind a `columnar` option,
 default off**, exposed via `SupportsColumnarReads` on `FixateScan` (currently
-`extends Scan`, `FixateScan.scala:30`) plus `PartitionReaderFactory.createColumnarReader`
-(the factory currently overrides only `createReader`, `FixatePartitionReaderFactory.scala:39`).
+`extends Scan with SupportsReportStatistics with SupportsRuntimeV2Filtering`,
+`FixateScan.scala:42`) plus `PartitionReaderFactory.createColumnarReader`
+(the factory currently overrides only `createReader`, `FixatePartitionReaderFactory.scala:41`).
 Phase it in:
 
 - **Phase 1 — Scala-side transpose (validation):** keep the native engine writing
@@ -42,8 +43,8 @@ Phase it in:
   arrays/structs in columnar form.
 
 **Top 3 touch-points (verified anchors):**
-1. `FixateScan` (`FixateScan.scala:23`, `extends Scan` at `:30`) + `FixatePartitionReaderFactory`
-   (`FixatePartitionReaderFactory.scala:22`, `extends PartitionReaderFactory` at `:31`) — opt
+1. `FixateScan` (`FixateScan.scala:31`, `extends Scan with SupportsReportStatistics with SupportsRuntimeV2Filtering` at `:42`) + `FixatePartitionReaderFactory`
+   (`FixatePartitionReaderFactory.scala:21`, `extends PartitionReaderFactory` at `:33`) — opt
    into columnar via `SupportsColumnarReads` / `createColumnarReader`.
 2. A new `FixateColumnarPartitionReader extends PartitionReader[ColumnarBatch]` (sibling of
    `FixatePartitionReader.scala`) owning `WritableColumnVector[]` + a reused `ColumnarBatch`.
@@ -153,11 +154,11 @@ flowchart LR
   `:71`, copied `:381`/`:382`). Per row it does `reusableRow.pointTo(null, rowAddr, rowSize)`
   (`:398`) — a single reused `UnsafeRow` (`:89`) pointed at off-heap bytes, **zero-copy**.
   `get()` returns it (`:498`).
-- Scan wiring: `FixateScanBuilder.build` → `FixateScan` (`FixateScanBuilder.scala:119`/`:120`);
-  `FixateScan.toBatch` → `FixateBatch` (`FixateScan.scala:50`/`:51`);
+- Scan wiring: `FixateScanBuilder.build` → `FixateScan` (`FixateScanBuilder.scala:188`/`:189`);
+  `FixateScan.toBatch` → `FixateBatch` (`FixateScan.scala:108`/`:109`);
   `FixateBatch.createReaderFactory` → `FixatePartitionReaderFactory`
-  (`FixateBatch.scala:103`/`:107`); `FixatePartitionReaderFactory.createReader` →
-  `FixatePartitionReader` (`FixatePartitionReaderFactory.scala:39`/`:44`). All typed
+  (`FixateBatch.scala:53`/`:57`); `FixatePartitionReaderFactory.createReader` →
+  `FixatePartitionReader` (`FixatePartitionReaderFactory.scala:41`/`:46`). All typed
   `PartitionReader[InternalRow]`.
 - Type contract: `jni/FixateFieldType.scala` ↔ `blueprint/blueprint.odin:6` `FieldType`
   (String=0, Int=1, Long=2, Struct=3, Array=4, Decimal=5, Boolean=6, Double=7, Float=8,

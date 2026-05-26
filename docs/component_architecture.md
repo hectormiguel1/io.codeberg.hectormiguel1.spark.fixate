@@ -28,18 +28,25 @@ classDiagram
     class FixateScanBuilder:::green {
         SupportsPushDownRequiredColumns
         SupportsPushDownLimit
-        SupportsPushDownFilters
+        SupportsPushDownV2Filters
         SupportsPushDownAggregates
+        SupportsPushDownTableSample
         +pruneColumns(requiredSchema)
         +pushLimit(n) Boolean
-        +pushFilters(filters) Array~Filter~
+        +pushPredicates(preds) Array~Predicate~
         +pushAggregation(agg) Boolean
+        +pushTableSample(...) Boolean
         +supportCompletePushDown() false
         +build() Scan
     }
     class FixateScan:::green {
         Scan
+        SupportsReportStatistics
+        SupportsRuntimeV2Filtering
         +readSchema() pruned or agg partial schema
+        +estimateStatistics() Statistics
+        +filterAttributes() Array~NamedReference~
+        +filter(predicates) runtime/DPP
         +toBatch() Batch
         +description() String
         +supportedCustomMetrics() Array~CustomMetric~
@@ -91,11 +98,11 @@ Entry point registered via Spark's DataSource V2 service-loader mechanism (forma
 
 ### 1.3 FixateScanBuilder
 
-Implements all four pushdown interfaces. Key decisions:
+Implements five pushdown interfaces (`SupportsPushDownRequiredColumns`, `SupportsPushDownLimit`, `SupportsPushDownV2Filters`, `SupportsPushDownAggregates`, `SupportsPushDownTableSample`). Key decisions:
 
 - **Column pruning**: the pruned schema is stored and later forwarded to both the schema compiler and the native engine. Only pruned columns are compiled into the blueprint.
-- **Limit**: `pushLimit` stores the value and returns `false` so Spark re-enforces the limit as a safety net.
-- **Filters**: `pushFilters` reports a filter as pushed **only if `FixateFilterCompiler.compileOne` actually builds it** — the compiler is the single source of truth, so a filter can never be removed from Spark's post-scan set unless it genuinely compiled (this avoids the prior drift bug where a supported-but-uncompilable filter was silently dropped from both sides, FIX-002). The compiler builds all five comparisons (`EqualTo`, `LessThan`, `LessThanOrEqual`, `GreaterThan`, `GreaterThanOrEqual`) on top-level `StringType`, `IntegerType`, `LongType`, `ShortType`, `ByteType`, `DateType`, `FloatType`, `DoubleType`, and `DecimalType`, plus `EqualTo` on `BooleanType`. Float/Double carry an f64 comparand in the `val_long` slot (Float compared at f32); Decimal carries the literal string plus the column `precision`/`scale` (offsets 6/7) so the native side parses field and literal to the same unscaled basis. `TimestampType`, nested columns, and any literal that fails to coerce (value-level `None`) are returned to Spark for post-scan evaluation.
+- **Limit**: `pushLimit` stores the value and normally returns `false` so Spark re-enforces the limit as a safety net (it returns `true` only when header/trailer routing is active, so the engine owns the limit and Spark drops its own operator — see the `pushLimit` doc).
+- **Filters**: `pushPredicates` (the V2 `SupportsPushDownV2Filters` surface) compiles each top-level `Predicate` tree — AND/OR/NOT nodes plus comparison/IN/IS NULL/STARTS_WITH leaves — via `FixatePredicateCompiler`, which delegates leaf compilation to `FixateFilterCompiler.compilePredicateLeaf`. A top-level predicate is reported as pushed **only if its entire tree compiles** (generalizing the FIX-002 contract); anything that does not fully compile is returned as residual for Spark to evaluate post-scan, so a partially-supported predicate never silently drops rows. OR composition — which the legacy V1 list API could not express — now pushes natively as one pass. The leaf builders cover all five comparisons (`=`, `<`, `<=`, `>`, `>=`) on top-level `StringType`, `IntegerType`, `LongType`, `ShortType`, `ByteType`, `DateType`, `FloatType`, `DoubleType`, and `DecimalType`, plus `=` on `BooleanType`. Float/Double carry an f64 comparand in the `val_long` slot (Float compared at f32); Decimal carries the literal string plus the column `precision`/`scale` (offsets 6/7) so the native side parses field and literal to the same unscaled basis. `TimestampType`, nested columns, and any literal that fails to coerce (value-level `None`) are returned to Spark for post-scan evaluation.
 - **Aggregates**: delegates to `FixateAggregateCompiler.compile`. Composes with filter pushdown — the native aggregate accumulator path evaluates any pushed filters before accumulating, so a pushed filter and a pushed aggregate operate over the same matching-row set. Declines (returns `false`) only when the aggregation has a GROUP BY or an unsupported function.
 
 ### 1.4 FixateBatch
@@ -158,7 +165,7 @@ Each `FixateAggDef` also carries the source column's `null_value` field metadata
 
 ### 1.9 FixateFilterCompiler
 
-Translates the pushed `sources.Filter` array into `PushedFilter` case class instances, then `FixatePartitionReader.allocateFiltersSegment` serializes them into off-heap `FilterDefinition` structs.
+Compiles V2 `Predicate` leaves into `PushedFilter` case class instances (`compilePredicateLeaf`), which `FixatePredicateCompiler` assembles into a `PredicateProgram` (leaf list + AND/OR/NOT node tree). `FixatePartitionReader` then serializes the leaves into off-heap `FilterDefinition` structs and the nodes into `FilterNode` structs. (The V1-shaped `compileOne` / `compileFilters` entry points over `sources.Filter` still exist and share the same per-type leaf builders, but the scan builder drives the V2 `pushPredicates` path.)
 
 | Spark filter | op code | Supported column types |
 |---|---|---|
@@ -170,9 +177,12 @@ Translates the pushed `sources.Filter` array into `PushedFilter` case class inst
 | `IsNull` | 5 | any top-level column |
 | `IsNotNull` | 6 | any top-level column |
 | `In` | 7 | Int, Long, Short, Byte (packed little-endian i64 blob), String ((i32 length, bytes) entries) |
-| `StringStartsWith` | 8 | String (prefix in `val_str`) |
+| `StringStartsWith` / `STARTS_WITH` | 8 | String (prefix in `val_str`) |
+| `CHAR_LENGTH(col) <cmp> N` | 9 | String (trimmed byte length vs `N` in `val_int`; the comparison sub-op — `=`,`<`,`<=`,`>`,`>=` — rides in the `precision` slot, no String materialized) |
+| `ENDS_WITH(col, suffix)` | 10 | String (suffix memcmp from `val_str`) |
+| `year`/`month`/`day(dateCol) = N` | 11 | Date (`SubstringEq`: a byte-window equality on a compact `yyyyMMdd`-style format — the window offset in `val_int`, the zero-padded expected digits in `val_str`; declined on non-compact formats like `yyyy-MM-dd`) |
 
-`Short` / `Byte` reuse the integer comparison path (their values fit in `i32`). `Date` filters carry the epoch-day threshold in `val_int` and overload the `val_str` slot to hold the column's parse `format` (empty ⇒ integer epoch-day). `Float` / `Double` carry the comparand as an f64 in the `val_long` slot (Float compared at f32). `Decimal` carries the literal in `val_str` plus the column `precision`/`scale` (offsets 6/7) and compares field vs literal as unscaled integers. `Boolean` is equality-only. `Timestamp` comparison filters and nested-column filters are **not** pushed and stay in Spark. Additional constraints: out-of-range Int/Short/Byte literals return `None` (not pushed); `-0.0` Double/Float literals are normalized to `+0.0`; NaN/Infinity literals are not pushed; filter windows where `offset + length > record_length` are not pushed (AUDIT-D001).
+These last three are V2 `GeneralScalarExpression` / `Extract` function-call leaves (Proposal 00 Phase 2/3), compiled by `compilePredicateLeaf` and exercised in `PredicatePushdownSpec`. `Short` / `Byte` reuse the integer comparison path (their values fit in `i32`). `Date` filters carry the epoch-day threshold in `val_int` and overload the `val_str` slot to hold the column's parse `format` (empty ⇒ integer epoch-day). `Float` / `Double` carry the comparand as an f64 in the `val_long` slot (Float compared at f32). `Decimal` carries the literal in `val_str` plus the column `precision`/`scale` (offsets 6/7) and compares field vs literal as unscaled integers. `Boolean` is equality-only. `Timestamp` comparison filters and nested-column filters are **not** pushed and stay in Spark. Additional constraints: out-of-range Int/Short/Byte literals return `None` (not pushed); `-0.0` Double/Float literals are normalized to `+0.0`; NaN/Infinity literals are not pushed; filter windows where `offset + length > record_length` are not pushed (AUDIT-D001).
 
 ### 1.10 NativeLibLoader
 
@@ -190,10 +200,12 @@ Panama `StructLayout` definitions that exactly mirror the Odin structs:
 | `EngineConfigLayout` | `EngineConfig` | 64 bytes |
 | `OutputRowSlotLayout` | _(output row slot)_ | 16 bytes |
 | `RingBuffer1HeaderLayout` | `RingBuffer1Header` | 152 bytes (cache-line padded) |
-| `FilterDefinitionLayout` | `FilterDefinition` | 48 bytes |
+| `FilterDefinitionLayout` | `FilterDefinition` (leaf comparison) | 48 bytes |
+| `FilterNodeLayout` | `FilterNode` (V2 predicate-tree node) | 12 bytes |
+| `EngineCapabilitiesLayout` | `EngineCapabilities` | 48 bytes |
 | _(no dedicated layout; serialized inline at 48-byte stride)_ | `FixateAggDef` | 48 bytes |
 
-`EngineConfigLayout` carries `compressed` (`JAVA_BOOLEAN`) at byte offset 6 — formerly a padding byte — followed by one padding byte; the struct remains 64 bytes. `FixatePartitionReader.setupBlueprintsAndConfig()` writes it from the `compression` reader option. The 48-byte `FixateAggDef` carries `null_value_len` (offset 12) / `null_value_ptr` (offset 16) for the per-column null sentinel and `format_len` (offset 24) / `format_ptr` (offset 32) for the `Date`/`Timestamp` parse format, both feeding aggregate null- and date-parity.
+`EngineConfigLayout` carries `compressed` (`JAVA_BOOLEAN`) at byte offset 6 — formerly a padding byte — followed by one padding byte; the struct remains 64 bytes. `FixatePartitionReader.setupBlueprintsAndConfig()` writes it from the `compression` reader option. The 12-byte `FilterNodeLayout` (`kind` at offset 0; `child_a`/`child_b` at 4/8) carries the AND/OR/NOT predicate tree the V2 `pushPredicates` path emits alongside the flat `FilterDefinition` leaf array; for a pure-conjunction predicate the node array is empty and the engine ANDs the leaves directly. The 48-byte `FixateAggDef` carries `null_value_len` (offset 12) / `null_value_ptr` (offset 16) for the per-column null sentinel and `format_len` (offset 24) / `format_ptr` (offset 32) for the `Date`/`Timestamp` parse format, both feeding aggregate null- and date-parity.
 
 ---
 
@@ -243,6 +255,10 @@ flowchart LR
 | `fixate_get_metrics` | Reads stall counters into a `MetricsStruct`. |
 | `fixate_get_column_cycles` | Reads per-column CPU cycle profiling counters. |
 | `fixate_set_aggregates` | Configures aggregate mode (copies the 48-byte `FixateAggDef` array, incl. per-column null sentinels and Date/Timestamp parse formats, into the inline `MAX_AGGS`-capacity state). Must be called after `fixate_initialize` and before the first `fixate_next_rows`. |
+| `fixate_set_predicate_nodes` | Installs the V2 predicate-tree node array (AND/OR/NOT over the leaf `FilterDefinition`s) post-initialize, so `pushPredicates` can push a boolean tree the flat leaf array cannot express. `node_count == 0` ⇒ the engine ANDs the leaves directly. |
+| `fixate_set_sample` | Installs the pushed `TABLESAMPLE` fraction + seed (deterministic Bernoulli, parse-skipping) post-initialize. |
+| `fixate_set_partition_short_circuit` | Enables the Proposal-04 partition short-circuit: when every active predicate references only declared constant-per-file columns, a non-matching file is aborted after its first record. |
+| `fixate_get_capabilities` | Reads the engine's runtime optimization tier (ABI version, arch, SIMD tier, CPU features, build flags) into an `EngineCapabilities` struct for startup logging / ABI-skew detection. |
 | `fixate_next_row` / `fixate_get_output_buffer_address` | Legacy single-row path: `fixate_next_row` emits one `UnsafeRow` into `row_buffer` per call; `fixate_get_output_buffer_address` returns that buffer's base. Bound by `NativeLibLoader` but superseded by the batch `fixate_next_rows` (the reader uses the batch path only). |
 
 ### 2.2 EngineInstance (`engine/engine.odin`)

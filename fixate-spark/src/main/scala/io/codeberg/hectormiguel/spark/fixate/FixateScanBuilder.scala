@@ -186,6 +186,6 @@ class FixateScanBuilder(
    * @return A Scan instance.
    */
   override def build(): Scan = {
-    new FixateScan(schema, prunedSchema, options, limitValue, pushedPredicatesArray, pushedAgg, sampleFraction, sampleSeed, partitionShortCircuit)
+    new FixateScan(schema, prunedSchema, options, limitValue, pushedPredicatesArray, pushedAgg, sampleFraction, sampleSeed, partitionShortCircuit, partitionColumns)
   }
 }
